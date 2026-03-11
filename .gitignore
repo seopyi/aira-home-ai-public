@@ -1,0 +1,19 @@
+# API 키 보호
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# DB 데이터 (로컬 개발용)
+data/
+*.db
+*.sqlite

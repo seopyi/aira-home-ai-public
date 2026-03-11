@@ -1,0 +1,14 @@
+# AI Daily Manager - JARVIS 스타일 AI 비서
+# 마이크 → Whisper → GPT-4o-mini 파이프라인
+
+openai>=1.0.0
+sounddevice>=0.4.6
+soundfile>=0.12.1
+numpy>=1.24.0
+python-dotenv>=1.0.0
+opencv-python>=4.8.0
+fastapi>=0.110.0
+uvicorn>=0.27.0
+python-multipart>=0.0.9
+webrtcvad>=2.0.10
+mediapipe>=0.10.0
