@@ -15,13 +15,11 @@ format_sleep_for_gpt(logs)    → GPT에 전달할 텍스트 요약
 
 from __future__ import annotations
 
-import sqlite3
 import uuid
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Optional
 
-from config import DB_PATH
+from db.connection import get_conn, Q, fetchall, fetchone, now_iso as _now_iso
 
 DEFAULT_USER = "default"
 
@@ -30,9 +28,8 @@ DEFAULT_USER = "default"
 # 내부 헬퍼
 # ────────────────────────────────────────────────────────────────────────────
 
-def _conn() -> sqlite3.Connection:
-    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-    return sqlite3.connect(DB_PATH)
+def _conn():
+    return get_conn()
 
 
 def _row_dict(cursor, row) -> dict:
@@ -73,12 +70,15 @@ def start_sleep(
     log_id = str(uuid.uuid4())
     stype = _sleep_type(sleep_at)
 
-    with _conn() as con:
-        con.execute(
-            """INSERT INTO sleep_logs (id, user_id, sleep_at, sleep_type, note, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (log_id, user_id, sleep_at, stype, note, datetime.now().isoformat()),
-        )
+    conn = _conn()
+    cur = conn.cursor()
+    cur.execute(
+        Q("""INSERT INTO sleep_logs (id, user_id, sleep_at, sleep_type, note, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)"""),
+        (log_id, user_id, sleep_at, stype, note, _now_iso()),
+    )
+    conn.commit()
+    conn.close()
     return log_id
 
 
@@ -100,11 +100,11 @@ def end_sleep(
     """
     wake_at = wake_at or datetime.now().isoformat()
 
-    with _conn() as con:
-        con.row_factory = _row_dict
-        row = con.execute(
-            "SELECT sleep_at FROM sleep_logs WHERE id = ?", (log_id,)
-        ).fetchone()
+    conn = _conn()
+    cur = conn.cursor()
+    cur.execute(Q("SELECT sleep_at FROM sleep_logs WHERE id = ?"), (log_id,))
+    row = fetchone(cur)
+    conn.close()
 
     if not row:
         return None
@@ -116,12 +116,14 @@ def end_sleep(
     except Exception:
         duration = None
 
-    with _conn() as con:
-        con.execute(
-            "UPDATE sleep_logs SET wake_at = ?, duration_minutes = ? WHERE id = ?",
-            (wake_at, duration, log_id),
-        )
-
+    conn = _conn()
+    cur = conn.cursor()
+    cur.execute(
+        Q("UPDATE sleep_logs SET wake_at = ?, duration_minutes = ? WHERE id = ?"),
+        (wake_at, duration, log_id),
+    )
+    conn.commit()
+    conn.close()
     return duration
 
 
@@ -130,14 +132,17 @@ def get_open_session(user_id: str = DEFAULT_USER) -> Optional[dict]:
     아직 기상 기록이 없는(wake_at IS NULL) 수면 세션 반환.
     카메라가 재시작되어도 이전 취침 기록을 이어받을 수 있다.
     """
-    with _conn() as con:
-        con.row_factory = _row_dict
-        return con.execute(
-            """SELECT * FROM sleep_logs
+    conn = _conn()
+    cur = conn.cursor()
+    cur.execute(
+        Q("""SELECT * FROM sleep_logs
                WHERE user_id = ? AND wake_at IS NULL
-               ORDER BY sleep_at DESC LIMIT 1""",
-            (user_id,),
-        ).fetchone()
+               ORDER BY sleep_at DESC LIMIT 1"""),
+        (user_id,),
+    )
+    row = fetchone(cur)
+    conn.close()
+    return row
 
 
 def list_sleep_logs(
@@ -146,14 +151,43 @@ def list_sleep_logs(
 ) -> list[dict]:
     """최근 N일 수면 기록 (최신 순)"""
     since = (datetime.now() - timedelta(days=days)).isoformat()
-    with _conn() as con:
-        con.row_factory = _row_dict
-        return con.execute(
-            """SELECT * FROM sleep_logs
+    conn = _conn()
+    cur = conn.cursor()
+    cur.execute(
+        Q("""SELECT * FROM sleep_logs
                WHERE user_id = ? AND sleep_at >= ?
-               ORDER BY sleep_at DESC""",
-            (user_id, since),
-        ).fetchall()
+               ORDER BY sleep_at DESC"""),
+        (user_id, since),
+    )
+    rows = fetchall(cur)
+    conn.close()
+    return rows
+
+
+def get_last_night_sleep_hours(user_id: str = DEFAULT_USER) -> Optional[float]:
+    """
+    방금 자서 일어난 수면 시간(시간 단위). 아침 기상 멘트용.
+    - 진행 중 세션(wake_at NULL): now - sleep_at
+    - 없으면 오늘 기상한 가장 최근 기록의 duration_minutes 사용
+    """
+    now = datetime.now()
+    open_s = get_open_session(user_id)
+    if open_s:
+        try:
+            sleep_dt = datetime.fromisoformat(open_s["sleep_at"])
+            minutes = max(0, (now - sleep_dt).total_seconds() / 60.0)
+            return round(minutes / 60.0, 1)
+        except Exception:
+            pass
+    logs = list_sleep_logs(user_id, days=1)
+    today_str = now.strftime("%Y-%m-%d")
+    for log in logs:
+        wake = log.get("wake_at")
+        if not wake:
+            continue
+        if wake.startswith(today_str) and log.get("duration_minutes") is not None:
+            return round(log["duration_minutes"] / 60.0, 1)
+    return None
 
 
 # ────────────────────────────────────────────────────────────────────────────

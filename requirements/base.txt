@@ -1,0 +1,17 @@
+# ── 공통 코어 (Docker + 호스트 양쪽 사용) ──────────────────────────────────
+openai>=1.0.0
+python-dotenv>=1.0.0
+numpy>=1.24.0
+soundfile>=0.12.1
+
+# API 서버
+fastapi>=0.110.0
+uvicorn>=0.27.0
+python-multipart>=0.0.9
+
+# DB
+psycopg2-binary>=2.9.0
+
+# AI (로컬 STT/TTS)
+faster-whisper>=1.0.0
+edge-tts>=6.1.0

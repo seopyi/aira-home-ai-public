@@ -48,16 +48,24 @@ from config import (
     OUTPUT_DEVICE,
     WHISPER1_USD_PER_MIN,
     TTS1_USD_PER_1K_CHAR,
+    USE_LOCAL_STT,
+    USE_LOCAL_TTS,
+    LOCAL_STT_MODEL,
+    LOCAL_TTS_VOICE,
 )
 from db.calendar import (
     add_event,
     add_task,
     add_alarm,
+    add_weight_log,
+    add_water_log,
     complete_task,
     delete_event,
     delete_task,
     format_events_for_gpt,
     format_tasks_for_gpt,
+    get_today_water_count,
+    get_today_weight_logs,
     list_events,
     list_tasks,
 )
@@ -197,8 +205,22 @@ def record_audio_vad(
 
 
 def transcribe_with_whisper(client: OpenAI, audio_path: Path) -> str:
-    """Whisper API로 음성을 텍스트로 변환"""
-    # 오디오 길이 기반으로 STT 비용 추정 (whisper-1: $0.006 / 분)
+    """
+    음성 파일을 텍스트로 변환.
+
+    USE_LOCAL_STT=True  → faster-whisper (로컬, 무료)
+    USE_LOCAL_STT=False → OpenAI Whisper API (유료)
+    로컬 실패 시 자동으로 API 폴백.
+    """
+    if USE_LOCAL_STT:
+        import local_stt
+        local_stt.set_model_size(LOCAL_STT_MODEL)
+        text = local_stt.transcribe(audio_path)
+        if text:
+            return text
+        logger.warning("로컬 STT 실패 → OpenAI Whisper API 폴백")
+
+    # OpenAI Whisper API
     try:
         info = sf.info(str(audio_path))
         seconds = info.frames / float(info.samplerate or SAMPLE_RATE)
@@ -209,7 +231,7 @@ def transcribe_with_whisper(client: OpenAI, audio_path: Path) -> str:
     stt_usd = minutes * WHISPER1_USD_PER_MIN
     if seconds > 0:
         logger.info(
-            "STT usage: seconds=%.3f minutes=%.3f usd=%.6f", seconds, minutes, stt_usd
+            "STT API usage: seconds=%.3f minutes=%.3f usd=%.6f", seconds, minutes, stt_usd
         )
 
     with open(audio_path, "rb") as f:
@@ -220,6 +242,50 @@ def transcribe_with_whisper(client: OpenAI, audio_path: Path) -> str:
         )
     return transcript.text if hasattr(transcript, "text") else str(transcript)
 
+
+from user_profile import update_preference, build_profile_prompt, profile_summary
+
+# ── 프로필 커스텀 도구 ────────────────────────────────────────────────────────
+PROFILE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "update_user_preference",
+        "description": (
+            "사용자가 AI 이름, 자신의 호칭, 말투, 추가 지시사항을 변경하려 할 때 호출. "
+            "예: '앞으로 넌 알파야', '나를 민준이라고 불러줘', '반말로 해줘', "
+            "'답변 짧게 해줘', '현재 설정 알려줘'"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "key": {
+                    "type": "string",
+                    "enum": [
+                        "ai_name",
+                        "user_name",
+                        "speech_style",
+                        "add_instruction",
+                        "remove_instruction",
+                        "show_profile",
+                    ],
+                    "description": (
+                        "ai_name: AI 이름 변경 / "
+                        "user_name: 사용자 호칭 / "
+                        "speech_style: 'formal'(존댓말) or 'casual'(반말) / "
+                        "add_instruction: 규칙 추가 / "
+                        "remove_instruction: 규칙 제거 / "
+                        "show_profile: 현재 설정 조회"
+                    ),
+                },
+                "value": {
+                    "type": "string",
+                    "description": "변경할 값. show_profile이면 빈 문자열.",
+                },
+            },
+            "required": ["key", "value"],
+        },
+    },
+}
 
 CALENDAR_TOOLS = [
     {
@@ -328,19 +394,117 @@ CALENDAR_TOOLS = [
     },
 ]
 
+# ── 라이프로그 도구 ──────────────────────────────────────────────────────────
+LIFELOG_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "add_exercise",
+            "description": "운동 기록 추가. '30분 걸었어', '헬스 1시간 했어' 같은 말에 호출.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "exercise_type": {"type": "string", "description": "운동 종류 (걷기, 달리기, 헬스, 스트레칭 등)"},
+                    "duration_minutes": {"type": "integer", "description": "운동 시간(분)"},
+                    "note": {"type": "string", "description": "메모 (선택)"},
+                },
+                "required": ["exercise_type", "duration_minutes"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_meal",
+            "description": "식사 기록 추가. '아침 먹었어', '점심으로 비빔밥 먹었어' 같은 말에 호출.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "meal_type": {"type": "string", "enum": ["breakfast", "lunch", "dinner", "snack"], "description": "식사 종류"},
+                    "description": {"type": "string", "description": "메뉴 내용 (예: 닭가슴살 샐러드)"},
+                },
+                "required": ["meal_type", "description"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_journal",
+            "description": "하루 일기/메모 저장. '오늘 일기 써줘', '오늘 힘들었어 기록해줘' 같은 말에 호출.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "일기 내용"},
+                    "mood": {"type": "string", "enum": ["happy", "neutral", "tired", "stressed", "sad"], "description": "기분"},
+                    "mood_score": {"type": "integer", "description": "기분 점수 1~10"},
+                    "tags": {"type": "string", "description": "태그 쉼표 구분 (예: 공부,운동)"},
+                },
+                "required": ["content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_lifelog",
+            "description": (
+                "라이프로그 자연어 질의. '요즘 수면 어때', '이번달 운동 얼마나 했어', "
+                "'최근 한달 패턴 알려줘', '오늘 뭐 먹었어' 같은 말에 호출."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query_type": {
+                        "type": "string",
+                        "enum": ["sleep", "exercise", "meal", "journal", "condition", "weekly_summary", "monthly_summary"],
+                        "description": "조회 종류",
+                    },
+                    "days": {"type": "integer", "description": "조회 기간(일). 기본 7."},
+                },
+                "required": ["query_type"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_condition_score",
+            "description": "오늘 컨디션/에너지 스코어 조회. '오늘 컨디션 어때', '내 에너지 점수 알려줘' 에 호출.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+]
+
 
 def _get_calendar_context() -> str:
-    """오늘+내일 일정과 할일을 GPT용 텍스트로."""
+    """오늘+내일 일정, 할일, 오늘 몸무게 기록을 GPT용 텍스트로. (일정 조율 시 DB 상태 인지)"""
     today = datetime.now().strftime("%Y-%m-%d")
     tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
     day_after = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d")
 
     events = list_events(start_date=today + "T00:00:00", end_date=day_after + "T23:59:59")
     tasks = list_tasks(include_completed=False)
+    weight_logs = get_today_weight_logs(user_id="default")
 
     ev_text = format_events_for_gpt(events)
     tk_text = format_tasks_for_gpt(tasks)
-    return f"[오늘·내일 일정]\n{ev_text}\n\n[할일]\n{tk_text}"
+    parts = [f"[오늘·내일 일정]\n{ev_text}\n\n[할일]\n{tk_text}"]
+
+    if weight_logs:
+        w_parts = []
+        for row in weight_logs:
+            try:
+                at = datetime.fromisoformat(row["recorded_at"])
+                h, m = at.hour, at.minute
+                label = "아침" if 5 <= h < 12 else "낮" if 12 <= h < 17 else "저녁"
+                w_parts.append(f"{label} {row['weight_kg']}kg")
+            except Exception:
+                continue
+        if w_parts:
+            parts.append("[오늘 몸무게 기록]\n" + ", ".join(w_parts))
+
+    return "\n\n".join(parts)
 
 
 def _needs_calendar_context(user_text: str) -> bool:
@@ -349,24 +513,42 @@ def _needs_calendar_context(user_text: str) -> bool:
     return any(k in user_text for k in kw)
 
 
+_PROFILE_KEYWORDS = (
+    "넌", "너는", "이름은", "이름이", "불러줘", "불러",
+    "반말", "존댓말", "말투", "설정", "커스텀",
+    "앞으로", "지시사항", "규칙", "취소해줘",
+)
+
+_LIFELOG_KEYWORDS = (
+    "운동", "걸었", "달렸", "헬스", "스트레칭", "자전거",
+    "아침 먹", "점심 먹", "저녁 먹", "간식", "먹었어", "먹었다",
+    "일기", "메모해줘", "기록해줘", "오늘 어땠",
+    "수면 어때", "컨디션", "에너지 점수", "라이프로그",
+    "이번주 운동", "이번달", "최근 한달", "패턴 알려",
+)
+
+
 def _select_tools(user_text: str):
     """요청 유형에 따라 필요한 도구만 보냄."""
     text = user_text.strip()
     has_add = any(k in text for k in ("추가", "등록", "잡아", "넣어"))
     has_del = any(k in text for k in ("삭제", "제거", "취소", "없애"))
     has_done = any(k in text for k in ("완료", "끝냈", "끝냄", "끝났"))
-    has_calendar = _needs_calendar_context(text)
+    has_profile = any(k in text for k in _PROFILE_KEYWORDS)
+    has_lifelog = any(k in text for k in _LIFELOG_KEYWORDS)
 
     tools = []
+    if has_profile:
+        tools.append(PROFILE_TOOL)
     if has_add:
         tools.extend([CALENDAR_TOOLS[0], CALENDAR_TOOLS[1]])
     if has_del:
         tools.extend([CALENDAR_TOOLS[2], CALENDAR_TOOLS[3], CALENDAR_TOOLS[4], CALENDAR_TOOLS[5]])
     if has_done:
         tools.append(CALENDAR_TOOLS[6])
-    if has_calendar and not tools:
-        # 조회/판단만 필요한 경우 (도구는 없어도 됨)
-        tools = []
+    if has_lifelog:
+        tools.extend(LIFELOG_TOOLS)
+
     # 중복 제거 (name 기준)
     seen = set()
     uniq = []
@@ -691,17 +873,20 @@ def _handle_daily_summary(text: str) -> str:
 
 
 def _handle_weekly_summary(text: str) -> str:
-    """이번 주 일정/집중 작업 시간 간단 요약."""
+    """이번 주 종합 리포트 (weekly_report 모듈 우선, 폴백: 캘린더 요약)."""
+    weeks_ago = 1 if re.search(r"지난\s*(주|번주)", text) else 0
+    try:
+        from weekly_report import get_weekly_report_text
+        return get_weekly_report_text(weeks_ago=weeks_ago)
+    except Exception:
+        pass
+    # ── 폴백: 캘린더 기반 간단 요약 ─────────────────────────────────
     today = datetime.now().date()
-    # 월요일을 주 시작으로 계산
-    monday = today - timedelta(days=today.weekday())
+    monday = today - timedelta(days=today.weekday()) - timedelta(weeks=weeks_ago)
     sunday = monday + timedelta(days=6)
-
     start = f"{monday.strftime('%Y-%m-%d')}T00:00:00"
     end = f"{sunday.strftime('%Y-%m-%d')}T23:59:59"
-
     events = list_events(start_date=start, end_date=end)
-
     total_minutes = 0
     focus_minutes = 0
     for e in events:
@@ -714,21 +899,29 @@ def _handle_weekly_summary(text: str) -> str:
         total_minutes += dur
         if _is_focus_work_title(e.get("title") or ""):
             focus_minutes += dur
-
     ev_count = len(events)
+    if ev_count == 0:
+        label = "지난 주" if weeks_ago else "이번 주"
+        return f"{label}엔 아직 일정이 없어요. 이번 주 목표 한두 개 정해 보는 것도 좋을 것 같아요."
     total_hours = total_minutes / 60.0
     focus_hours = focus_minutes / 60.0
     avg_focus_per_day = focus_hours / 7.0 if focus_hours > 0 else 0.0
-
-    if ev_count == 0:
-        return "이번 주엔 아직 일정이 없어요. 이번 주 목표 한두 개 정해 보는 것도 좋을 것 같아요."
-
-    msg = (
-        f"이번 주는 총 {ev_count}개 일정이 있고, 전체 약 {total_hours:.1f}시간이에요. "
-        f"운동·공부·일 같은 집중 작업은 약 {focus_hours:.1f}시간, 하루 평균 {avg_focus_per_day:.1f}시간 정도예요. "
+    return (
+        f"{'지난 주' if weeks_ago else '이번 주'}는 총 {ev_count}개 일정이 있고, 전체 약 {total_hours:.1f}시간이에요. "
+        f"집중 작업은 약 {focus_hours:.1f}시간, 하루 평균 {avg_focus_per_day:.1f}시간 정도예요. "
         "너무 벅차면 일부는 다음 주로 미루거나 휴식 시간 좀 더 넣어 보세요."
     )
-    return msg
+
+
+def _handle_monthly_summary(text: str) -> str:
+    """이번 달 / 지난 달 종합 리포트."""
+    months_ago = 1 if re.search(r"지난\s*(달|달|월)", text) else 0
+    try:
+        from weekly_report import get_monthly_report_text
+        return get_monthly_report_text(months_ago=months_ago)
+    except Exception as e:
+        label = "지난 달" if months_ago else "이번 달"
+        return f"{label} 리포트를 불러오는 중 오류가 발생했어요: {e}"
 
 
 def _handle_leave_home_checklist(text: str) -> str:
@@ -895,6 +1088,10 @@ def _handle_wake_recommend(text: str) -> str:
     if not wake_time or not first_event:
         return "그 날엔 아직 일정이 없어서 기상 시간 추천이 어렵네요. 일정 먼저 넣어 주시면 계산해 드릴게요."
 
+    # 기상 알람 자동 등록 (wake_up → 아침 멘트 + 5분 재촉)
+    trigger_at = wake_time.isoformat(timespec="seconds")
+    add_alarm(user_id="default", trigger_at=trigger_at, title="기상", alarm_type="wake_up")
+
     # 전날 마지막 일정과의 수면 시간 계산 (수면 부족 가드)
     prev_day = base - timedelta(days=1)
     prev_str = prev_day.strftime("%Y-%m-%d")
@@ -911,6 +1108,7 @@ def _handle_wake_recommend(text: str) -> str:
             continue
 
     msg = generate_wake_message(wake_time, first_event, base)
+    msg += " 그 시간에 깨워줄게요."
 
     if last_end is not None:
         sleep_hours = (wake_time - last_end).total_seconds() / 3600.0
@@ -924,6 +1122,53 @@ def _handle_wake_recommend(text: str) -> str:
         first_event.get("title"),
     )
     return msg
+
+
+def _handle_wake_up_at_time(text: str) -> str:
+    """'7시에 깨워줘', '오후 7시에 깨워줘', '내일 6시 30분에 깨워줘' → 해당 시각에 wake_up 알람 등록. 오전/오후 구분."""
+    base = datetime.now()
+    if "모레" in text:
+        base = base + timedelta(days=2)
+    elif "내일" in text:
+        base = base + timedelta(days=1)
+    hour, minute = None, 0
+    # 오후/저녁/밤 → PM(13~23), 오전/아침 없거나 있으면 AM(0~11). 구분 없으면 기상이라 오전으로 간주
+    is_pm = bool(re.search(r"(오후|저녁|밤)\s*(\d{1,2})\s*시|(\d{1,2})\s*시\s*(오후|저녁|밤)", text))
+    if "반" in text:
+        m = re.search(r"(\d{1,2})\s*시\s*반", text)
+        if m:
+            hour = int(m.group(1))
+            minute = 30
+    if hour is None:
+        m = re.search(r"(\d{1,2})\s*시\s*(\d{1,2})?\s*분?", text)
+        if m:
+            hour = int(m.group(1))
+            minute = int(m.group(2)) if m.group(2) else 0
+        if hour is None:
+            m = re.search(r"깨워.*(\d{1,2})\s*시", text)
+            if m:
+                hour = int(m.group(1))
+                minute = 0
+    if hour is None:
+        return "몇 시에 깨울지 말해 줄래요? 예: 7시에 깨워줘, 오후 7시에 깨워줘, 내일 6시 30분에 깨워줘."
+    # 12시: 오전 12시=0(자정), 오후 12시=12(낮). 1~11: 오후면 +12
+    if is_pm and 1 <= hour <= 11:
+        hour += 12
+    elif is_pm and hour == 12:
+        hour = 12  # 오후 12시 = 정오
+    elif not is_pm and hour == 12:
+        hour = 0   # 오전 12시 = 자정
+    wake_dt = base.replace(hour=hour % 24, minute=minute, second=0, microsecond=0)
+    now = datetime.now()
+    # 구분 없이 "7시"만 말한 경우: 이미 그 시각이 지났으면 오후로 해석 (오전 5시에 "7시" → 오전 7시, 오전 8시에 "7시" → 오후 7시)
+    if not is_pm and 1 <= hour <= 11 and wake_dt <= now and base.date() == now.date():
+        wake_dt = base.replace(hour=hour + 12, minute=minute, second=0, microsecond=0)
+    if wake_dt <= now:
+        wake_dt = wake_dt + timedelta(days=1)
+    trigger_at = wake_dt.isoformat(timespec="seconds")
+    add_alarm(user_id="default", trigger_at=trigger_at, title="기상", alarm_type="wake_up")
+    t_txt = _format_korean_time(wake_dt)
+    return f"{t_txt}에 깨워줄게요."
 
 
 def _handle_duplicate_events(text: str) -> str:
@@ -968,6 +1213,81 @@ def _handle_now_time(text: str) -> str:
     now = datetime.now()
     t_txt = _format_korean_time(now)
     return f"지금은 {t_txt}예요."
+
+
+def _time_of_day_label(dt: datetime) -> str:
+    """기록 시각 기준 아침/낮/저녁 (응답 문장용, DB는 recorded_at 그대로)."""
+    h = dt.hour
+    if 5 <= h < 12:
+        return "아침"
+    if 12 <= h < 17:
+        return "낮"
+    return "저녁"
+
+
+def _handle_weight_record(text: str) -> str:
+    """
+    '오늘 70키로야', '몸무게 65' 등 → weight_logs에 기록. recorded_at은 현재 시각 저장.
+    응답은 짧게: 아침/저녁 몸무게 몇 kg로 저장했습니다.
+    """
+    weight = None
+    for pat in (
+        r"몸무게\s*(\d+(?:\.\d+)?)\s*(?:키로|kg|킬로)?",
+        r"(\d+(?:\.\d+)?)\s*(?:키로|kg|킬로)",
+        r"(?:아침|저녁|낮)\s*(?:에)?\s*(\d+(?:\.\d+)?)\s*(?:키로|kg|킬로)?",
+        r"(?:오늘)\s*(?:아침|저녁)?\s*(\d+(?:\.\d+)?)\s*(?:키로|kg|킬로)?",
+    ):
+        m = re.search(pat, text, re.IGNORECASE)
+        if m:
+            try:
+                weight = float(m.group(1))
+                break
+            except (ValueError, IndexError):
+                continue
+    if weight is None:
+        return "몸무게를 잘 못 알아들었어요. '오늘 70키로야'처럼 말해 줄래요?"
+
+    if not (20 <= weight <= 300):
+        return "몸무게가 보통 범위 밖인 것 같아요. 다시 한 번 말해 줄래요?"
+
+    now = datetime.now()
+    recorded_at = now.isoformat(timespec="seconds")
+    add_weight_log(user_id="default", weight_kg=weight, recorded_at=recorded_at)
+    label = _time_of_day_label(now)
+    return f"{label} 몸무게 {weight}kg로 저장해 뒀어요."
+
+
+def _handle_weight_query(text: str) -> str:
+    """오늘 몸무게 기록 요약 (아침/저녁만, 토큰 절약)."""
+    logs = get_today_weight_logs(user_id="default")
+    if not logs:
+        return "오늘은 아직 몸무게 기록이 없어요. 재보고 말해 주시면 저장해 줄게요."
+    parts = []
+    for row in logs:
+        try:
+            at = datetime.fromisoformat(row["recorded_at"])
+            label = _time_of_day_label(at)
+            w = row["weight_kg"]
+            parts.append(f"{label} {w}kg")
+        except Exception:
+            continue
+    if not parts:
+        return "오늘 몸무게 기록은 있는데, 읽는 중에 오류가 났어요."
+    return "오늘 기록: " + ", ".join(parts) + "."
+
+
+def _handle_water_record(text: str) -> str:
+    """'물 마셨어', '물 한 잔 마셔' → water_logs에 1잔 기록."""
+    add_water_log(user_id="default")
+    return "물 한 잔 기록해 뒀어요."
+
+
+def _handle_water_query(text: str) -> str:
+    """'오늘 물 몇 잔 마셨어?' → 오늘 water_logs 개수."""
+    n = get_today_water_count(user_id="default")
+    if n == 0:
+        return "오늘은 아직 물 기록이 없어요. 마시고 말해 주시면 기록할게요."
+    return f"오늘 물 {n}잔 기록돼 있어요."
 
 
 def _handle_weather_query(text: str) -> str:
@@ -1305,6 +1625,16 @@ RULES = [
         "handler": _handle_now_time,
     },
     {
+        "name": "weight_query",
+        "pattern": r"(오늘\s*)?몸무게\s*(어때|얼마|알려|보여|확인)",
+        "handler": _handle_weight_query,
+    },
+    {
+        "name": "weight_record",
+        "pattern": r"(몸무게\s*\d|\d+\s*(키로|kg|킬로)|(아침|저녁|낮)\s*\d)",
+        "handler": _handle_weight_record,
+    },
+    {
         "name": "weather_query",
         "pattern": r"(오늘|지금).*(날씨|기온)|날씨(가|는|좀|어때|어떄| 어떠냐| 알려줘)|기온이",
         # 집 위치 설정 문장과 섞여 있으면 이 규칙은 건너뛰고,
@@ -1329,8 +1659,13 @@ RULES = [
     },
     {
         "name": "weekly_summary",
-        "pattern": r"(이번주|이번 주).*(정리|요약|리포트|리뷰|회고)",
+        "pattern": r"(이번\s*주|지난\s*주|이번주|지난주).*(정리|요약|리포트|리뷰|회고|알려줘|보여줘)",
         "handler": _handle_weekly_summary,
+    },
+    {
+        "name": "monthly_summary",
+        "pattern": r"(이번\s*달|지난\s*달|이번달|지난달|이번\s*월|지난\s*월).*(정리|요약|리포트|리뷰|회고|알려줘|보여줘)",
+        "handler": _handle_monthly_summary,
     },
     {
         "name": "leave_home_checklist",
@@ -1353,9 +1688,24 @@ RULES = [
         "handler": _handle_relative_alarm,
     },
     {
+        "name": "wake_up_at_time",
+        "pattern": r"(\d{1,2})\s*시(\s*\d{1,2}\s*분?|\s*반)?\s*(에)?\s*깨워|깨워.*(\d{1,2})\s*시",
+        "handler": _handle_wake_up_at_time,
+    },
+    {
         "name": "wake_recommend",
         "pattern": r"(오늘|내일).*(깨워|기상|알람)",
         "handler": _handle_wake_recommend,
+    },
+    {
+        "name": "water_record",
+        "pattern": r"물\s*(마셨어|마셔|한\s*잔\s*마셔)",
+        "handler": _handle_water_record,
+    },
+    {
+        "name": "water_query",
+        "pattern": r"(오늘\s*)?물\s*(몇\s*잔|얼마나)\s*(마셨어|드셨어)",
+        "handler": _handle_water_query,
     },
     {
         "name": "today_events_simple",
@@ -1478,6 +1828,96 @@ def _run_tool(name: str, args: dict, user_text: str = "") -> str:
         if name == "complete_task":
             complete_task(args["task_id"])
             return "할일 완료 처리해 뒀어요."
+        if name == "update_user_preference":
+            key = args.get("key", "")
+            value = args.get("value", "")
+            if key == "show_profile":
+                return profile_summary()
+            return update_preference(key, value)
+
+        # ── 라이프로그 도구 ──────────────────────────────────────────────
+        if name == "add_exercise":
+            from db.lifelog import add_exercise as _add_exercise
+            _add_exercise(
+                exercise_type=args.get("exercise_type", "운동"),
+                duration_minutes=int(args.get("duration_minutes", 30)),
+                note=args.get("note"),
+            )
+            t = args.get("exercise_type", "운동")
+            m = args.get("duration_minutes", 30)
+            return f"{t} {m}분 운동 기록했어요! 오늘 총 운동 시간에 합산됐어요."
+
+        if name == "add_meal":
+            from db.lifelog import add_meal as _add_meal
+            _MEAL_KO = {"breakfast": "아침", "lunch": "점심", "dinner": "저녁", "snack": "간식"}
+            mt = args.get("meal_type", "meal")
+            desc = args.get("description", "")
+            _add_meal(meal_type=mt, description=desc)
+            return f"{_MEAL_KO.get(mt, mt)} 식사 기록했어요. ({desc})"
+
+        if name == "add_journal":
+            from db.lifelog import add_journal as _add_journal
+            _add_journal(
+                content=args.get("content", ""),
+                mood=args.get("mood"),
+                mood_score=args.get("mood_score"),
+                tags=args.get("tags"),
+            )
+            return "오늘 일기 저장했어요."
+
+        if name == "query_lifelog":
+            from db.lifelog import (
+                list_exercise_logs, list_meal_logs, list_journals,
+                format_lifelog_for_gpt,
+            )
+            from db.sleep_log import format_sleep_for_gpt, get_sleep_stats
+            qt = args.get("query_type", "weekly_summary")
+            days = int(args.get("days", 7))
+
+            if qt == "sleep":
+                return format_sleep_for_gpt(user_id="default", days=days)
+            elif qt == "exercise":
+                logs = list_exercise_logs("default", days)
+                if not logs:
+                    return f"최근 {days}일간 운동 기록이 없어요."
+                total = sum(e.get("duration_minutes", 0) or 0 for e in logs)
+                return f"최근 {days}일 운동: {len(logs)}회, 총 {total}분\n" + "\n".join(
+                    f"  - {e['recorded_at'][:10]} {e['exercise_type']} {e.get('duration_minutes',0)}분"
+                    for e in logs[:5]
+                )
+            elif qt == "meal":
+                logs = list_meal_logs("default", days)
+                if not logs:
+                    return f"최근 {days}일간 식사 기록이 없어요."
+                return f"최근 {days}일 식사 기록 {len(logs)}개:\n" + "\n".join(
+                    f"  - {l['recorded_at'][:10]} {l['meal_type']}: {l['description']}"
+                    for l in logs[:7]
+                )
+            elif qt == "journal":
+                journals = list_journals("default", days)
+                if not journals:
+                    return f"최근 {days}일간 일기 기록이 없어요."
+                return "\n".join(
+                    f"[{j['entry_date']}] {j.get('mood','')} {j['content'][:80]}"
+                    for j in journals[:5]
+                )
+            elif qt == "condition":
+                from condition_score import get_score_summary
+                return get_score_summary()
+            elif qt == "weekly_summary":
+                from weekly_report import get_weekly_report_text
+                weeks_ago = 1 if days > 7 else 0
+                return get_weekly_report_text(weeks_ago=weeks_ago)
+            elif qt == "monthly_summary":
+                from weekly_report import get_monthly_report_text
+                return get_monthly_report_text(months_ago=0)
+            else:
+                return format_lifelog_for_gpt("default", days)
+
+        if name == "get_condition_score":
+            from condition_score import get_score_summary
+            return get_score_summary()
+
     except Exception as e:
         return f"실행 중 오류: {e}"
     return "알 수 없는 도구입니다."
@@ -1511,10 +1951,32 @@ def get_gpt_response(client: OpenAI, history: list[dict], user_text: str) -> tup
         logger.info("Local response selected. user_text=%r answer=%r", user_text, local_answer)
         return local_answer, new_history
 
-    system_content = SYSTEM_PROMPT
+    profile_prompt = build_profile_prompt()
+    # ── 컨디션 스코어 컨텍스트 ────────────────────────────────────────
+    condition_ctx = ""
+    try:
+        from condition_score import get_today_score
+        condition_ctx = "\n\n" + get_today_score().for_gpt()
+    except Exception:
+        pass
+    # ── 무드 트래커 컨텍스트 ──────────────────────────────────────────
+    mood_ctx = ""
+    try:
+        from mood_tracker import MoodTracker
+        # history의 마지막 몇 개 사용자 발화를 분석에 활용
+        recent_texts = [
+            m["content"] for m in (history or [])[-10:]
+            if m.get("role") == "user"
+        ]
+        mood_state = MoodTracker().analyze(recent_texts=recent_texts, user_id="default")
+        mood_ctx = mood_state.for_gpt()
+    except Exception:
+        pass
+    base_prompt = SYSTEM_PROMPT + profile_prompt + condition_ctx + mood_ctx
+    system_content = base_prompt
     if _needs_calendar_context(user_text):
         calendar_ctx = _get_calendar_context()
-        system_content = f"{SYSTEM_PROMPT}\n\n{calendar_ctx}"
+        system_content = f"{base_prompt}\n\n{calendar_ctx}"
 
     messages = [{"role": "system", "content": system_content}]
     max_items = MAX_HISTORY_PAIRS * 2
@@ -1568,12 +2030,27 @@ def get_gpt_response(client: OpenAI, history: list[dict], user_text: str) -> tup
 
 
 def speak_tts(client: OpenAI, text: str) -> None:
-    """TTS API로 텍스트를 음성으로 재생 (사운드디바이스로 직접 출력)"""
-    # 입력 문자열 길이 기반으로 TTS 비용 추정 (tts-1: $0.015 / 1K chars)
-    chars = len(text or "")
+    """
+    텍스트를 음성으로 재생.
+
+    USE_LOCAL_TTS=True  → edge-tts (로컬, 무료, 인터넷 필요)
+    USE_LOCAL_TTS=False → OpenAI TTS API (유료)
+    로컬 실패 시 자동으로 API 폴백.
+    """
+    if not text:
+        return
+
+    if USE_LOCAL_TTS:
+        import local_tts
+        success = local_tts.speak(text, voice=LOCAL_TTS_VOICE, output_device=OUTPUT_DEVICE)
+        if success:
+            return
+        logger.warning("로컬 TTS 실패 → OpenAI TTS API 폴백")
+
+    # OpenAI TTS API
+    chars = len(text)
     tts_usd = (chars / 1000.0) * TTS1_USD_PER_1K_CHAR
-    if chars > 0:
-        logger.info("TTS usage: chars=%d usd=%.6f", chars, tts_usd)
+    logger.info("TTS API usage: chars=%d usd=%.6f", chars, tts_usd)
 
     audio_resp = client.audio.speech.create(
         model=TTS_MODEL,
@@ -1581,8 +2058,7 @@ def speak_tts(client: OpenAI, text: str) -> None:
         input=text,
         response_format="wav",
     )
-    # wav 바이트를 메모리에서 바로 디코딩해서 재생
-    audio_bytes = audio_resp.read()  # HttpxBinaryResponseContent -> raw bytes
+    audio_bytes = audio_resp.read()
     data, samplerate = sf.read(io.BytesIO(audio_bytes), dtype="float32")
     sd.play(data, samplerate, device=OUTPUT_DEVICE)
     sd.wait()
@@ -1610,65 +2086,175 @@ def main():
     print("  🤖 AI Daily Manager - 음성 비서")
     print("  마이크 → Whisper → GPT → 텍스트 + 캘린더 연동")
     print("=" * 50)
-    print("  Enter: 녹음 | q: 종료 | h: 대화 초기화")
+
+    # ── 화자 인증 초기화 ────────────────────────────────────────────────
+    from voice_verifier import VoiceVerifier
+    _voice_verifier = VoiceVerifier()
+    if _voice_verifier.is_registered:
+        print(f"  🔐 화자 인증 활성: {_voice_verifier.name} (임계값 {_voice_verifier.threshold:.0%})")
+    else:
+        print("  🔓 화자 인증 비활성  →  python voice_registrar.py --name 이름")
+
+    # ── 웨이크워드 초기화 ────────────────────────────────────────────────
+    import threading as _threading
+    _wake_event = _threading.Event()   # 웨이크워드 감지 신호
+
+    _wake_listener = None
+    _wake_mode = False
+    try:
+        from wake_word_listener import WakeWordListener
+        _wake_listener = WakeWordListener(on_wake=lambda: _wake_event.set())
+        _wake_listener.start()
+        _wake_mode = True
+        print("  🎙  웨이크워드 활성: \"자비스\" 라고 부르면 시작해요")
+    except Exception as _we:
+        print(f"  ⚠  웨이크워드 비활성 ({_we})")
+        print("     설치: pip install faster-whisper")
+        print("  Enter: 녹음 | q: 종료 | h: 대화 초기화")
+
     print("=" * 50)
 
     history: list[dict] = []
 
-    while True:
-        try:
-            user_input = input("\n▶ Enter를 눌러 녹음 시작 (또는 q: 종료, h: 기억 초기화): ").strip().lower()
-            if user_input == "q":
-                print("👋 종료합니다.")
-                break
-            if user_input == "h":
-                history = []
-                print("   🧹 대화 기록이 초기화되었습니다.")
-                continue
+    def _process_command():
+        """녹음 → 화자 인증 → Whisper → GPT → TTS 공통 처리"""
+        nonlocal history
 
-            # VAD 기반 자유 발화 녹음 (말이 끝날 때까지 듣기)
-            audio_path = record_audio_vad()
+        # 웨이크워드 리스너가 같은 마이크를 쓰므로, 명령 녹음 중 일시 중단
+        if _wake_listener:
+            _wake_listener.pause(duration=8.0)
 
+        audio_path = record_audio_vad()
+
+        # 화자 인증
+        if _voice_verifier.is_registered:
             try:
-                transcribed = transcribe_with_whisper(client, audio_path)
-            finally:
-                audio_path.unlink(missing_ok=True)
+                audio_data, sr = sf.read(str(audio_path), dtype="float32")
+                if audio_data.ndim > 1:
+                    audio_data = audio_data[:, 0]
+                v_result = _voice_verifier.verify(audio_data, sr)
+                if not v_result.is_me:
+                    print(
+                        f"   🔒 등록된 목소리가 아닙니다. "
+                        f"(유사도: {v_result.similarity:.0%} / 기준: {v_result.threshold:.0%})"
+                    )
+                    audio_path.unlink(missing_ok=True)
+                    return
+            except Exception:
+                pass
 
-            if not transcribed or not transcribed.strip():
-                print("   ⚠ 음성이 감지되지 않았습니다. 다시 시도해 주세요.")
-                continue
+        try:
+            transcribed = transcribe_with_whisper(client, audio_path)
+        finally:
+            audio_path.unlink(missing_ok=True)
 
-            print(f"\n   📝 인식된 말: {transcribed}")
-            logger.info("STT recognized text: %r", transcribed)
+        if not transcribed or not transcribed.strip():
+            print("   ⚠ 음성이 감지되지 않았습니다.")
+            return
 
-            # 노이즈 필터: 너무 짧거나 한글이 없는 등 의미 없는 경우
-            if not _is_valid_user_text(transcribed):
-                msg = _get_guard_response("noise")
-                logger.info("User text filtered as noise. text=%r", transcribed)
-                print(f"\n   🤖 AI 응답:\n   {msg}\n")
-                if TTS_ENABLED:
-                    try:
-                        speak_tts(client, msg)
-                    except Exception as tts_err:
-                        print(f"   ⚠ TTS 재생 실패 (텍스트는 출력됨): {tts_err}")
-                        error_logger.exception("TTS error (noise response)")
-                continue
+        print(f"\n   📝 인식된 말: {transcribed}")
+        logger.info("STT recognized text: %r", transcribed)
 
-            answer, history = get_gpt_response(client, history, transcribed)
-            print(f"\n   🤖 AI 응답:\n   {answer}\n")
+        if not _is_valid_user_text(transcribed):
+            msg = _get_guard_response("noise")
+            logger.info("User text filtered as noise. text=%r", transcribed)
+            print(f"\n   🤖 AI 응답:\n   {msg}\n")
             if TTS_ENABLED:
                 try:
-                    speak_tts(client, answer)
+                    speak_tts(client, msg)
                 except Exception as tts_err:
-                    print(f"   ⚠ TTS 재생 실패 (텍스트는 출력됨): {tts_err}")
-                    error_logger.exception("TTS error")
+                    print(f"   ⚠ TTS 재생 실패: {tts_err}")
+                    error_logger.exception("TTS error (noise response)")
+            return
 
-        except KeyboardInterrupt:
-            print("\n👋 종료합니다.")
-            break
-        except Exception as e:
-            print(f"   ❌ 오류: {e}")
-            error_logger.exception("Unhandled error in main loop")
+        answer, history = get_gpt_response(client, history, transcribed)
+        print(f"\n   🤖 AI 응답:\n   {answer}\n")
+        if TTS_ENABLED:
+            try:
+                speak_tts(client, answer)
+            except Exception as tts_err:
+                print(f"   ⚠ TTS 재생 실패: {tts_err}")
+                error_logger.exception("TTS error")
+
+    try:
+        if _wake_mode:
+            # ── 웨이크워드 모드 ─────────────────────────────────────────
+            print("\n  대기 중... \"자비스\" 라고 부르거나 Enter를 눌러 시작")
+            print("  (q + Enter: 종료  |  h + Enter: 대화 초기화)\n")
+
+            import select
+            import sys as _sys
+
+            while True:
+                # 웨이크워드 또는 키 입력 대기 (0.2초 폴링)
+                _wake_event.wait(timeout=0.2)
+
+                # 키보드 입력 확인 (논블로킹)
+                kb_input = ""
+                if _sys.platform == "win32":
+                    import msvcrt
+                    if msvcrt.kbhit():
+                        line_chars = []
+                        while True:
+                            ch = msvcrt.getwche()
+                            if ch in ("\r", "\n"):
+                                print()
+                                break
+                            line_chars.append(ch)
+                        kb_input = "".join(line_chars).strip().lower()
+                else:
+                    rlist, _, _ = select.select([_sys.stdin], [], [], 0)
+                    if rlist:
+                        kb_input = _sys.stdin.readline().strip().lower()
+
+                if kb_input == "q":
+                    print("👋 종료합니다.")
+                    break
+                if kb_input == "h":
+                    history = []
+                    print("   🧹 대화 기록 초기화\n")
+                    continue
+
+                # 웨이크워드 또는 Enter 트리거
+                if _wake_event.is_set() or kb_input == "":
+                    if _wake_event.is_set():
+                        print("\n  [자비스 감지] 명령을 말씀하세요!")
+                        if TTS_ENABLED:
+                            try:
+                                speak_tts(client, "네, 말씀하세요.")
+                            except Exception:
+                                pass
+                        time.sleep(0.6)  # TTS 시작 대기
+                    _wake_event.clear()
+                    try:
+                        _process_command()
+                    except Exception as e:
+                        print(f"   ❌ 오류: {e}")
+                        error_logger.exception("Command processing error")
+                    print("\n  대기 중... \"자비스\" 라고 부르거나 Enter를 눌러 시작")
+
+        else:
+            # ── Enter 모드 (fallback) ────────────────────────────────────
+            while True:
+                user_input = input("\n▶ Enter를 눌러 녹음 시작 (q: 종료, h: 초기화): ").strip().lower()
+                if user_input == "q":
+                    print("👋 종료합니다.")
+                    break
+                if user_input == "h":
+                    history = []
+                    print("   🧹 대화 기록 초기화")
+                    continue
+                try:
+                    _process_command()
+                except Exception as e:
+                    print(f"   ❌ 오류: {e}")
+                    error_logger.exception("Command processing error")
+
+    except KeyboardInterrupt:
+        print("\n👋 종료합니다.")
+    finally:
+        if _wake_listener:
+            _wake_listener.stop()
 
 
 if __name__ == "__main__":

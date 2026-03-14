@@ -1,13 +1,14 @@
 -- ============================================================
--- AI Daily Manager - 자체 DB 스키마 (캘린더·일정·알람)
--- SQLite 호환 (라즈베리파이/Windows/Linux 공통)
+-- AI Daily Manager - DB 스키마
+-- SQLite + PostgreSQL 공통 호환
+-- CURRENT_TIMESTAMP = 두 DB 모두 지원
 -- ============================================================
 
 -- 사용자 (다중 사용자 대비, MVP에선 1인도 가능)
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     name TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
 );
 
 -- 일정 (events)
@@ -20,30 +21,30 @@ CREATE TABLE IF NOT EXISTS events (
     end_at TEXT NOT NULL,
     location TEXT,
     category TEXT,               -- work, personal, study, exercise, meeting, etc.
-    priority INTEGER DEFAULT 1,   -- 1~5 (5가 가장 높음)
-    is_all_day INTEGER DEFAULT 0, -- 0/1
-    recurrence_rule TEXT,        -- "daily", "weekly", "RRULE" 등 (나중에)
+    priority INTEGER DEFAULT 1,  -- 1~5 (5가 가장 높음)
+    is_all_day INTEGER DEFAULT 0,
+    recurrence_rule TEXT,
     is_completed INTEGER DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
     FOREIGN KEY (user_id) REFERENCES users(id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_user_start ON events(user_id, start_at);
 CREATE INDEX IF NOT EXISTS idx_events_user_completed ON events(user_id, is_completed);
 
--- 할일 (tasks) - 일정과 별도, due만 있음
+-- 할일 (tasks)
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
     title TEXT NOT NULL,
     description TEXT,
-    due_at TEXT,                 -- 마감일시 (nullable)
+    due_at TEXT,
     priority INTEGER DEFAULT 1,
     is_completed INTEGER DEFAULT 0,
     completed_at TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
     FOREIGN KEY (user_id) REFERENCES users(id)
 );
 
@@ -53,13 +54,15 @@ CREATE INDEX IF NOT EXISTS idx_tasks_user_due ON tasks(user_id, due_at);
 CREATE TABLE IF NOT EXISTS alarms (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
-    event_id TEXT,               -- 연동 일정 (nullable = 단독 알람)
-    task_id TEXT,                -- 연동 할일 (nullable)
-    trigger_at TEXT NOT NULL,    -- 알람 울릴 시각
-    alarm_type TEXT,             -- schedule_reminder, wake_up, custom
-    title TEXT,                  -- "30분 뒤 출발"
+    event_id TEXT,
+    task_id TEXT,
+    trigger_at TEXT NOT NULL,
+    alarm_type TEXT,
+    title TEXT,
     is_triggered INTEGER DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    escalation_count INTEGER DEFAULT 0,
+    last_escalation_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
     FOREIGN KEY (user_id) REFERENCES users(id),
     FOREIGN KEY (event_id) REFERENCES events(id),
     FOREIGN KEY (task_id) REFERENCES tasks(id)
@@ -67,28 +70,124 @@ CREATE TABLE IF NOT EXISTS alarms (
 
 CREATE INDEX IF NOT EXISTS idx_alarms_trigger ON alarms(trigger_at, is_triggered);
 
--- 수면 기록 (카메라 행동 감지로 자동 저장)
+-- 수면 기록
 CREATE TABLE IF NOT EXISTS sleep_logs (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
-    sleep_at TEXT NOT NULL,          -- 취침 시각 (ISO 8601)
-    wake_at TEXT,                    -- 기상 시각 (NULL = 아직 수면 중)
-    duration_minutes INTEGER,        -- 수면 시간(분), wake_at 기록 시 자동 계산
-    sleep_type TEXT DEFAULT 'night', -- 'night' | 'nap' (22시~06시 = night, 그 외 = nap)
-    note TEXT,                       -- 메모 (예: "소파에서 잠든 것 감지")
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    sleep_at TEXT NOT NULL,
+    wake_at TEXT,
+    duration_minutes INTEGER,
+    sleep_type TEXT DEFAULT 'night',
+    note TEXT,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
     FOREIGN KEY (user_id) REFERENCES users(id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_sleep_logs_user_sleep ON sleep_logs(user_id, sleep_at);
 
--- 나중에 Google Calendar 연동 시 사용
+-- 몸무게 기록
+CREATE TABLE IF NOT EXISTS weight_logs (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    weight_kg REAL NOT NULL,
+    note TEXT,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_weight_logs_user_recorded ON weight_logs(user_id, recorded_at);
+
+-- 물 기록
+CREATE TABLE IF NOT EXISTS water_logs (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_water_logs_user_recorded ON water_logs(user_id, recorded_at);
+
+-- 운동 기록
+CREATE TABLE IF NOT EXISTS exercise_logs (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    exercise_type TEXT NOT NULL,
+    duration_minutes INTEGER,
+    note TEXT,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_exercise_logs_user ON exercise_logs(user_id, recorded_at);
+
+-- 식사 기록
+CREATE TABLE IF NOT EXISTS meal_logs (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    meal_type TEXT,
+    description TEXT,
+    note TEXT,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_meal_logs_user ON meal_logs(user_id, recorded_at);
+
+-- 하루 일기 / 메모
+CREATE TABLE IF NOT EXISTS journal_entries (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    entry_date TEXT NOT NULL,
+    content TEXT NOT NULL,
+    mood TEXT,
+    mood_score INTEGER,
+    tags TEXT,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_journal_user_date ON journal_entries(user_id, entry_date);
+
+-- 라이프로그 하이라이트
+CREATE TABLE IF NOT EXISTS lifelog_highlights (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    highlight_date TEXT NOT NULL,
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_highlights_user_date ON lifelog_highlights(user_id, highlight_date);
+
+-- 루틴 패턴
+CREATE TABLE IF NOT EXISTS routine_patterns (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    pattern_name TEXT NOT NULL,
+    typical_hour INTEGER,
+    typical_weekday TEXT,
+    activity_type TEXT,
+    confidence REAL DEFAULT 0.5,
+    observation_count INTEGER DEFAULT 1,
+    last_seen TEXT,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+-- Google Calendar 연동 (예비)
 CREATE TABLE IF NOT EXISTS sync_sources (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
-    source_type TEXT,             -- google_calendar, outlook, etc.
+    source_type TEXT,
     external_id TEXT,
     last_sync_at TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
     FOREIGN KEY (user_id) REFERENCES users(id)
 );

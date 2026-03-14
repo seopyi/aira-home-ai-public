@@ -33,6 +33,11 @@ def _startup():
     init_db()
 
 
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
 def _read_gpt_usage_from_logs():
     """
     voice_assistant.py에서 남기는 로그

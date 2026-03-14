@@ -117,6 +117,29 @@ SYSTEM_PROMPT = (
     "5) 사용자가 묻지 않은 것까지 장황하게 설명"
 )
 
+# ========== 로컬 AI 모드 (비용 절감) ==========
+# True  → 로컬 모델 사용 (무료, 인터넷 없어도 STT 가능)
+# False → OpenAI API 사용 (유료, 더 높은 정확도)
+#
+# 비용 비교 (월 기준, 하루 15회 대화):
+#   USE_LOCAL_STT=True  → STT $0    (faster-whisper base)
+#   USE_LOCAL_STT=False → STT ~$2.7 (Whisper API)
+#   USE_LOCAL_TTS=True  → TTS $0    (edge-tts, Microsoft 무료)
+#   USE_LOCAL_TTS=False → TTS ~$2.7 (OpenAI TTS API)
+USE_LOCAL_STT = True             # faster-whisper 로컬 STT
+USE_LOCAL_TTS = True             # edge-tts 로컬 TTS (인터넷 필요, API 키 불필요)
+
+# faster-whisper 모델 크기
+#   tiny  : ~75MB  한국어 정확도 낮음  (웨이크워드 전용)
+#   base  : ~150MB 한국어 95~97%       ← 권장
+#   small : ~480MB 한국어 98%          (느림)
+LOCAL_STT_MODEL = "base"
+
+# edge-tts 한국어 음성
+#   ko-KR-SunHiNeural  : 여성, 따뜻한 목소리  ← 권장
+#   ko-KR-InJoonNeural : 남성, 차분한 목소리
+LOCAL_TTS_VOICE = "ko-KR-SunHiNeural"
+
 # ========== TTS 사용 여부 ==========
 TTS_ENABLED = True
 
@@ -143,3 +166,18 @@ KMA_NY = int(os.getenv("KMA_NY", "127"))
 # .env에 RTSP_CAMERA_URL 설정 권장 (비밀번호 포함 시 커밋 X)
 # 예: rtsp://admin:비밀번호@172.30.1.99:554
 RTSP_CAMERA_URL = os.getenv("RTSP_CAMERA_URL", "")
+
+# ========== 보안 알림 (Telegram Bot) ==========
+# 설정 방법:
+#   1. Telegram @BotFather → /newbot → 토큰 발급
+#   2. 봇과 대화 후 Chat ID 확인:
+#      https://api.telegram.org/bot<토큰>/getUpdates
+#   3. .env에 아래 값 입력
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID   = os.getenv("TELEGRAM_CHAT_ID", "")
+
+# 긴급 연락처 (112 자동신고 실패 시 백업)
+EMERGENCY_PHONE = os.getenv("EMERGENCY_PHONE", "")
+
+# 112 자동신고까지 대기 시간 (초, 기본 60초)
+ALERT_COUNTDOWN_SECONDS = int(os.getenv("ALERT_COUNTDOWN_SECONDS", "60"))

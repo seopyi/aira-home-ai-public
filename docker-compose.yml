@@ -1,0 +1,70 @@
+# ============================================================
+# 환경변수 우선순위 (높을수록 우선):
+#   1. docker-compose.yml environment 섹션  ← DATABASE_URL 호스트명 덮어씀
+#   2. .env 파일                             ← 공통 설정 (API키, 비밀번호 등)
+#   3. config.py 기본값
+# ============================================================
+
+services:
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: jarvis
+      POSTGRES_USER: jarvis
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-jarvis_secret}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql
+    ports:
+      - "5432:5432"   # 호스트(voice_assistant.py)도 localhost:5432 로 접속 가능
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jarvis -d jarvis"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── FastAPI REST API ─────────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env          # 공통 환경변수 (.env.example 참고)
+    environment:
+      # .env의 DATABASE_URL을 Docker 내부 호스트명(db)으로 덮어씀
+      DATABASE_URL: postgresql://jarvis:${POSTGRES_PASSWORD:-jarvis_secret}@db:5432/jarvis
+    volumes:
+      - ./logs:/app/logs    # 로그 호스트와 공유
+      - ./data:/app/data    # SQLite 폴백 / 기타 데이터
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # ── DB 초기화 (최초 1회 실행 후 종료) ────────────────────────────────────────
+  init:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: python init_db.py
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://jarvis:${POSTGRES_PASSWORD:-jarvis_secret}@db:5432/jarvis
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  postgres_data:
+    driver: local

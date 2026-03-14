@@ -23,13 +23,14 @@ JARVIS Watch - 행동 감지 + 음성 비서 통합 실행기
 from __future__ import annotations
 
 import argparse
+import enum
 import io
 import logging
 import os
 import sys
 import time
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import cv2
@@ -40,6 +41,8 @@ load_dotenv()
 
 from behavior_analyzer import BehaviorAnalyzer, BehaviorState
 from db.sleep_log import start_sleep, end_sleep, get_open_session
+from face_recognizer import FaceRecognizer
+from nap_manager import NapManager
 from config import (
     RTSP_CAMERA_URL,
     TTS_ENABLED,
@@ -47,7 +50,22 @@ from config import (
     TTS_VOICE,
     OUTPUT_DEVICE,
     TTS1_USD_PER_1K_CHAR,
+    USE_LOCAL_TTS,
+    LOCAL_TTS_VOICE,
 )
+
+# ── 지연 임포트 (선택적 모듈) ──────────────────────────────────────────────
+try:
+    from morning_briefing import run_morning_briefing as _run_morning_briefing
+    _HAS_BRIEFING = True
+except ImportError:
+    _HAS_BRIEFING = False
+
+try:
+    from tapo_controller import get_controller as _get_tapo
+    _HAS_TAPO = True
+except ImportError:
+    _HAS_TAPO = False
 
 # ────────────────────────────────────────────────────────────────────────────
 # 로깅
@@ -82,18 +100,30 @@ def speak(text: str, client=None, use_tts: bool = True) -> None:
     print(f"\n[JARVIS {now_str}] {text}\n")
     logger.info("JARVIS: %s", text)
 
-    if not use_tts or client is None:
+    if not use_tts:
         return
 
     def _tts():
         with _tts_lock:
+            # 1) 로컬 TTS (edge-tts) 우선 시도
+            if USE_LOCAL_TTS:
+                try:
+                    import local_tts
+                    if local_tts.speak(text, voice=LOCAL_TTS_VOICE, output_device=OUTPUT_DEVICE):
+                        return
+                except Exception as e:
+                    logger.warning("로컬 TTS 실패 → OpenAI 폴백: %s", e)
+
+            # 2) OpenAI TTS 폴백
+            if client is None:
+                return
             try:
                 import sounddevice as sd
                 import soundfile as sf
 
                 chars = len(text or "")
                 usd = (chars / 1000.0) * TTS1_USD_PER_1K_CHAR
-                logger.info("TTS: chars=%d, usd=%.6f", chars, usd)
+                logger.info("TTS API: chars=%d, usd=%.6f", chars, usd)
 
                 resp = client.audio.speech.create(
                     model=TTS_MODEL,
@@ -139,6 +169,31 @@ def get_today_brief() -> str:
         return ""
 
 
+class HomeAwayMode(enum.Enum):
+    HOME = "재택"
+    AWAY = "외출"
+
+
+def _draw_stranger_notice(frame: np.ndarray):
+    """모르는 사람이 감지됐을 때 화면에 표시"""
+    cv2.putText(
+        frame,
+        "FACE NOT RECOGNIZED",
+        (10, 35),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 50, 220), 2,
+    )
+
+
+def _draw_away_mode(frame: np.ndarray):
+    """외출 모드 중 화면에 표시"""
+    cv2.putText(
+        frame,
+        "AWAY MODE - MONITORING",
+        (10, 35),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 165, 255), 2,
+    )
+
+
 # ────────────────────────────────────────────────────────────────────────────
 # 메인 감시 클래스
 # ────────────────────────────────────────────────────────────────────────────
@@ -163,6 +218,7 @@ class JarvisWatch:
         sitting_alert_min: float = 30.0,
         posture_threshold: float = 50.0,
         away_alert_min: float = 60.0,
+        face_recognition: bool = True,
     ):
         self._camera_src = camera_src
         self._use_tts = use_tts
@@ -179,6 +235,31 @@ class JarvisWatch:
                 logger.warning("OPENAI_API_KEY 없음 → TTS 비활성화")
                 self._use_tts = False
 
+        # 얼굴 인식기 초기화
+        self._face_recognizer: FaceRecognizer | None = None
+        if face_recognition:
+            self._face_recognizer = FaceRecognizer()
+            if not self._face_recognizer.is_registered:
+                logger.warning(
+                    "등록된 얼굴 없음 → 얼굴 인식 비활성. "
+                    "먼저 python face_registrar.py 를 실행하세요."
+                )
+                self._face_recognizer = None
+            else:
+                logger.info("얼굴 인식 활성: name=%s", self._face_recognizer.name)
+
+        # 얼굴 인식 관련 상태
+        self._face_confirmed = False          # 현재 프레임에서 본인 확인됐는지
+        self._face_check_interval = 10        # N 프레임마다 얼굴 인식 실행
+        self._last_face_result = None         # 마지막 인식 결과 캐시
+
+        # 재택/외출 모드
+        self._mode = HomeAwayMode.HOME
+        self._last_owner_seen_at: datetime | None = None   # 마지막으로 주인 얼굴을 본 시각
+        self._away_after_minutes: float = away_alert_min   # 이 시간 이상 미감지 → 외출 모드 전환
+        self._intruder_alerted = False                     # 이번 외출 세션에서 침입자 경고 발송 여부
+        self._mode_check_interval = 60                     # N 프레임마다 모드 전환 체크
+
         # 현재 진행 중인 수면 세션 ID (취침→기상 대응용)
         self._sleep_log_id: str | None = None
         # 앱 재시작 시 이전에 열린 세션 이어받기
@@ -187,6 +268,13 @@ class JarvisWatch:
             self._sleep_log_id = open_session["id"]
             logger.info("이전 수면 세션 이어받음: id=%s, sleep_at=%s",
                         open_session["id"], open_session["sleep_at"])
+
+        # 낮잠 관리자 초기화
+        self._nap_manager = NapManager(
+            speak_fn=speak,
+            client=self._client,
+            use_tts=self._use_tts,
+        )
 
         # 행동 분석기 초기화
         self._analyzer = BehaviorAnalyzer(
@@ -232,14 +320,37 @@ class JarvisWatch:
                     greeting = msg
                     break
 
-            brief = get_today_brief()
-            full_msg = f"{greeting} {sleep_str} 주무셨네요. {brief}"
+            # morning_briefing 모듈이 있으면 풍부한 브리핑, 없으면 기본 브리핑
+            if _HAS_BRIEFING:
+                try:
+                    full_msg = _run_morning_briefing(
+                        client=self._client,
+                        use_tts=False,  # speak()로 직접 재생
+                    )
+                except Exception:
+                    brief = get_today_brief()
+                    full_msg = f"{greeting} {sleep_str} 주무셨네요. {brief}"
+            else:
+                brief = get_today_brief()
+                full_msg = f"{greeting} {sleep_str} 주무셨네요. {brief}"
+
             speak(full_msg, self._client, self._use_tts)
 
+            # Tapo 기상 모드
+            if _HAS_TAPO:
+                try:
+                    _get_tapo().wake_mode()
+                except Exception:
+                    pass
+
+            # 낮잠 타이머 취소 (야간 수면으로 기상한 경우도 포함)
+            self._nap_manager.on_woke_up(sleep_seconds)
+
         def _on_sleep():
-            """취침 감지 → DB 취침 기록 + 음성 알림"""
+            """취침 감지 → DB 취침 기록 + 스마트 낮잠 판단"""
             hour = datetime.now().hour
-            note = "야간 수면 감지" if (hour >= 20 or hour < 6) else "낮잠 감지"
+            is_night = hour >= 20 or hour < 6
+            note = "야간 수면 감지" if is_night else "낮잠 감지"
 
             # DB 취침 기록
             try:
@@ -248,10 +359,17 @@ class JarvisWatch:
             except Exception:
                 logger.exception("수면 기록(start_sleep) 저장 실패")
 
-            if hour >= 20 or hour < 6:
+            if is_night:
+                # Tapo 취침 모드 (조용히)
+                if _HAS_TAPO:
+                    try:
+                        _get_tapo().sleep_mode()
+                    except Exception:
+                        pass
                 speak("잘 자요! 푹 쉬세요.", self._client, self._use_tts)
             else:
-                speak("낮잠 드시는 것 같아요. 편히 쉬세요.", self._client, self._use_tts)
+                # 낮잠 → NapManager가 일정 확인 후 적절하게 반응
+                self._nap_manager.on_sleep_detected()
 
         def _on_sitting_too_long(minutes: float):
             """장시간 착석 → 스트레칭 권유"""
@@ -282,6 +400,78 @@ class JarvisWatch:
         self._analyzer.on_sitting_too_long = _on_sitting_too_long
         self._analyzer.on_posture_bad     = _on_posture_bad
         self._analyzer.on_away_too_long   = _on_away_too_long
+
+    # ── 재택/외출 모드 관리 ────────────────────────────────────────────────
+
+    def _on_owner_seen(self):
+        """주인 얼굴 확인 시 호출 — 재택 모드로 전환"""
+        now = datetime.now()
+        was_away = self._mode == HomeAwayMode.AWAY
+        self._last_owner_seen_at = now
+        self._mode = HomeAwayMode.HOME
+
+        if was_away:
+            self._intruder_alerted = False  # 귀가했으므로 경고 플래그 초기화
+            hour = now.hour
+            if 5 <= hour < 12:
+                greeting = "좋은 아침이에요! 돌아오셨네요."
+            elif 12 <= hour < 18:
+                greeting = "돌아오셨어요! 좋은 오후예요."
+            elif 18 <= hour < 22:
+                greeting = "어서 오세요! 오늘 하루 어떠셨어요?"
+            else:
+                greeting = "늦게 들어오셨네요. 피곤하시죠?"
+            speak(greeting, self._client, self._use_tts)
+            logger.info("귀가 감지 → 재택 모드 전환")
+            # Tapo 귀가 모드
+            if _HAS_TAPO:
+                try:
+                    _get_tapo().home_mode()
+                except Exception:
+                    pass
+
+    def _check_mode_transition(self):
+        """주기적으로 외출 모드 전환 여부 확인"""
+        if self._mode == HomeAwayMode.AWAY:
+            return  # 이미 외출 모드
+        if self._last_owner_seen_at is None:
+            return  # 아직 한 번도 얼굴 확인 안 됨 (초기 상태)
+
+        elapsed = (datetime.now() - self._last_owner_seen_at).total_seconds() / 60
+        if elapsed >= self._away_after_minutes:
+            self._mode = HomeAwayMode.AWAY
+            logger.info("외출 모드 전환 (마지막 감지 %.0f분 전)", elapsed)
+            speak(
+                "자리를 비우신 것 같아요. 외출 모드로 전환할게요. 안전하게 다녀오세요!",
+                self._client,
+                self._use_tts,
+            )
+            # Tapo 외출 모드 (불/플러그 끄기)
+            if _HAS_TAPO:
+                try:
+                    _get_tapo().away_mode()
+                except Exception:
+                    pass
+
+    def _handle_intruder(self, frame: np.ndarray, face_result):
+        """외출 모드 중 모르는 얼굴 감지 시 처리"""
+        if self._intruder_alerted:
+            return  # 이미 이번 외출 세션에서 경고함
+
+        num_faces = getattr(face_result, "num_faces", 0)
+        if num_faces == 0:
+            return  # 얼굴 없음 (오탐 방지)
+
+        self._intruder_alerted = True
+        logger.warning("외출 중 침입자 감지! 얼굴 수=%d", num_faces)
+
+        # TODO: alert_system.py 연결 시 여기서 AlertSystem.trigger(frame, reason) 호출
+        # 현재는 로그 + TTS 경고만 (테스트 모드)
+        speak(
+            "주의! 집에 모르는 사람이 감지됐어요. 확인해 보세요.",
+            self._client,
+            self._use_tts,
+        )
 
     # ── 카메라 루프 ────────────────────────────────────────────────────────
 
@@ -314,13 +504,40 @@ class JarvisWatch:
                     continue
 
                 frame_count += 1
+                display_frame = frame
 
-                # N 프레임마다 분석 (CPU 절약)
+                # ── 얼굴 인식 (N 프레임마다) ──────────────────────────────
+                if (
+                    self._face_recognizer is not None
+                    and frame_count % self._face_check_interval == 0
+                ):
+                    face_result = self._face_recognizer.recognize(frame)
+                    self._face_confirmed = face_result.is_me
+                    self._last_face_result = face_result
+                    display_frame = self._face_recognizer.draw_result(frame, face_result)
+
+                    if face_result.is_me:
+                        self._on_owner_seen()
+                    elif self._mode == HomeAwayMode.AWAY:
+                        # 외출 모드 + 모르는 얼굴 → 침입자 처리
+                        self._handle_intruder(display_frame, face_result)
+
+                # ── 모드 전환 체크 (M 프레임마다) ────────────────────────
+                if frame_count % self._mode_check_interval == 0:
+                    self._check_mode_transition()
+
+                # ── 행동 분석 (N 프레임마다) ─────────────────────────────
                 if frame_count % self._frame_interval == 0:
-                    result = self._analyzer.process_frame(frame)
-                    display_frame = result.annotated_frame
-                else:
-                    display_frame = frame
+                    if self._mode == HomeAwayMode.AWAY:
+                        # 외출 모드: 행동 분석 중단, 모니터링 표시만
+                        _draw_away_mode(display_frame)
+                    elif self._face_recognizer is None or self._face_confirmed:
+                        # 재택 모드 + 본인 확인: 행동 분석 실행
+                        result = self._analyzer.process_frame(display_frame)
+                        display_frame = result.annotated_frame
+                    else:
+                        # 재택 모드인데 모르는 사람: 경고 표시
+                        _draw_stranger_notice(display_frame)
 
                 if self._show_preview:
                     cv2.imshow("JARVIS - Behavior Watch (Q to quit)", display_frame)
@@ -351,6 +568,7 @@ def _parse_args() -> argparse.Namespace:
         help="카메라 번호(0,1,...) 또는 RTSP URL. 미입력 시 config.py 값 사용",
     )
     p.add_argument("--no-tts", action="store_true", help="TTS 비활성화 (터미널 출력만)")
+    p.add_argument("--no-face", action="store_true", help="얼굴 인식 비활성화 (face_recognition 미설치 시)")
     p.add_argument("--show", action="store_true", help="카메라 미리보기 창 표시")
     p.add_argument(
         "--interval",
@@ -397,6 +615,7 @@ def main():
         sitting_alert_min=args.sitting_min,
         posture_threshold=args.posture_threshold,
         away_alert_min=args.away_min,
+        face_recognition=not args.no_face,
     )
     watcher.run()
 

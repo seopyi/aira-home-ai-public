@@ -11,16 +11,18 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from openai import OpenAI
 
 from config import TTS_ENABLED
-from db.calendar import list_pending_alarms, mark_alarm_triggered
+from db.calendar import add_alarm, list_pending_alarms, mark_alarm_triggered, mark_alarm_escalation
 from init_db import init_db
+from morning_script import build_morning_wakeup_script, get_wakeup_followup_scripts
 from voice_assistant import speak_tts
 
 
@@ -45,6 +47,11 @@ if not logger.handlers:
 
 def _build_alarm_message(alarm: dict) -> str:
     """알람 DB 레코드 기반으로 기본 멘트 생성"""
+    atype = (alarm.get("alarm_type") or "").strip()
+    if atype == "wake_up":
+        return build_morning_wakeup_script(user_id="default")
+    if atype == "wake_up_follow":
+        return random.choice(get_wakeup_followup_scripts())
     title = alarm.get("title") or "알람 시간입니다."
     t = alarm.get("trigger_at") or ""
     when = t.replace("T", " ")[:16]
@@ -70,13 +77,31 @@ def run_loop(poll_interval: int = 10):
                 logger.info("Found %d pending alarms (<= %s)", len(pending), now_iso)
             for alarm in pending:
                 msg = _build_alarm_message(alarm)
-                logger.info("Trigger alarm id=%s title=%r", alarm["id"], alarm.get("title"))
+                atype = (alarm.get("alarm_type") or "").strip()
+                logger.info("Trigger alarm id=%s type=%r title=%r", alarm["id"], atype, alarm.get("title"))
                 if TTS_ENABLED:
                     try:
                         speak_tts(client, msg)
                     except Exception as e:
                         logger.error("TTS 실패: %s", e)
-                mark_alarm_triggered(alarm["id"])
+                if atype == "wake_up":
+                    esc = int(alarm.get("escalation_count") or 0)
+                    done = mark_alarm_escalation(alarm["id"], now_iso, max_escalations=3)
+                    if not done:
+                        logger.info("wake_up 알람 %s: 10분 후 재울림 예정 (escalation)", alarm["id"])
+                    # 첫 울림일 때만 5분 후 재촉 (카메라로 기상 감지 안 됐을 때 한 번 더)
+                    if esc == 0:
+                        follow_at = (datetime.now() + timedelta(minutes=5)).isoformat(timespec="seconds")
+                        add_alarm(
+                            user_id="default",
+                            trigger_at=follow_at,
+                            title="기상 재촉",
+                            alarm_type="wake_up_follow",
+                        )
+                elif atype == "wake_up_follow":
+                    mark_alarm_triggered(alarm["id"])
+                else:
+                    mark_alarm_triggered(alarm["id"])
             time.sleep(poll_interval)
         except KeyboardInterrupt:
             logger.info("Alarm worker stopped by KeyboardInterrupt")
