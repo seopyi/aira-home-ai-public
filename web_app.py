@@ -13,6 +13,7 @@ import os
 import re
 
 from fastapi import FastAPI, Form
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from config import (
@@ -26,6 +27,18 @@ from weather_client import get_weather_brief
 from home_location import get_current_home_address, get_current_grid
 
 app = FastAPI(title="AI Daily Manager Web")
+
+# React Native 앱에서 직접 호출할 수 있도록 CORS 허용
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# REST API 라우터 마운트 (/api/*)
+from api_router import api_router
+app.include_router(api_router)
 
 
 @app.on_event("startup")
