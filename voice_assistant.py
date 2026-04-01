@@ -213,7 +213,7 @@ def record_audio_vad(
     return tmp_file
 
 
-def transcribe_with_whisper(client: OpenAI, audio_path: Path) -> str:
+def transcribe_with_whisper(client: OpenAI, audio_path: Path, session_id: str | None = None) -> str:
     """
     음성 파일을 텍스트로 변환.
 
@@ -221,27 +221,38 @@ def transcribe_with_whisper(client: OpenAI, audio_path: Path) -> str:
     USE_LOCAL_STT=False → OpenAI Whisper API (유료)
     로컬 실패 시 자동으로 API 폴백.
     """
+    # 오디오 길이 (로컬/API 공통으로 미리 측정)
+    try:
+        _af_info = sf.info(str(audio_path))
+        _audio_seconds = _af_info.frames / float(_af_info.samplerate or SAMPLE_RATE)
+    except Exception:
+        _audio_seconds = float(RECORD_SECONDS)
+
     if USE_LOCAL_STT:
         import local_stt
         local_stt.set_model_size(LOCAL_STT_MODEL)
         text = local_stt.transcribe(audio_path)
         if text:
+            try:
+                from db.usage_log import log_stt
+                log_stt(session_id, _audio_seconds, is_local=True, user_text=text[:100])
+            except Exception:
+                pass
             return text
         logger.warning("로컬 STT 실패 → OpenAI Whisper API 폴백")
 
     # OpenAI Whisper API
-    try:
-        info = sf.info(str(audio_path))
-        seconds = info.frames / float(info.samplerate or SAMPLE_RATE)
-    except Exception:
-        seconds = 0.0
-
-    minutes = seconds / 60.0
+    minutes = _audio_seconds / 60.0
     stt_usd = minutes * WHISPER1_USD_PER_MIN
-    if seconds > 0:
+    if _audio_seconds > 0:
         logger.info(
-            "STT API usage: seconds=%.3f minutes=%.3f usd=%.6f", seconds, minutes, stt_usd
+            "STT API usage: seconds=%.3f minutes=%.3f usd=%.6f", _audio_seconds, minutes, stt_usd
         )
+        try:
+            from db.usage_log import log_stt
+            log_stt(session_id, _audio_seconds, is_local=False)
+        except Exception:
+            pass
 
     with open(audio_path, "rb") as f:
         transcript = client.audio.transcriptions.create(
@@ -2050,7 +2061,12 @@ def _run_tool(name: str, args: dict, user_text: str = "") -> str:
     return "알 수 없는 도구입니다."
 
 
-def get_gpt_response(client: OpenAI, history: list[dict], user_text: str) -> tuple[str, list[dict]]:
+def get_gpt_response(
+    client: OpenAI,
+    history: list[dict],
+    user_text: str,
+    session_id: str | None = None,
+) -> tuple[str, list[dict]]:
     """GPT-4o-mini로 응답 생성 (캘린더 연동, function calling, day planner)"""
     # 1) 하루 계획 인텐트면 전용 플로우 (GPT 1회 + 로컬 스케줄러)
     if is_day_plan(user_text):
@@ -2121,12 +2137,19 @@ def get_gpt_response(client: OpenAI, history: list[dict], user_text: str) -> tup
         )
         usage = getattr(response, "usage", None)
         if usage:
+            input_tokens = getattr(usage, "prompt_tokens", None) or getattr(usage, "input_tokens", None) or 0
+            output_tokens = getattr(usage, "completion_tokens", None) or getattr(usage, "output_tokens", None) or 0
             logger.info(
                 "GPT call usage: input=%s output=%s total=%s",
-                getattr(usage, "prompt_tokens", None) or getattr(usage, "input_tokens", None),
-                getattr(usage, "completion_tokens", None) or getattr(usage, "output_tokens", None),
+                input_tokens,
+                output_tokens,
                 getattr(usage, "total_tokens", None),
             )
+            try:
+                from db.usage_log import log_gpt
+                log_gpt(session_id, int(input_tokens), int(output_tokens), user_text=user_text)
+            except Exception:
+                pass
 
         msg = response.choices[0].message
 
@@ -2156,7 +2179,7 @@ def get_gpt_response(client: OpenAI, history: list[dict], user_text: str) -> tup
             })
 
 
-def speak_tts(client: OpenAI, text: str) -> None:
+def speak_tts(client: OpenAI, text: str, session_id: str | None = None) -> None:
     """
     텍스트를 음성으로 재생.
 
@@ -2171,6 +2194,11 @@ def speak_tts(client: OpenAI, text: str) -> None:
         import local_tts
         success = local_tts.speak(text, voice=LOCAL_TTS_VOICE, output_device=OUTPUT_DEVICE)
         if success:
+            try:
+                from db.usage_log import log_tts
+                log_tts(session_id, len(text), is_local=True)
+            except Exception:
+                pass
             return
         logger.warning("로컬 TTS 실패 → OpenAI TTS API 폴백")
 
@@ -2178,6 +2206,11 @@ def speak_tts(client: OpenAI, text: str) -> None:
     chars = len(text)
     tts_usd = (chars / 1000.0) * TTS1_USD_PER_1K_CHAR
     logger.info("TTS API usage: chars=%d usd=%.6f", chars, tts_usd)
+    try:
+        from db.usage_log import log_tts
+        log_tts(session_id, chars, is_local=False)
+    except Exception:
+        pass
 
     audio_resp = client.audio.speech.create(
         model=TTS_MODEL,
@@ -2258,6 +2291,12 @@ def main():
         if _wake_listener:
             _wake_listener.pause(duration=8.0)
 
+        try:
+            from db.usage_log import new_session_id
+            session_id = new_session_id()
+        except Exception:
+            session_id = None
+
         audio_path = record_audio_vad()
 
         # 화자 인증
@@ -2278,7 +2317,7 @@ def main():
                 pass
 
         try:
-            transcribed = transcribe_with_whisper(client, audio_path)
+            transcribed = transcribe_with_whisper(client, audio_path, session_id=session_id)
         finally:
             audio_path.unlink(missing_ok=True)
 
@@ -2295,13 +2334,13 @@ def main():
             print(f"\n   🤖 AI 응답:\n   {msg}\n")
             if TTS_ENABLED:
                 try:
-                    speak_tts(client, msg)
+                    speak_tts(client, msg, session_id=session_id)
                 except Exception as tts_err:
                     print(f"   ⚠ TTS 재생 실패: {tts_err}")
                     error_logger.exception("TTS error (noise response)")
             return
 
-        answer, history = get_gpt_response(client, history, transcribed)
+        answer, history = get_gpt_response(client, history, transcribed, session_id=session_id)
         print(f"\n   🤖 AI 응답:\n   {answer}\n")
 
         # 대화 DB 저장 (재시작 후 맥락 유지)
@@ -2312,7 +2351,7 @@ def main():
 
         if TTS_ENABLED:
             try:
-                speak_tts(client, answer)
+                speak_tts(client, answer, session_id=session_id)
             except Exception as tts_err:
                 print(f"   ⚠ TTS 재생 실패: {tts_err}")
                 error_logger.exception("TTS error")

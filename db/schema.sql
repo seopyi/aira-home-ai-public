@@ -209,6 +209,26 @@ CREATE TABLE IF NOT EXISTS device_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_device_tokens_user ON device_tokens(user_id, is_active);
 
+-- API 사용량 로그 (GPT / STT / TTS 비용 추적)
+CREATE TABLE IF NOT EXISTS api_usage_logs (
+    id TEXT PRIMARY KEY,
+    recorded_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    session_id TEXT,                -- 한 턴(STT+GPT+TTS)을 묶는 ID
+    call_type TEXT NOT NULL,        -- 'gpt' | 'stt_api' | 'stt_local' | 'tts_api' | 'tts_local'
+    input_tokens INTEGER DEFAULT 0,
+    output_tokens INTEGER DEFAULT 0,
+    total_tokens INTEGER DEFAULT 0,
+    audio_seconds REAL DEFAULT 0.0,
+    text_chars INTEGER DEFAULT 0,
+    usd REAL DEFAULT 0.0,
+    krw REAL DEFAULT 0.0,
+    user_text TEXT                  -- 발화 앞 200자 (참고용)
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_usage_recorded ON api_usage_logs(recorded_at);
+CREATE INDEX IF NOT EXISTS idx_api_usage_session  ON api_usage_logs(session_id);
+CREATE INDEX IF NOT EXISTS idx_api_usage_type     ON api_usage_logs(call_type);
+
 -- Google Calendar 연동 (예비)
 CREATE TABLE IF NOT EXISTS sync_sources (
     id TEXT PRIMARY KEY,
