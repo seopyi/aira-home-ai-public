@@ -80,6 +80,15 @@ from route_calculator import (
 from weather_client import get_weather_brief
 from home_location import set_home_from_address, get_current_home_address, get_current_grid
 
+# FCM 푸시 (선택적 - firebase-admin 미설치 시 자동 비활성화)
+try:
+    from fcm_sender import FCMSender as _FCMSender
+    _fcm = _FCMSender()
+    _HAS_FCM = True
+except Exception:
+    _fcm = None
+    _HAS_FCM = False
+
 
 # ========== 로깅 설정 ==========
 logger = logging.getLogger("assistant") # 일반 로그
@@ -473,6 +482,29 @@ LIFELOG_TOOLS = [
             "name": "get_condition_score",
             "description": "오늘 컨디션/에너지 스코어 조회. '오늘 컨디션 어때', '내 에너지 점수 알려줘' 에 호출.",
             "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_condition_score",
+            "description": "사용자가 직접 컨디션/기분/에너지 점수를 말할 때 호출. '오늘 컨디션 8점', '기분이 6점이야', '에너지 3점' 등.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "score": {
+                        "type": "integer",
+                        "description": "컨디션 점수 (1~10)",
+                        "minimum": 1,
+                        "maximum": 10,
+                    },
+                    "note": {
+                        "type": "string",
+                        "description": "추가 메모 (선택). 예: '어제 늦게 잠들어서', '운동 후라 피곤함'",
+                    },
+                },
+                "required": ["score"],
+            },
         },
     },
 ]
@@ -1463,7 +1495,7 @@ def _handle_transport_selection(text: str) -> str:
 
 
 def _handle_greeting(text: str) -> str:
-    """인사에 대한 사람 같은 응답 (시간대별 + 일정 한마디 힌트)."""
+    """인사에 대한 사람 같은 응답 (시간대별 + 일정 힌트 + 루틴 제안)."""
     now = datetime.now()
     hour = now.hour
 
@@ -1486,6 +1518,15 @@ def _handle_greeting(text: str) -> str:
         base += f" 참고로 오늘 남은 일정이 {len(events)}개나 있어요. 확인해 볼까요?"
     elif events and len(events) >= 1:
         base += f" 오늘 남은 일정이 {len(events)}개 있어요."
+
+    # 루틴 학습 기반 프리액티브 제안
+    try:
+        from routine_learner import RoutineLearner
+        suggestion = RoutineLearner().get_suggestions_text()
+        if suggestion:
+            base += " " + suggestion
+    except Exception:
+        pass
 
     return base
 
@@ -1985,6 +2026,24 @@ def _run_tool(name: str, args: dict, user_text: str = "") -> str:
         if name == "get_condition_score":
             from condition_score import get_score_summary
             return get_score_summary()
+
+        if name == "set_condition_score":
+            score = int(args.get("score", 5))
+            note = args.get("note", "")
+            from db.lifelog import add_journal
+            mood = "happy" if score >= 8 else "good" if score >= 6 else "neutral" if score >= 4 else "tired"
+            content = f"컨디션 {score}점 (직접 입력)"
+            if note:
+                content += f" - {note}"
+            add_journal(content=content, mood=mood, mood_score=score, tags="condition,manual")
+            if _HAS_FCM:
+                try:
+                    advice = note or ("좋은 컨디션이에요!" if score >= 7 else "무리하지 마세요.")
+                    _fcm.condition_alert(score=score, advice=advice)
+                except Exception:
+                    pass
+            label = "아주 좋음" if score >= 9 else "좋음" if score >= 7 else "보통" if score >= 5 else "나쁨" if score >= 3 else "매우 나쁨"
+            return f"컨디션 {score}점({label}) 기록했어요.{' ' + note if note else ''}"
 
     except Exception as e:
         return f"실행 중 오류: {e}"

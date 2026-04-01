@@ -19,14 +19,12 @@
 """
 from __future__ import annotations
 
-import sqlite3
 import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Optional
 
-from config import DB_PATH
+from db.connection import get_conn, Q, fetchall, fetchone, now_iso as _now_iso
 
 DEFAULT_USER = "default"
 
@@ -37,11 +35,8 @@ _ACTIVITY_KO = {
 }
 
 
-def _conn() -> sqlite3.Connection:
-    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(DB_PATH)
-    con.row_factory = sqlite3.Row
-    return con
+def _conn():
+    return get_conn()
 
 
 class RoutineLearner:
@@ -89,12 +84,14 @@ class RoutineLearner:
 
     def _learn_from_events(self, patterns: dict, days: int) -> None:
         since = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
-        with _conn() as con:
-            rows = con.execute(
-                """SELECT title, start_at, category FROM events
-                   WHERE user_id=? AND start_at >= ?""",
-                (self.user_id, since),
-            ).fetchall()
+        con = _conn()
+        cur = con.cursor()
+        cur.execute(
+            Q("SELECT title, start_at, category FROM events WHERE user_id=? AND start_at >= ?"),
+            (self.user_id, since),
+        )
+        rows = fetchall(cur)
+        con.close()
 
         hour_activity: dict[tuple, list] = defaultdict(list)
         for row in rows:
@@ -118,12 +115,14 @@ class RoutineLearner:
 
     def _learn_from_exercise(self, patterns: dict, days: int) -> None:
         since = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
-        with _conn() as con:
-            rows = con.execute(
-                """SELECT exercise_type, recorded_at FROM exercise_logs
-                   WHERE user_id=? AND recorded_at >= ?""",
-                (self.user_id, since),
-            ).fetchall()
+        con = _conn()
+        cur = con.cursor()
+        cur.execute(
+            Q("SELECT exercise_type, recorded_at FROM exercise_logs WHERE user_id=? AND recorded_at >= ?"),
+            (self.user_id, since),
+        )
+        rows = fetchall(cur)
+        con.close()
 
         hour_type: dict[tuple, list] = defaultdict(list)
         for row in rows:
@@ -152,32 +151,35 @@ class RoutineLearner:
         confidence: float,
         observation_count: int,
     ) -> None:
-        now = datetime.now().isoformat(timespec="seconds")
-        with _conn() as con:
-            existing = con.execute(
-                """SELECT id FROM routine_patterns
-                   WHERE user_id=? AND pattern_name=?""",
-                (self.user_id, pattern_name),
-            ).fetchone()
-            if existing:
-                con.execute(
-                    """UPDATE routine_patterns
-                       SET confidence=?, observation_count=?, last_seen=?,
-                           typical_hour=?, typical_weekday=?
-                       WHERE id=?""",
-                    (confidence, observation_count, now,
-                     typical_hour, typical_weekday, existing["id"]),
-                )
-            else:
-                con.execute(
-                    """INSERT INTO routine_patterns
-                       (id, user_id, pattern_name, typical_hour, typical_weekday,
-                        activity_type, confidence, observation_count, last_seen)
-                       VALUES (?,?,?,?,?,?,?,?,?)""",
-                    (str(uuid.uuid4()), self.user_id, pattern_name,
-                     typical_hour, typical_weekday, activity_type,
-                     confidence, observation_count, now),
-                )
+        now = _now_iso()
+        con = _conn()
+        cur = con.cursor()
+        cur.execute(
+            Q("SELECT id FROM routine_patterns WHERE user_id=? AND pattern_name=?"),
+            (self.user_id, pattern_name),
+        )
+        existing = fetchone(cur)
+        if existing:
+            cur.execute(
+                Q("""UPDATE routine_patterns
+                     SET confidence=?, observation_count=?, last_seen=?,
+                         typical_hour=?, typical_weekday=?
+                     WHERE id=?"""),
+                (confidence, observation_count, now,
+                 typical_hour, typical_weekday, existing["id"]),
+            )
+        else:
+            cur.execute(
+                Q("""INSERT INTO routine_patterns
+                     (id, user_id, pattern_name, typical_hour, typical_weekday,
+                      activity_type, confidence, observation_count, last_seen)
+                     VALUES (?,?,?,?,?,?,?,?,?)"""),
+                (str(uuid.uuid4()), self.user_id, pattern_name,
+                 typical_hour, typical_weekday, activity_type,
+                 confidence, observation_count, now),
+            )
+        con.commit()
+        con.close()
 
     # ── 제안 ────────────────────────────────────────────────────────────────
 
@@ -189,13 +191,16 @@ class RoutineLearner:
         current_hour = now.hour
         current_weekday = now.weekday()
 
-        with _conn() as con:
-            patterns = con.execute(
-                """SELECT * FROM routine_patterns
-                   WHERE user_id=? AND confidence >= ?
-                   ORDER BY confidence DESC""",
-                (self.user_id, self.min_confidence),
-            ).fetchall()
+        con = _conn()
+        cur = con.cursor()
+        cur.execute(
+            Q("""SELECT * FROM routine_patterns
+                 WHERE user_id=? AND confidence >= ?
+                 ORDER BY confidence DESC"""),
+            (self.user_id, self.min_confidence),
+        )
+        patterns = fetchall(cur)
+        con.close()
 
         suggestions: list[str] = []
         for p in patterns:
@@ -232,13 +237,15 @@ class RoutineLearner:
 
     def get_all_patterns(self) -> list[dict]:
         """현재 학습된 패턴 전체 반환"""
-        with _conn() as con:
-            rows = con.execute(
-                """SELECT * FROM routine_patterns
-                   WHERE user_id=? ORDER BY confidence DESC""",
-                (self.user_id,),
-            ).fetchall()
-        return [dict(r) for r in rows]
+        con = _conn()
+        cur = con.cursor()
+        cur.execute(
+            Q("SELECT * FROM routine_patterns WHERE user_id=? ORDER BY confidence DESC"),
+            (self.user_id,),
+        )
+        rows = fetchall(cur)
+        con.close()
+        return rows
 
 
 if __name__ == "__main__":
