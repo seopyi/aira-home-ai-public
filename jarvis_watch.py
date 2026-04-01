@@ -67,6 +67,14 @@ try:
 except ImportError:
     _HAS_TAPO = False
 
+try:
+    from fcm_sender import FCMSender as _FCMSender
+    _fcm = _FCMSender()
+    _HAS_FCM = True
+except Exception:
+    _fcm = None
+    _HAS_FCM = False
+
 # ────────────────────────────────────────────────────────────────────────────
 # 로깅
 # ────────────────────────────────────────────────────────────────────────────
@@ -343,6 +351,13 @@ class JarvisWatch:
                 except Exception:
                     pass
 
+            # FCM 기상 푸시
+            if _HAS_FCM:
+                try:
+                    _fcm.wake_detected(sleep_duration_min=duration_min)
+                except Exception:
+                    pass
+
             # 낮잠 타이머 취소 (야간 수면으로 기상한 경우도 포함)
             self._nap_manager.on_woke_up(sleep_seconds)
 
@@ -366,6 +381,12 @@ class JarvisWatch:
                         _get_tapo().sleep_mode()
                     except Exception:
                         pass
+                # FCM 취침 푸시
+                if _HAS_FCM:
+                    try:
+                        _fcm.sleep_detected()
+                    except Exception:
+                        pass
                 speak("잘 자요! 푹 쉬세요.", self._client, self._use_tts)
             else:
                 # 낮잠 → NapManager가 일정 확인 후 적절하게 반응
@@ -380,6 +401,12 @@ class JarvisWatch:
             ]
             import random
             speak(random.choice(messages), self._client, self._use_tts)
+            # FCM 스트레칭 푸시
+            if _HAS_FCM:
+                try:
+                    _fcm.sitting_too_long(int(minutes))
+                except Exception:
+                    pass
 
         def _on_posture_bad(score: float):
             """자세 나쁨 → 자세 교정 알림"""
@@ -465,8 +492,14 @@ class JarvisWatch:
         self._intruder_alerted = True
         logger.warning("외출 중 침입자 감지! 얼굴 수=%d", num_faces)
 
+        # FCM 침입자 경고 푸시 (앱으로 즉시 알림)
+        if _HAS_FCM:
+            try:
+                _fcm.intruder_detected()
+            except Exception:
+                pass
+
         # TODO: alert_system.py 연결 시 여기서 AlertSystem.trigger(frame, reason) 호출
-        # 현재는 로그 + TTS 경고만 (테스트 모드)
         speak(
             "주의! 집에 모르는 사람이 감지됐어요. 확인해 보세요.",
             self._client,

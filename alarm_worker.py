@@ -25,6 +25,15 @@ from init_db import init_db
 from morning_script import build_morning_wakeup_script, get_wakeup_followup_scripts
 from voice_assistant import speak_tts
 
+# FCM 푸시 (선택적 - firebase-admin 미설치 시 자동 비활성화)
+try:
+    from fcm_sender import FCMSender as _FCMSender
+    _fcm = _FCMSender()
+    _HAS_FCM = True
+except Exception:
+    _fcm = None
+    _HAS_FCM = False
+
 
 logger = logging.getLogger("alarm_worker")
 if not logger.handlers:
@@ -84,6 +93,19 @@ def run_loop(poll_interval: int = 10):
                         speak_tts(client, msg)
                     except Exception as e:
                         logger.error("TTS 실패: %s", e)
+                # FCM 푸시 발송 (TTS와 병행)
+                if _HAS_FCM:
+                    try:
+                        if atype == "wake_up":
+                            _fcm.wake_up_alarm(alarm_id=alarm["id"])
+                        else:
+                            _fcm.alarm(
+                                alarm_title=alarm.get("title") or "알람",
+                                alarm_id=alarm["id"],
+                            )
+                    except Exception as fe:
+                        logger.warning("FCM 발송 실패: %s", fe)
+
                 if atype == "wake_up":
                     esc = int(alarm.get("escalation_count") or 0)
                     done = mark_alarm_escalation(alarm["id"], now_iso, max_escalations=3)

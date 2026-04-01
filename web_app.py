@@ -44,6 +44,20 @@ app.include_router(api_router)
 @app.on_event("startup")
 def _startup():
     init_db()
+    # 이벤트 알림 스케줄러 (30분/10분 전 FCM 푸시)
+    try:
+        from event_reminder import start_reminder_thread
+        start_reminder_thread()
+    except Exception as e:
+        import logging
+        logging.getLogger("web_app").warning("event_reminder 시작 실패: %s", e)
+    # 주간/일일 리포트 스케줄러
+    try:
+        from weekly_report_scheduler import start_scheduler_thread
+        start_scheduler_thread()
+    except Exception as e:
+        import logging
+        logging.getLogger("web_app").warning("report_scheduler 시작 실패: %s", e)
 
 
 @app.get("/health")
