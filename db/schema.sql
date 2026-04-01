@@ -181,6 +181,19 @@ CREATE TABLE IF NOT EXISTS routine_patterns (
     FOREIGN KEY (user_id) REFERENCES users(id)
 );
 
+-- 대화 기록 (세션 간 GPT 히스토리 영속화)
+CREATE TABLE IF NOT EXISTS chat_history (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    session_date TEXT NOT NULL,  -- YYYY-MM-DD (하루 단위 세션)
+    role TEXT NOT NULL,          -- 'user' | 'assistant'
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_history_user_session ON chat_history(user_id, session_date, created_at);
+
 -- Google Calendar 연동 (예비)
 CREATE TABLE IF NOT EXISTS sync_sources (
     id TEXT PRIMARY KEY,

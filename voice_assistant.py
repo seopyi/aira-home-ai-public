@@ -244,6 +244,7 @@ def transcribe_with_whisper(client: OpenAI, audio_path: Path) -> str:
 
 
 from user_profile import update_preference, build_profile_prompt, profile_summary
+from db.chat_history import save_turn, load_history, clear_history as clear_chat_history
 
 # ── 프로필 커스텀 도구 ────────────────────────────────────────────────────────
 PROFILE_TOOL = {
@@ -1547,6 +1548,62 @@ def _handle_confused(text: str) -> str:
     return _get_guard_response("confused")
 
 
+def _handle_condition_manual(text: str) -> str:
+    """'오늘 컨디션 7점', '기분 6점이야' → journal에 mood_score 저장."""
+    m = re.search(r"(\d+)\s*점", text)
+    if not m:
+        return "몇 점인지 말해 줄래요? 예: 오늘 컨디션 7점이야"
+    score = int(m.group(1))
+    if not (1 <= score <= 10):
+        return "컨디션은 1~10점 사이로 말해 줄래요."
+    from db.lifelog import add_journal
+    mood = "happy" if score >= 8 else "neutral" if score >= 5 else "tired"
+    add_journal(
+        content=f"컨디션 {score}점 (수동 입력)",
+        mood=mood,
+        mood_score=score,
+        tags="condition",
+    )
+    msg_map = {
+        (9, 10): f"컨디션 {score}점! 오늘 최상이네요. 기록해 뒀어요.",
+        (7, 8): f"컨디션 {score}점, 좋아요! 기록해 뒀어요.",
+        (5, 6): f"컨디션 {score}점이군요. 무리하지 말고 차근차근 해봐요.",
+        (3, 4): f"컨디션 {score}점, 좀 떨어졌네요. 중요한 것만 처리하고 쉬어요.",
+        (1, 2): f"컨디션 {score}점… 오늘은 푹 쉬는 게 최우선이에요.",
+    }
+    for (lo, hi), msg in msg_map.items():
+        if lo <= score <= hi:
+            return msg
+    return f"컨디션 {score}점으로 기록해 뒀어요."
+
+
+def _handle_sleep_manual(text: str) -> str:
+    """
+    '방금 잠들었어', '자러 갈게' → start_sleep
+    '지금 일어났어', '기상했어'  → end_sleep (진행 중 세션 있으면 종료)
+    """
+    from db.sleep_log import start_sleep, end_sleep, get_open_session
+    is_sleep = re.search(r"(방금\s*잠들었|자러\s*갈|잘게요?|취침|지금\s*잔다)", text)
+    is_wake = re.search(r"(방금\s*일어났|지금\s*일어났|기상했|잠\s*깼|깨어났)", text)
+
+    if is_sleep:
+        start_sleep(note="수동 기록")
+        return "취침 기록했어요. 잘 자요! 일어나면 말해 줄래요?"
+
+    if is_wake:
+        session = get_open_session()
+        if session:
+            mins = end_sleep(session["id"])
+            if mins is not None:
+                h, m = divmod(mins, 60)
+                duration = f"{h}시간 {m}분" if h > 0 else f"{m}분"
+                return f"기상 기록했어요. {duration} 주무셨네요. 오늘도 힘내요!"
+            return "기상 기록했어요."
+        return "진행 중인 수면 기록이 없어요. '방금 잠들었어'라고 말하면 다음부터 자동으로 기록할게요."
+
+    return "잠들었어요, 또는 일어났어요 라고 말해 줄래요?"
+
+
 def _handle_late_night_warning(text: str) -> str:
     """
     자정~새벽 4시 사이에 일정 추가/작업 요청이 들어오면
@@ -1722,6 +1779,17 @@ RULES = [
         "name": "transport_selection",
         "pattern": r"(차로|도보로|대중교통으로|지하철|버스).*(갈게|갈래|가|갈|타고)",
         "handler": _handle_transport_selection,
+    },
+    {
+        "name": "condition_manual",
+        "pattern": r"(컨디션|기분|몸\s*상태).{0,10}\d+\s*점|\d+\s*점.{0,10}(컨디션|기분)",
+        "exclude": ("일정", "할일"),
+        "handler": _handle_condition_manual,
+    },
+    {
+        "name": "sleep_manual",
+        "pattern": r"(방금\s*잠들었|자러\s*갈|잘게요?|취침|방금\s*일어났|지금\s*일어났|기상했|잠\s*깼|깨어났)",
+        "handler": _handle_sleep_manual,
     },
 ]
 
@@ -2114,7 +2182,14 @@ def main():
 
     print("=" * 50)
 
-    history: list[dict] = []
+    # ── 대화 기록 DB 로드 (오늘 세션 이어받기) ──────────────────────────────
+    try:
+        history: list[dict] = load_history(max_pairs=MAX_HISTORY_PAIRS)
+        if history:
+            turns = len(history) // 2
+            print(f"  💬 오늘 대화 기록 {turns}턴 이어받음")
+    except Exception:
+        history = []
 
     def _process_command():
         """녹음 → 화자 인증 → Whisper → GPT → TTS 공통 처리"""
@@ -2169,6 +2244,13 @@ def main():
 
         answer, history = get_gpt_response(client, history, transcribed)
         print(f"\n   🤖 AI 응답:\n   {answer}\n")
+
+        # 대화 DB 저장 (재시작 후 맥락 유지)
+        try:
+            save_turn(transcribed, answer)
+        except Exception:
+            pass
+
         if TTS_ENABLED:
             try:
                 speak_tts(client, answer)
@@ -2212,6 +2294,10 @@ def main():
                     break
                 if kb_input == "h":
                     history = []
+                    try:
+                        clear_chat_history()
+                    except Exception:
+                        pass
                     print("   🧹 대화 기록 초기화\n")
                     continue
 
@@ -2242,6 +2328,10 @@ def main():
                     break
                 if user_input == "h":
                     history = []
+                    try:
+                        clear_chat_history()
+                    except Exception:
+                        pass
                     print("   🧹 대화 기록 초기화")
                     continue
                 try:

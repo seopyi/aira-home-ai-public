@@ -62,6 +62,13 @@ from db.sleep_log import (
     list_sleep_logs,
 )
 
+from db.chat_history import (
+    load_history as _load_chat_history,
+    load_recent_history as _load_recent_chat,
+    get_history_stats as _chat_stats,
+    clear_history as _clear_chat_history,
+)
+
 api_router = APIRouter(prefix="/api", tags=["app-api"])
 
 DEFAULT_USER = "default"
@@ -485,6 +492,44 @@ def api_today(user_id: str = DEFAULT_USER):
         "condition": condition,
         "water_cups": water_cups,
     }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 대화 기록 (Chat History)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@api_router.get("/chat/history")
+def api_chat_history(
+    user_id: str = DEFAULT_USER,
+    date: Optional[str] = None,
+    max_pairs: int = 30,
+):
+    """
+    특정 날짜(기본: 오늘) 대화 기록 조회.
+    앱에서 JARVIS와 나눈 음성 대화 내역을 텍스트로 확인할 때 사용.
+    """
+    msgs = _load_chat_history(user_id=user_id, session_date=date, max_pairs=max_pairs)
+    return {"date": date or "today", "messages": msgs, "count": len(msgs)}
+
+
+@api_router.get("/chat/history/recent")
+def api_chat_recent(user_id: str = DEFAULT_USER, days: int = 3, max_pairs: int = 50):
+    """최근 N일치 대화 기록 (세션 경계 무관)."""
+    msgs = _load_recent_chat(user_id=user_id, days=days, max_pairs=max_pairs)
+    return {"days": days, "messages": msgs, "count": len(msgs)}
+
+
+@api_router.get("/chat/stats")
+def api_chat_stats(user_id: str = DEFAULT_USER):
+    """대화 기록 통계 (총 턴 수, 첫 대화 날짜 등)."""
+    return _chat_stats(user_id=user_id)
+
+
+@api_router.delete("/chat/history")
+def api_clear_chat(user_id: str = DEFAULT_USER, date: Optional[str] = None):
+    """특정 날짜(기본: 오늘) 대화 기록 삭제."""
+    _clear_chat_history(user_id=user_id, session_date=date)
+    return {"ok": True}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
