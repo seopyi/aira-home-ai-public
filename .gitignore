@@ -1,4 +1,4 @@
-# API 키 보호
+# API credentials
 .env
 
 # Python
@@ -8,12 +8,14 @@ __pycache__/
 .venv/
 venv/
 
-# IDE
+# IDE / local tooling
 .idea/
 .vscode/
 *.swp
+.claude/
+node_modules/
 
-# DB 데이터 (로컬 개발용)
+# Local DB data
 data/
 *.db
 *.sqlite
