@@ -24,3 +24,5 @@ edge-tts>=6.1.0
 pyttsx3>=2.90
 # PostgreSQL 드라이버 (Docker / 로컬 PostgreSQL)
 psycopg2-binary>=2.9.0
+# Firebase Cloud Messaging - iOS/Android 푸시 알림 (선택)
+firebase-admin>=6.0.0

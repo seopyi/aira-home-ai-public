@@ -495,6 +495,63 @@ def api_today(user_id: str = DEFAULT_USER):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# FCM 디바이스 토큰 관리
+# ─────────────────────────────────────────────────────────────────────────────
+
+class DeviceTokenIn(BaseModel):
+    token: str
+    platform: str = "android"   # "android" | "ios"
+    device_name: Optional[str] = None
+    user_id: str = DEFAULT_USER
+
+
+@api_router.post("/device/register", status_code=201)
+def api_register_device(body: DeviceTokenIn):
+    """
+    FCM 디바이스 토큰 등록.
+    앱 시작 시 또는 토큰 갱신 시 호출.
+    React Native: messaging().getToken() 값을 여기로 전송.
+    """
+    try:
+        from fcm_sender import register_token
+        rid = register_token(
+            token=body.token,
+            user_id=body.user_id,
+            platform=body.platform,
+            device_name=body.device_name,
+        )
+        return {"ok": True, "id": rid}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@api_router.delete("/device/unregister")
+def api_unregister_device(token: str):
+    """FCM 토큰 비활성화 (로그아웃 / 앱 삭제 시 호출)."""
+    try:
+        from fcm_sender import unregister_token
+        unregister_token(token)
+        return {"ok": True}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@api_router.post("/device/test-push")
+def api_test_push(user_id: str = DEFAULT_USER):
+    """테스트 푸시 발송 (개발 시 확인용)."""
+    try:
+        from fcm_sender import send_push_to_user
+        count = send_push_to_user(
+            title="JARVIS 테스트",
+            body="푸시 알림이 정상적으로 작동하고 있어요!",
+            user_id=user_id,
+        )
+        return {"ok": True, "sent_to": count}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # 대화 기록 (Chat History)
 # ─────────────────────────────────────────────────────────────────────────────
 

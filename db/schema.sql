@@ -194,6 +194,21 @@ CREATE TABLE IF NOT EXISTS chat_history (
 
 CREATE INDEX IF NOT EXISTS idx_chat_history_user_session ON chat_history(user_id, session_date, created_at);
 
+-- FCM 디바이스 토큰 (푸시 알림용)
+CREATE TABLE IF NOT EXISTS device_tokens (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    token TEXT NOT NULL UNIQUE,
+    platform TEXT,               -- 'android' | 'ios'
+    device_name TEXT,
+    is_active INTEGER DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    last_seen TEXT,
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_tokens_user ON device_tokens(user_id, is_active);
+
 -- Google Calendar 연동 (예비)
 CREATE TABLE IF NOT EXISTS sync_sources (
     id TEXT PRIMARY KEY,
