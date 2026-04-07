@@ -27,6 +27,25 @@ _MODEL_LOCK = threading.Lock()
 _MODEL_SIZE = "base"
 
 
+def _prepare_audio(audio_data: np.ndarray) -> np.ndarray:
+    arr = np.asarray(audio_data, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = arr.mean(axis=1)
+    if arr.size == 0:
+        return arr
+
+    arr = arr - float(np.mean(arr))
+    rms = float(np.sqrt(np.mean(arr ** 2))) if arr.size else 0.0
+    gate = max(0.003, rms * 0.15)
+    arr = np.where(np.abs(arr) < gate, arr * 0.35, arr)
+
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if peak > 1e-6:
+        arr = arr * min(4.0, 0.82 / peak)
+
+    return np.clip(arr, -1.0, 1.0)
+
+
 def set_model_size(size: str) -> None:
     """모델 크기 변경. 다음 transcribe 호출 시 재로딩."""
     global _MODEL_SIZE, _MODEL
@@ -75,10 +94,11 @@ def transcribe(audio_path: Path, language: str = "ko") -> str:
     """
     model = _get_model()
     if model is None:
-        return ""
+        return None  # 모델 로드 실패 → None으로 API 폴백 신호
 
     try:
         audio_data, sr = sf.read(str(audio_path), dtype="float32")
+        audio_data = _prepare_audio(audio_data)
         if audio_data.ndim > 1:
             audio_data = audio_data.mean(axis=1)  # 스테레오 → 모노
 
@@ -109,4 +129,4 @@ def transcribe(audio_path: Path, language: str = "ko") -> str:
 
     except Exception:
         logger.exception("로컬 STT 변환 오류")
-        return ""
+        return None  # 변환 오류 → None으로 API 폴백 신호

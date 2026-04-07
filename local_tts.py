@@ -18,14 +18,15 @@ pyttsx3 폴백 (오프라인, Windows SAPI 음성):
 from __future__ import annotations
 
 import asyncio
-import io
 import logging
 import os
 import tempfile
+import threading
 
 logger = logging.getLogger("local_tts")
 
 DEFAULT_VOICE = "ko-KR-SunHiNeural"
+_PLAYBACK_ACTIVE = threading.Event()
 
 
 async def _edge_tts_bytes(text: str, voice: str) -> bytes:
@@ -79,6 +80,17 @@ def speak(
         return _speak_pyttsx3(text)
 
 
+def stop() -> None:
+    """현재 재생 중인 TTS가 있으면 즉시 중단."""
+    try:
+        import sounddevice as sd
+
+        sd.stop()
+    except Exception:
+        pass
+    _PLAYBACK_ACTIVE.clear()
+
+
 def _play_mp3_bytes(mp3_bytes: bytes, output_device=None) -> bool:
     """MP3 바이트를 sounddevice로 재생."""
     import sounddevice as sd
@@ -91,15 +103,19 @@ def _play_mp3_bytes(mp3_bytes: bytes, output_device=None) -> bool:
             tmp.write(mp3_bytes)
 
         data, samplerate = sf.read(tmp_path, dtype="float32")
+        _PLAYBACK_ACTIVE.set()
         sd.play(data, samplerate, device=output_device)
         sd.wait()
+        _PLAYBACK_ACTIVE.clear()
         return True
 
     except Exception:
+        _PLAYBACK_ACTIVE.clear()
         logger.exception("MP3 재생 실패 → pyttsx3 폴백")
         return False
 
     finally:
+        _PLAYBACK_ACTIVE.clear()
         if tmp_path and os.path.exists(tmp_path):
             try:
                 os.unlink(tmp_path)

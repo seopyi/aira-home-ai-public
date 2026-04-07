@@ -53,6 +53,11 @@ from config import (
     LOCAL_STT_MODEL,
     LOCAL_TTS_VOICE,
 )
+try:
+    from config import WAKE_ACK_MODE, WAKE_ACK_TEXT
+except ImportError:
+    WAKE_ACK_MODE = "beep"
+    WAKE_ACK_TEXT = "네?"
 from db.calendar import (
     add_event,
     add_task,
@@ -117,6 +122,212 @@ if not logger.handlers: # 로그 핸들러가 없으면 생성
     error_logger.addHandler(eh) # 에러 로그 핸들러
 
 
+def _acknowledge_wake() -> None:
+    """웨이크워드 감지 직후 즉시 피드백을 준다."""
+    mode = (WAKE_ACK_MODE or "beep").strip().lower()
+    if mode == "none":
+        return
+
+    if mode == "beep":
+        try:
+            if sys.platform == "win32":
+                import winsound
+                winsound.MessageBeep()
+            else:
+                print("\a", end="", flush=True)
+        except Exception:
+            print("\a", end="", flush=True)
+        return
+
+    if mode == "tts":
+        def _speak_ack():
+            try:
+                import local_tts
+                local_tts.speak(
+                    WAKE_ACK_TEXT or "네?",
+                    voice=LOCAL_TTS_VOICE,
+                    output_device=OUTPUT_DEVICE,
+                )
+            except Exception:
+                try:
+                    if sys.platform == "win32":
+                        import winsound
+                        winsound.MessageBeep()
+                    else:
+                        print("\a", end="", flush=True)
+                except Exception:
+                    pass
+
+        import threading as _threading
+        _threading.Thread(target=_speak_ack, daemon=True).start()
+
+
+def _prepare_audio_for_stt(audio_data: np.ndarray) -> np.ndarray:
+    """Lightweight cleanup so STT is more tolerant of weak or noisy input."""
+    if audio_data is None:
+        return audio_data
+
+    arr = np.asarray(audio_data, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = arr.mean(axis=1)
+
+    if arr.size == 0:
+        return arr
+
+    # Remove DC offset.
+    arr = arr - float(np.mean(arr))
+
+    # Gentle noise gate based on signal level.
+    rms = float(np.sqrt(np.mean(arr ** 2))) if arr.size else 0.0
+    gate = max(0.003, rms * 0.15)
+    arr = np.where(np.abs(arr) < gate, arr * 0.35, arr)
+
+    # Normalize to a consistent peak without overdriving.
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if peak > 1e-6:
+        target_peak = 0.82
+        gain = min(4.0, target_peak / peak)
+        arr = arr * gain
+
+    # Tiny fade to avoid clicks at segment boundaries.
+    fade = min(160, arr.size // 8)
+    if fade > 1:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        arr[:fade] *= ramp
+        arr[-fade:] *= ramp[::-1]
+
+    return np.clip(arr, -1.0, 1.0)
+
+
+_NATIVE_HOUR_WORDS = {
+    "한": 1,
+    "하나": 1,
+    "두": 2,
+    "둘": 2,
+    "세": 3,
+    "셋": 3,
+    "네": 4,
+    "넷": 4,
+    "다섯": 5,
+    "여섯": 6,
+    "일곱": 7,
+    "여덟": 8,
+    "아홉": 9,
+    "열": 10,
+    "열한": 11,
+    "열한시": 11,
+    "열두": 12,
+    "열두시": 12,
+}
+
+_SINO_DIGITS = {
+    "영": 0,
+    "공": 0,
+    "일": 1,
+    "이": 2,
+    "삼": 3,
+    "사": 4,
+    "오": 5,
+    "육": 6,
+    "륙": 6,
+    "칠": 7,
+    "팔": 8,
+    "구": 9,
+}
+
+
+def _parse_korean_number_token(token: str) -> int | None:
+    token = (token or "").strip()
+    token = re.sub(r"\s+", "", token)
+    if not token:
+        return None
+    if token.isdigit():
+        return int(token)
+    if token in _NATIVE_HOUR_WORDS:
+        return _NATIVE_HOUR_WORDS[token]
+    if token == "반":
+        return 30
+
+    total = 0
+    current = 0
+    matched = False
+    i = 0
+    while i < len(token):
+        ch = token[i]
+        if ch in _SINO_DIGITS:
+            current = _SINO_DIGITS[ch]
+            matched = True
+            i += 1
+            continue
+        if ch == "십":
+            matched = True
+            total += (current or 1) * 10
+            current = 0
+            i += 1
+            continue
+        return None
+
+    if not matched:
+        return None
+    return total + current
+
+
+def _replace_korean_number_before_unit(text: str, unit: str) -> str:
+    pattern = rf"(?P<num>[0-9가-힣]+)\s*{unit}"
+
+    def _repl(match: re.Match[str]) -> str:
+        value = _parse_korean_number_token(match.group("num"))
+        if value is None:
+            return match.group(0)
+        return f"{value}{unit}"
+
+    return re.sub(pattern, _repl, text)
+
+
+def _normalize_domain_text(text: str) -> str:
+    normalized = (text or "").strip()
+    if not normalized:
+        return normalized
+
+    normalized = normalized.replace('"', "").replace("'", "")
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+
+    normalized = re.sub(
+        r"\b(새벽)\s*(\d{1,2})시",
+        lambda m: f"오전 {m.group(2)}시",
+        normalized,
+    )
+    normalized = re.sub(
+        r"\b(저녁|밤)\s*(\d{1,2})시",
+        lambda m: f"오후 {m.group(2)}시",
+        normalized,
+    )
+
+    normalized = re.sub(
+        r"(?P<num>[0-9가-힣]+)\s*시\s*반",
+        lambda m: (
+            f"{_parse_korean_number_token(m.group('num'))}시 30분"
+            if _parse_korean_number_token(m.group("num")) is not None
+            else m.group(0)
+        ),
+        normalized,
+    )
+    normalized = _replace_korean_number_before_unit(normalized, "시")
+    normalized = _replace_korean_number_before_unit(normalized, "분")
+    normalized = _replace_korean_number_before_unit(normalized, "시간")
+
+    if re.search(r"(알람|깨워|기상)", normalized):
+        normalized = re.sub(r"마쳐\s*줘", "맞춰줘", normalized)
+        normalized = re.sub(r"마처\s*줘", "맞춰줘", normalized)
+        normalized = re.sub(r"마춰\s*줘", "맞춰줘", normalized)
+        normalized = re.sub(r"맞처\s*줘", "맞춰줘", normalized)
+        normalized = re.sub(r"맛춰\s*줘", "맞춰줘", normalized)
+        normalized = re.sub(r"알람\s*좀", "알람", normalized)
+
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return normalized
+
+
 def record_audio(duration_sec: int = RECORD_SECONDS) -> Path:
     """마이크로부터 오디오를 녹음하고 WAV 파일로 저장 (고정 길이)"""
     print(f"\n🎤 {duration_sec}초 동안 말씀해 주세요... (녹음 중)")
@@ -130,6 +341,7 @@ def record_audio(duration_sec: int = RECORD_SECONDS) -> Path:
     sd.wait()
     print("   ✓ 녹음 완료. 처리 중...")
 
+    audio_data = _prepare_audio_for_stt(audio_data)
     tmp_file = Path(tempfile.gettempdir()) / TEMP_FILENAME
     sf.write(tmp_file, audio_data, SAMPLE_RATE)
     return tmp_file
@@ -152,13 +364,14 @@ def record_audio_vad(
     audio_frames: list[bytes] = []
     silence_start: float | None = None
     start_time = time.time()
+    speech_seen = False
 
     frame_duration = 0.02  # 20ms (webrtcvad 권장)
     frame_size = int(SAMPLE_RATE * frame_duration)  # 샘플 개수
     block_duration = frame_duration
 
     def callback(indata, frames, time_info, status):
-        nonlocal audio_frames, silence_start
+        nonlocal audio_frames, silence_start, speech_seen
         if status:
             print(status, file=sys.stderr)
         # int16 PCM으로 변환 후 VAD 적용
@@ -171,6 +384,7 @@ def record_audio_vad(
             if silence_start is None:
                 silence_start = now
         else:
+            speech_seen = True
             silence_start = None
 
     try:
@@ -187,7 +401,8 @@ def record_audio_vad(
                 now = time.time()
                 # 최소 1초 이상은 들어보고 판단 (너무 빨리 끊기지 않도록)
                 if (
-                    silence_start is not None
+                    speech_seen
+                    and silence_start is not None
                     and (now - silence_start) >= silence_duration
                     and (now - start_time) > 1.0
                 ):
@@ -206,6 +421,7 @@ def record_audio_vad(
     # 다시 float32 numpy 배열로 변환해 Whisper에 넘긴다.
     pcm_bytes = b"".join(audio_frames)
     audio_data = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32767.0
+    audio_data = _prepare_audio_for_stt(audio_data)
     print("   ✓ 녹음 종료. 처리 중...")
 
     tmp_file = Path(tempfile.gettempdir()) / TEMP_FILENAME
@@ -232,10 +448,10 @@ def transcribe_with_whisper(client: OpenAI, audio_path: Path, session_id: str | 
         import local_stt
         local_stt.set_model_size(LOCAL_STT_MODEL)
         text = local_stt.transcribe(audio_path)
-        if text:
+        if text is not None:  # None이면 모델 로드 실패 → API 폴백, 빈 문자열은 무음으로 정상
             try:
                 from db.usage_log import log_stt
-                log_stt(session_id, _audio_seconds, is_local=True, user_text=text[:100])
+                log_stt(session_id, _audio_seconds, is_local=True, user_text=(text or "")[:100])
             except Exception:
                 pass
             return text
@@ -2257,13 +2473,19 @@ def main():
 
     # ── 웨이크워드 초기화 ────────────────────────────────────────────────
     import threading as _threading
+    _wake_payload: dict | None = None
     _wake_event = _threading.Event()   # 웨이크워드 감지 신호
 
     _wake_listener = None
     _wake_mode = False
     try:
         from wake_word_listener import WakeWordListener
-        _wake_listener = WakeWordListener(on_wake=lambda: _wake_event.set())
+        def _on_wake(payload=None):
+            nonlocal _wake_payload
+            _wake_payload = payload if isinstance(payload, dict) else None
+            _wake_event.set()
+
+        _wake_listener = WakeWordListener(on_wake=_on_wake)
         _wake_listener.start()
         _wake_mode = True
         print("  🎙  웨이크워드 활성: \"자비스\" 라고 부르면 시작해요")
@@ -2283,13 +2505,139 @@ def main():
     except Exception:
         history = []
 
-    def _process_command():
+    def _stop_tts_playback() -> None:
+        try:
+            import local_tts
+            local_tts.stop()
+        except Exception:
+            pass
+        try:
+            sd.stop()
+        except Exception:
+            pass
+
+    def _watch_for_barge_in(tts_thread) -> bool:
+        vad = webrtcvad.Vad(2)
+        frame_duration = 0.02
+        frame_size = int(SAMPLE_RATE * frame_duration)
+        consecutive_speech = 0
+        noise_floor = 0.003
+
+        try:
+            with sd.InputStream(
+                samplerate=SAMPLE_RATE,
+                channels=CHANNELS,
+                dtype="float32",
+                device=INPUT_DEVICE,
+                blocksize=frame_size,
+            ) as stream:
+                while tts_thread.is_alive():
+                    frame, _overflowed = stream.read(frame_size)
+                    frame = np.asarray(frame, dtype=np.float32)
+                    if frame.ndim > 1:
+                        frame = frame[:, 0]
+                    if frame.size == 0:
+                        continue
+
+                    rms = float(np.sqrt(np.mean(frame ** 2)))
+                    observed = min(rms, noise_floor * 2.0 if noise_floor > 0 else rms)
+                    noise_floor = (noise_floor * 0.985) + (observed * 0.015)
+                    speech_gate = max(0.007, noise_floor * 1.8)
+                    pcm16 = (np.clip(frame, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
+                    is_speech = vad.is_speech(pcm16, SAMPLE_RATE) and rms >= speech_gate
+
+                    if is_speech:
+                        consecutive_speech += 1
+                    else:
+                        consecutive_speech = max(0, consecutive_speech - 1)
+
+                    if consecutive_speech >= 8:
+                        logger.info("Barge-in detected during TTS")
+                        return True
+        except Exception:
+            logger.debug("Barge-in monitor unavailable", exc_info=True)
+
+        return False
+
+    def _speak_tts_interruptible(text: str, session_id: str | None = None) -> bool:
+        restart_wake_listener = bool(_wake_listener and _wake_mode)
+        if restart_wake_listener:
+            try:
+                _wake_listener.stop()
+            except Exception:
+                logger.debug("Failed to stop wake listener before TTS", exc_info=True)
+
+        tts_thread = _threading.Thread(
+            target=speak_tts,
+            args=(client, text),
+            kwargs={"session_id": session_id},
+            daemon=True,
+        )
+        tts_thread.start()
+
+        interrupted = _watch_for_barge_in(tts_thread)
+        if interrupted:
+            _stop_tts_playback()
+
+        tts_thread.join(timeout=2.0)
+
+        if restart_wake_listener:
+            try:
+                _wake_listener.start()
+                _wake_listener.pause(duration=0.4)
+            except Exception:
+                logger.debug("Failed to restart wake listener after TTS", exc_info=True)
+
+        return interrupted
+
+    def _handle_transcribed_text(transcribed: str, session_id: str | None = None) -> None:
+        nonlocal history
+
+        if not transcribed or not transcribed.strip():
+            print("   ???뚯꽦??媛먯??섏? ?딆븯?듬땲??")
+            return
+
+        normalized_text = _normalize_domain_text(transcribed)
+        print(f"\n   ?뱷 ?몄떇??留? {normalized_text}")
+        logger.info("STT recognized text: raw=%r normalized=%r", transcribed, normalized_text)
+
+        if not _is_valid_user_text(normalized_text):
+            msg = _get_guard_response("noise")
+            logger.info("User text filtered as noise. text=%r", normalized_text)
+            print(f"\n   ?쨼 AI ?묐떟:\n   {msg}\n")
+            if TTS_ENABLED:
+                try:
+                    _speak_tts_interruptible(msg, session_id=session_id)
+                except Exception as tts_err:
+                    print(f"   ??TTS ?ъ깮 ?ㅽ뙣: {tts_err}")
+                    error_logger.exception("TTS error (noise response)")
+            return
+
+        answer, history = get_gpt_response(client, history, normalized_text, session_id=session_id)
+        print(f"\n   ?쨼 AI ?묐떟:\n   {answer}\n")
+
+        try:
+            save_turn(normalized_text, answer)
+        except Exception:
+            pass
+
+        if TTS_ENABLED:
+            try:
+                interrupted = _speak_tts_interruptible(answer, session_id=session_id)
+                if interrupted:
+                    print("   ?뚮━瑜??щŹ異췄?댁슂. ?댁뼱??留먰븯硫??붾줈 ?ㅼ쓣寃뚯슂.")
+                    _process_command()
+            except Exception as tts_err:
+                print(f"   ??TTS ?ъ깮 ?ㅽ뙣: {tts_err}")
+                error_logger.exception("TTS error")
+
+    def _process_command(prefilled_text: str | None = None):
         """녹음 → 화자 인증 → Whisper → GPT → TTS 공통 처리"""
         nonlocal history
 
         # 웨이크워드 리스너가 같은 마이크를 쓰므로, 명령 녹음 중 일시 중단
         if _wake_listener:
-            _wake_listener.pause(duration=8.0)
+            _wake_listener.pause(duration=4.0)
 
         try:
             from db.usage_log import new_session_id
@@ -2297,7 +2645,12 @@ def main():
         except Exception:
             session_id = None
 
-        audio_path = record_audio_vad()
+        if prefilled_text and prefilled_text.strip():
+            logger.info("Using wake carry-over command text: %r", prefilled_text)
+            _handle_transcribed_text(prefilled_text.strip(), session_id=session_id)
+            return
+
+        audio_path = record_audio_vad(max_duration=12, silence_duration=1.1, vad_aggressiveness=2)
 
         # 화자 인증
         if _voice_verifier.is_registered:
@@ -2321,6 +2674,9 @@ def main():
         finally:
             audio_path.unlink(missing_ok=True)
 
+        _handle_transcribed_text(transcribed, session_id=session_id)
+        return
+
         if not transcribed or not transcribed.strip():
             print("   ⚠ 음성이 감지되지 않았습니다.")
             return
@@ -2334,7 +2690,7 @@ def main():
             print(f"\n   🤖 AI 응답:\n   {msg}\n")
             if TTS_ENABLED:
                 try:
-                    speak_tts(client, msg, session_id=session_id)
+                    _speak_tts_interruptible(msg, session_id=session_id)
                 except Exception as tts_err:
                     print(f"   ⚠ TTS 재생 실패: {tts_err}")
                     error_logger.exception("TTS error (noise response)")
@@ -2367,7 +2723,7 @@ def main():
 
             while True:
                 # 웨이크워드 또는 키 입력 대기 (0.2초 폴링)
-                _wake_event.wait(timeout=0.2)
+                _wake_event.wait(timeout=0.05)
 
                 # 키보드 입력 확인 (논블로킹)
                 kb_input = ""
@@ -2381,7 +2737,8 @@ def main():
                                 print()
                                 break
                             line_chars.append(ch)
-                        kb_input = "".join(line_chars).strip().lower()
+                        raw = "".join(line_chars).strip().lower()
+                        kb_input = raw if raw else "enter"  # Enter만 누르면 "enter"
                 else:
                     rlist, _, _ = select.select([_sys.stdin], [], [], 0)
                     if rlist:
@@ -2399,19 +2756,18 @@ def main():
                     print("   🧹 대화 기록 초기화\n")
                     continue
 
-                # 웨이크워드 또는 Enter 트리거
-                if _wake_event.is_set() or kb_input == "":
+                # 웨이크워드 또는 Enter 트리거 (빈 문자열은 트리거 아님)
+                if _wake_event.is_set() or kb_input == "enter":
+                    prefilled_text = None
                     if _wake_event.is_set():
+                        prefilled_text = ((_wake_payload or {}).get("command_text") or "").strip() or None
                         print("\n  [자비스 감지] 명령을 말씀하세요!")
-                        if TTS_ENABLED:
-                            try:
-                                speak_tts(client, "네, 말씀하세요.")
-                            except Exception:
-                                pass
-                        time.sleep(0.6)  # TTS 시작 대기
+                        if not prefilled_text:
+                            _acknowledge_wake()
                     _wake_event.clear()
+                    _wake_payload = None
                     try:
-                        _process_command()
+                        _process_command(prefilled_text=prefilled_text)
                     except Exception as e:
                         print(f"   ❌ 오류: {e}")
                         error_logger.exception("Command processing error")

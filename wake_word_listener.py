@@ -1,158 +1,306 @@
 """
-웨이크워드 감지 - "자비스" 호출 감지 (로컬, 무료)
+Wake-word listener for the voice assistant.
 
-faster-whisper tiny 모델 (~75MB) 로 항상 듣다가
-"자비스" (또는 등록된 키워드)가 감지되면 콜백 호출.
-
-동작 흐름:
-    VAD 가 침묵 필터링 → 말소리 감지 시 tiny whisper 실행
-    → "자비스" 포함 여부 확인 → 콜백 호출
-
-특징:
-    - 완전 로컬 (API 비용 0)
-    - 한국어/영어 동시 지원
-    - 말소리 없으면 whisper 미실행 (CPU 절약)
-    - 백그라운드 스레드로 동작
-
-사용 예시:
-    from wake_word_listener import WakeWordListener
-
-    def on_wake():
-        print("웨이크워드 감지!")
-
-    listener = WakeWordListener(on_wake=on_wake)
-    listener.start()
-    ...
-    listener.stop()
+It continuously monitors microphone input, runs lightweight transcription only
+when speech is detected, and triggers the callback when a wake phrase is found.
+If the user says a command together with the wake phrase, the trailing command
+is forwarded so the main assistant can continue naturally.
 """
+
 from __future__ import annotations
 
 import logging
 import queue
+import re
 import threading
 import time
-from typing import Callable, Optional
+from collections import deque
+from difflib import SequenceMatcher
+from typing import Any, Callable, Optional
 
 import numpy as np
 import sounddevice as sd
 import webrtcvad
 
-from config import SAMPLE_RATE, CHANNELS, INPUT_DEVICE
+from config import CHANNELS, INPUT_DEVICE, SAMPLE_RATE
 
 logger = logging.getLogger("wake_word")
 
-# 감지할 키워드 (소문자 매칭)
 DEFAULT_KEYWORDS = [
-    "자비스",
+    "\uc790\ube44\uc2a4",
+    "\uc790\ube44\uc2a4\uc57c",
+    "\uc57c \uc790\ube44\uc2a4",
+    "\ud5e4\uc774 \uc790\ube44\uc2a4",
+    "\ud558\uc774 \uc790\ube44\uc2a4",
     "jarvis",
     "hey jarvis",
-    "야 자비스",
-    "하이 자비스",
 ]
 
-# 웨이크워드 감지 후 재감지 대기 시간 (초) — 명령 처리 중 중복 트리거 방지
-COOLDOWN_SECONDS = 3.0
+WAKE_ALIASES = [
+    "\uc790\ube44\uc2a4",
+    "\uc790\ube44\uc2a4\uc57c",
+    "\uc57c \uc790\ube44\uc2a4",
+    "\ud5e4\uc774 \uc790\ube44\uc2a4",
+    "\ud558\uc774 \uc790\ube44\uc2a4",
+    "jarvis",
+    "hey jarvis",
+    "hi jarvis",
+    "\uc11c\ube44\uc2a4",
+    "\uc7a1\ube44\uc2a4",
+    "\ucc28\ube44\uc2a4",
+]
 
-# VAD 캡처 설정
-_FRAME_MS = 20          # 20ms 프레임 (webrtcvad 권장)
-_SPEECH_THRESHOLD = 3   # N 프레임 연속 음성이면 발화 시작으로 판단
-_SILENCE_THRESHOLD = 30 # N 프레임 연속 침묵이면 발화 종료로 판단
-_MAX_CAPTURE_FRAMES = 150  # 최대 3초 (150 * 20ms) 캡처 후 판단
+COOLDOWN_SECONDS = 2.0
+
+_FRAME_MS = 20
+_SPEECH_THRESHOLD = 2
+_SILENCE_THRESHOLD = 10
+_MAX_CAPTURE_FRAMES = 180
+_OVERLAP_FRAMES = 32
+_RMS_THRESHOLD = 0.0035
+_LEAD_IN_FRAMES = 10
+_MIN_SPEECH_SECONDS = 0.22
+_FUZZY_MATCH_THRESHOLD = 0.78
+_WAKE_ONLY_MATCH_THRESHOLD = 0.72
 
 
 class WakeWordListener:
-    """
-    항상 켜진 웨이크워드 감지기.
-
-    on_wake 콜백이 호출될 때까지 백그라운드에서 지속 실행.
-    """
+    """Background wake-word detector."""
 
     def __init__(
         self,
-        on_wake: Callable[[], None],
+        on_wake: Callable[..., None],
         keywords: list[str] | None = None,
         vad_aggressiveness: int = 2,
         cooldown: float = COOLDOWN_SECONDS,
     ):
         self._on_wake = on_wake
-        self._keywords = [k.lower() for k in (keywords or DEFAULT_KEYWORDS)]
+        self._keywords = [self._normalize_text(k) for k in (keywords or DEFAULT_KEYWORDS)]
         self._vad_aggressiveness = vad_aggressiveness
         self._cooldown = cooldown
 
         self._running = False
-        self._last_triggered_at: float = 0.0
-        self._model = None          # faster-whisper 모델 (지연 로딩)
+        self._last_triggered_at = 0.0
+        self._model = None
         self._model_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
-        self._audio_queue: queue.Queue = queue.Queue()
-
-    # ── 공개 API ───────────────────────────────────────────────────────────
+        self._audio_queue: queue.Queue[bytes] = queue.Queue()
 
     def start(self) -> None:
-        """백그라운드 감지 시작"""
         if self._running:
             return
         self._running = True
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
-        logger.info("WakeWordListener 시작: keywords=%s", self._keywords)
+        logger.info("WakeWordListener start: keywords=%s", self._keywords)
 
     def stop(self) -> None:
-        """감지 종료"""
         self._running = False
         if self._thread:
             self._thread.join(timeout=3.0)
-        logger.info("WakeWordListener 종료")
+        logger.info("WakeWordListener stop")
 
     def pause(self, duration: float) -> None:
-        """
-        명령 처리 중 일시 중단 (duration 초).
-        음성 명령 녹음 중에 웨이크워드 재감지를 막기 위해 사용.
-        """
         self._last_triggered_at = time.time() + duration - self._cooldown
 
-    # ── 내부: 모델 로딩 ────────────────────────────────────────────────────
+    def _normalize_text(self, text: str) -> str:
+        text = (text or "").lower().strip()
+        text = re.sub(r"[^\w\u3131-\u318e\uac00-\ud7a3\s]", " ", text)
+        return re.sub(r"\s+", " ", text).strip()
+
+    def _compact_text(self, text: str) -> str:
+        return self._normalize_text(text).replace(" ", "")
+
+    def _tail_after_compact_index(self, normalized: str, compact_end: int) -> str | None:
+        compact_idx = 0
+        for idx, ch in enumerate(normalized):
+            if ch == " ":
+                continue
+            compact_idx += 1
+            if compact_idx >= compact_end:
+                tail = normalized[idx + 1 :].strip(" ,.!?")
+                return tail or None
+        return None
+
+    def _extract_command_after_keyword(self, text: str) -> tuple[str | None, str | None]:
+        normalized = self._normalize_text(text)
+        compact = self._compact_text(text)
+
+        for alias in WAKE_ALIASES:
+            norm_alias = self._normalize_text(alias)
+            alias_compact = norm_alias.replace(" ", "")
+
+            if normalized.startswith(norm_alias):
+                command = normalized[len(norm_alias):].strip(" ,.!?") or None
+                return alias, command
+
+            idx = compact.find(alias_compact)
+            if idx == -1:
+                continue
+
+            tail = self._tail_after_compact_index(normalized, idx + len(alias_compact))
+            if tail:
+                return alias, tail
+
+        return None, None
+
+    def _dispatch_wake(self, payload: dict[str, Any]) -> None:
+        try:
+            self._on_wake(payload)
+        except TypeError:
+            self._on_wake()
+
+    def _keyword_score(self, text: str, keyword: str) -> float:
+        normalized = self._normalize_text(text)
+        compact_text = normalized.replace(" ", "")
+        compact_keyword = self._normalize_text(keyword).replace(" ", "")
+        if not compact_text or not compact_keyword:
+            return 0.0
+
+        if compact_keyword in compact_text:
+            return 1.0
+
+        best = SequenceMatcher(None, compact_text, compact_keyword).ratio()
+        klen = len(compact_keyword)
+        for window_len in {max(1, klen - 1), klen, klen + 1}:
+            if len(compact_text) < window_len:
+                continue
+            for start in range(0, len(compact_text) - window_len + 1):
+                candidate = compact_text[start : start + window_len]
+                ratio = SequenceMatcher(None, candidate, compact_keyword).ratio()
+                if ratio > best:
+                    best = ratio
+
+        if normalized.startswith(self._normalize_text(keyword)):
+            best = max(best, 0.96)
+        elif compact_text.startswith(compact_keyword):
+            best = max(best, 0.93)
+
+        return best
+
+    def _match_keyword(self, text: str) -> tuple[str | None, float]:
+        candidates = list(dict.fromkeys(self._keywords + [self._normalize_text(x) for x in WAKE_ALIASES]))
+        best_keyword = None
+        best_score = 0.0
+        for candidate in candidates:
+            score = self._keyword_score(text, candidate)
+            if score > best_score:
+                best_keyword = candidate
+                best_score = score
+        if best_score >= _FUZZY_MATCH_THRESHOLD:
+            return best_keyword, best_score
+        return None, best_score
+
+    def _looks_like_wake_only_phrase(self, text: str) -> bool:
+        normalized = self._normalize_text(text)
+        if not normalized:
+            return False
+        tokens = normalized.split()
+        if len(tokens) > 3:
+            return False
+        compact = normalized.replace(" ", "")
+        return len(compact) <= 8
 
     def _get_model(self):
-        """faster-whisper tiny 모델 지연 로딩 (스레드 안전)"""
         with self._model_lock:
             if self._model is None:
                 try:
                     from faster_whisper import WhisperModel
-                    logger.info("faster-whisper tiny 모델 로딩 중...")
-                    # CPU 사용, int8 양자화로 속도 최적화
+
+                    logger.info("Loading faster-whisper tiny for wake word...")
                     self._model = WhisperModel(
                         "tiny",
                         device="cpu",
                         compute_type="int8",
                     )
-                    logger.info("faster-whisper tiny 모델 로드 완료")
+                    logger.info("Wake-word model ready")
                 except ImportError:
-                    logger.error(
-                        "faster-whisper 미설치: pip install faster-whisper"
-                    )
+                    logger.error("faster-whisper not installed: pip install faster-whisper")
                     return None
                 except Exception:
-                    logger.exception("faster-whisper 모델 로드 실패")
+                    logger.exception("Failed to load wake-word model")
                     return None
         return self._model
 
-    # ── 내부: 메인 루프 ────────────────────────────────────────────────────
+    def _prepare_audio(self, audio: np.ndarray) -> np.ndarray:
+        arr = np.asarray(audio, dtype=np.float32)
+        if arr.size == 0:
+            return arr
+
+        arr = arr - float(np.mean(arr))
+        rms = float(np.sqrt(np.mean(arr ** 2)))
+        gate = max(0.002, rms * 0.12)
+        arr = np.where(np.abs(arr) < gate, arr * 0.45, arr)
+
+        peak = float(np.max(np.abs(arr)))
+        if peak > 1e-6:
+            arr = arr * min(3.0, 0.9 / peak)
+
+        return np.clip(arr, -1.0, 1.0)
+
+    def _analyze_signal(self, audio: np.ndarray) -> dict[str, float]:
+        arr = np.asarray(audio, dtype=np.float32)
+        if arr.size == 0:
+            return {
+                "duration": 0.0,
+                "rms": 0.0,
+                "zcr": 1.0,
+                "flatness": 1.0,
+                "crest": 99.0,
+                "activity": 0.0,
+            }
+
+        duration = arr.size / float(SAMPLE_RATE)
+        rms = float(np.sqrt(np.mean(arr ** 2))) if arr.size else 0.0
+        peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+        crest = peak / (rms + 1e-6)
+        zcr = float(np.mean(arr[:-1] * arr[1:] < 0)) if arr.size > 1 else 1.0
+
+        window = np.hanning(arr.size)
+        spectrum = np.abs(np.fft.rfft(arr * window)) + 1e-8
+        flatness = float(np.exp(np.mean(np.log(spectrum))) / np.mean(spectrum))
+        activity_gate = max(0.015, rms * 0.65)
+        activity = float(np.mean(np.abs(arr) >= activity_gate))
+
+        return {
+            "duration": duration,
+            "rms": rms,
+            "zcr": zcr,
+            "flatness": flatness,
+            "crest": crest,
+            "activity": activity,
+        }
+
+    def _looks_like_speech(self, audio: np.ndarray) -> bool:
+        stats = self._analyze_signal(audio)
+        if stats["duration"] < _MIN_SPEECH_SECONDS:
+            return False
+        if stats["rms"] < 0.006 and stats["activity"] < 0.16:
+            return False
+        if stats["activity"] < 0.10:
+            return False
+        if stats["zcr"] > 0.24 and stats["flatness"] > 0.62:
+            return False
+        if stats["crest"] > 6.8 and stats["duration"] < 0.55:
+            return False
+        return True
 
     def _run(self) -> None:
-        """VAD + whisper 감지 루프"""
         model = self._get_model()
         if model is None:
-            logger.error("모델 로드 실패로 WakeWordListener 종료")
+            logger.error("WakeWordListener stopped because model did not load")
             return
 
         vad = webrtcvad.Vad(self._vad_aggressiveness)
-        frame_size = int(SAMPLE_RATE * _FRAME_MS / 1000)  # 20ms 샘플 수
+        frame_size = int(SAMPLE_RATE * _FRAME_MS / 1000)
 
         speech_frames: list[bytes] = []
+        overlap_buffer: list[bytes] = []
+        lead_in_buffer: deque[bytes] = deque(maxlen=_LEAD_IN_FRAMES)
         consecutive_speech = 0
         consecutive_silence = 0
         in_speech = False
+        noise_floor = _RMS_THRESHOLD
 
         def audio_callback(indata, frames, time_info, status):
             if not self._running:
@@ -169,19 +317,34 @@ class WakeWordListener:
                 blocksize=frame_size,
                 callback=audio_callback,
             ):
-                logger.info("마이크 스트림 시작")
+                logger.info("Wake-word microphone stream started")
                 while self._running:
                     try:
-                        pcm16 = self._audio_queue.get(timeout=0.5)
+                        pcm16 = self._audio_queue.get(timeout=0.1)
                     except queue.Empty:
                         continue
 
-                    is_speech = vad.is_speech(pcm16, SAMPLE_RATE)
+                    frame = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32767.0
+                    frame_rms = float(np.sqrt(np.mean(frame ** 2))) if frame.size else 0.0
+
+                    if not in_speech:
+                        observed = min(frame_rms, noise_floor * 2.5 if noise_floor > 0 else frame_rms)
+                        noise_floor = (noise_floor * 0.985) + (observed * 0.015)
+                        lead_in_buffer.append(pcm16)
+
+                    speech_gate = max(_RMS_THRESHOLD, noise_floor * 1.35)
+                    keepalive_gate = max(_RMS_THRESHOLD * 0.7, noise_floor * 1.1)
+                    vad_speech = vad.is_speech(pcm16, SAMPLE_RATE)
+                    is_speech = (vad_speech and frame_rms >= speech_gate) or (
+                        in_speech and frame_rms >= keepalive_gate
+                    )
 
                     if is_speech:
                         consecutive_speech += 1
                         consecutive_silence = 0
                         if consecutive_speech >= _SPEECH_THRESHOLD:
+                            if not in_speech:
+                                speech_frames = list(lead_in_buffer)
                             in_speech = True
                         if in_speech:
                             speech_frames.append(pcm16)
@@ -191,58 +354,83 @@ class WakeWordListener:
                         if in_speech:
                             speech_frames.append(pcm16)
 
-                    # 발화 종료 조건: 침묵 지속 or 최대 길이 초과
                     if in_speech and (
                         consecutive_silence >= _SILENCE_THRESHOLD
                         or len(speech_frames) >= _MAX_CAPTURE_FRAMES
                     ):
-                        self._process_speech(model, speech_frames)
+                        combined = overlap_buffer + speech_frames
+                        self._process_speech(model, combined)
+                        overlap_buffer = speech_frames[-_OVERLAP_FRAMES:]
                         speech_frames = []
                         in_speech = False
                         consecutive_speech = 0
                         consecutive_silence = 0
-
         except Exception:
-            logger.exception("마이크 스트림 오류")
+            logger.exception("Wake-word microphone stream error")
 
     def _process_speech(self, model, frames: list[bytes]) -> None:
-        """캡처된 오디오에서 웨이크워드 감지"""
-        # 쿨다운 중이면 건너뜀
         if time.time() - self._last_triggered_at < self._cooldown:
             return
 
-        if len(frames) < 5:  # 너무 짧은 발화 무시 (0.1초 미만)
+        if len(frames) < 5:
             return
 
         try:
-            # bytes → float32 numpy
             pcm_bytes = b"".join(frames)
             audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32767.0
+            audio = self._prepare_audio(audio)
+            if not self._looks_like_speech(audio):
+                logger.debug("Wake segment rejected as non-speech")
+                return
 
-            # faster-whisper 추론 (언어 힌트: 한국어 우선)
             segments, _ = model.transcribe(
                 audio,
                 language="ko",
-                beam_size=1,       # 빠른 추론
-                vad_filter=False,  # 이미 VAD 처리함
+                beam_size=1,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                initial_prompt="\uc790\ube44\uc2a4, \uc57c \uc790\ube44\uc2a4, hey jarvis",
             )
-            text = " ".join(seg.text.strip() for seg in segments).lower().strip()
-
+            text = " ".join(seg.text.strip() for seg in segments).strip()
             if not text:
                 return
 
-            logger.debug("웨이크워드 후보: %r", text)
+            normalized = self._normalize_text(text)
+            print(f"  [wake heard] {normalized!r}", flush=True)
+            logger.debug("Wake-word candidate: %r", normalized)
 
-            # 키워드 매칭
-            for kw in self._keywords:
-                if kw in text:
-                    logger.info("웨이크워드 감지: %r (in %r)", kw, text)
-                    self._last_triggered_at = time.time()
-                    # 별도 스레드에서 콜백 (오디오 루프 블로킹 방지)
-                    threading.Thread(
-                        target=self._on_wake, daemon=True
-                    ).start()
-                    return
+            matched_kw, match_score = self._match_keyword(normalized)
+            alias, command_text = self._extract_command_after_keyword(normalized)
+            if matched_kw is None:
+                matched_kw = alias
 
+            if matched_kw is None and self._looks_like_wake_only_phrase(normalized):
+                best_alias = None
+                best_alias_score = 0.0
+                for alias_candidate in WAKE_ALIASES:
+                    alias_score = self._keyword_score(normalized, alias_candidate)
+                    if alias_score > best_alias_score:
+                        best_alias = alias_candidate
+                        best_alias_score = alias_score
+                if best_alias_score >= _WAKE_ONLY_MATCH_THRESHOLD:
+                    matched_kw = self._normalize_text(best_alias)
+                    match_score = best_alias_score
+
+            if matched_kw is None:
+                return
+
+            self._last_triggered_at = time.time()
+            payload = {
+                "text": normalized,
+                "matched_keyword": matched_kw,
+                "command_text": command_text,
+                "match_score": round(match_score, 3),
+            }
+            logger.info("Wake word detected: %s | payload=%r", matched_kw, payload)
+            threading.Thread(
+                target=self._dispatch_wake,
+                args=(payload,),
+                daemon=True,
+            ).start()
         except Exception:
-            logger.exception("웨이크워드 처리 오류")
+            logger.exception("Wake-word processing error")
