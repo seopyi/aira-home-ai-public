@@ -19,3 +19,7 @@ node_modules/
 data/
 *.db
 *.sqlite
+
+# Runtime artifacts
+logs/*.log
+*.wav

@@ -16,6 +16,7 @@ import os
 import random
 import sys
 import tempfile
+from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
 import re
@@ -30,6 +31,7 @@ load_dotenv()
 import sounddevice as sd
 import soundfile as sf
 from openai import OpenAI
+from time_utils import now_local
 
 from config import (
     CHANNELS,
@@ -365,13 +367,15 @@ def record_audio_vad(
     silence_start: float | None = None
     start_time = time.time()
     speech_seen = False
+    consecutive_speech = 0
+    min_speech_frames = 3
 
     frame_duration = 0.02  # 20ms (webrtcvad 권장)
     frame_size = int(SAMPLE_RATE * frame_duration)  # 샘플 개수
     block_duration = frame_duration
 
     def callback(indata, frames, time_info, status):
-        nonlocal audio_frames, silence_start, speech_seen
+        nonlocal audio_frames, silence_start, speech_seen, consecutive_speech
         if status:
             print(status, file=sys.stderr)
         # int16 PCM으로 변환 후 VAD 적용
@@ -380,12 +384,15 @@ def record_audio_vad(
         is_speech = vad.is_speech(pcm16, SAMPLE_RATE)
         audio_frames.append(pcm16)
         now = time.time()
-        if not is_speech:
-            if silence_start is None:
-                silence_start = now
-        else:
-            speech_seen = True
+        if is_speech:
+            consecutive_speech += 1
+            if consecutive_speech >= min_speech_frames:
+                speech_seen = True
             silence_start = None
+        else:
+            consecutive_speech = 0
+            if speech_seen and silence_start is None:
+                silence_start = now
 
     try:
         with sd.InputStream(
@@ -739,9 +746,9 @@ LIFELOG_TOOLS = [
 
 def _get_calendar_context() -> str:
     """오늘+내일 일정, 할일, 오늘 몸무게 기록을 GPT용 텍스트로. (일정 조율 시 DB 상태 인지)"""
-    today = datetime.now().strftime("%Y-%m-%d")
-    tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
-    day_after = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d")
+    today = now_local().strftime("%Y-%m-%d")
+    tomorrow = (now_local() + timedelta(days=1)).strftime("%Y-%m-%d")
+    day_after = (now_local() + timedelta(days=2)).strftime("%Y-%m-%d")
 
     events = list_events(start_date=today + "T00:00:00", end_date=day_after + "T23:59:59")
     tasks = list_tasks(include_completed=False)
@@ -833,6 +840,18 @@ def _format_korean_time(dt: datetime) -> str:
     return f"{ampm} {h12}시 {minute}분"
 
 
+def _format_alarm_datetime(dt: datetime, base: datetime | None = None) -> str:
+    base = base or now_local()
+    day_diff = (dt.date() - base.date()).days
+    if day_diff == 0:
+        return _format_korean_time(dt)
+    if day_diff == 1:
+        return f"내일 {_format_korean_time(dt)}"
+    if day_diff == 2:
+        return f"모레 {_format_korean_time(dt)}"
+    return f"{dt.month}월 {dt.day}일 {_format_korean_time(dt)}"
+
+
 _FOCUS_KEYWORDS = (
     "운동",
     "헬스",
@@ -863,7 +882,7 @@ def _format_events_for_speech(events: list, base_date: datetime) -> str:
     """사용자에게 읽어줄 때 쓰는 일정 요약 텍스트 (TTS 친화적)."""
     if not events:
         day = "오늘"  # 기본
-        today = datetime.now().date()
+        today = now_local().date()
         if base_date.date() > today:
             day = "내일"
         return f"{day}은(는) 아직 일정이 없어요."
@@ -1036,21 +1055,138 @@ def _get_guard_response(category: str) -> str:
     return random.choice(options)
 
 
+_VALID_SHORT_UTTERANCES = {
+    "네",
+    "응",
+    "아니",
+    "아냐",
+    "안녕",
+    "잘자",
+    "꺼",
+    "켜",
+    "멈춰",
+    "정지",
+    "취소",
+    "다시",
+    "계속",
+    "잠깐",
+    "bye",
+    "hi",
+    "hey",
+    "stop",
+}
+_COMMAND_HINT_RE = re.compile(
+    r"(알람|일정|날씨|시간|타이머|브리핑|메모|루틴|음악|볼륨|불|조명|"
+    r"검색|추천|확인|기록|저장|정리|추가|삭제|설정|예약|계산|번역|"
+    r"켜|꺼|열어|닫아|말해|알려|보여|찾아|줘|해|어때|뭐야|뭐해|뭐지|"
+    r"왜|언제|어디|누구|가능해|될까|맞아|알아|괜찮아)$"
+)
+
+
+def _normalize_user_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip())
+
+
+def _looks_like_command_text(text: str) -> bool:
+    normalized = _normalize_user_text(text)
+    if not normalized:
+        return False
+    if re.fullmatch(r"[ㄱ-ㅎㅏ-ㅣ\s]+", normalized):
+        return False
+
+    compact = normalized.replace(" ", "")
+    if compact in _VALID_SHORT_UTTERANCES or compact.lower() in _VALID_SHORT_UTTERANCES:
+        return True
+    if re.search(r"\d", normalized):
+        return True
+    if _COMMAND_HINT_RE.search(normalized):
+        return True
+    if len(normalized.split()) >= 2 and len(compact) >= 3:
+        return True
+
+    return False
+
+
 def _is_valid_user_text(text: str) -> bool:
     """STT 결과가 의미 있는 발화인지 간단히 검사 (노이즈 필터)."""
-    if not text:
+    t = _normalize_user_text(text)
+    if not t:
         return False
-    t = text.strip()
     if len(t) < 2:
         return False
-    # 한글이 하나도 없으면 (you, a, z 등) 노이즈로 간주
-    if not re.search(r"[가-힣]", t):
+    compact = t.replace(" ", "")
+    if compact in _VALID_SHORT_UTTERANCES or compact.lower() in _VALID_SHORT_UTTERANCES:
+        return True
+    if re.fullmatch(r"[A-Za-z]+", compact):
+        return len(compact) >= 4
+    if re.fullmatch(r"[ㄱ-ㅎㅏ-ㅣ\s]+", t):
+        return False
+    if not re.search(r"[가-힣A-Za-z0-9]", t):
+        return False
+    if len(t.split()) == 1 and len(compact) <= 2 and not _looks_like_command_text(t):
+        return False
+    return True
+
+
+def _should_use_wake_carry_over(text: str, match_score: float = 0.0) -> bool:
+    normalized = _normalize_user_text(text)
+    if not _is_valid_user_text(normalized):
+        return False
+    if _looks_like_command_text(normalized):
+        return True
+    return match_score >= 0.94 and len(normalized.replace(" ", "")) >= 5
+
+
+def _analyze_audio_signal(audio: np.ndarray) -> dict[str, float]:
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.size == 0:
+        return {
+            "duration": 0.0,
+            "rms": 0.0,
+            "zcr": 1.0,
+            "flatness": 1.0,
+            "crest": 99.0,
+            "activity": 0.0,
+        }
+
+    duration = arr.size / float(SAMPLE_RATE)
+    rms = float(np.sqrt(np.mean(arr ** 2)))
+    peak = float(np.max(np.abs(arr)))
+    crest = peak / (rms + 1e-6)
+    zcr = float(np.mean(arr[:-1] * arr[1:] < 0)) if arr.size > 1 else 1.0
+    window = np.hanning(arr.size)
+    spectrum = np.abs(np.fft.rfft(arr * window)) + 1e-8
+    flatness = float(np.exp(np.mean(np.log(spectrum))) / np.mean(spectrum))
+    activity_gate = max(0.012, rms * 0.60)
+    activity = float(np.mean(np.abs(arr) >= activity_gate))
+
+    return {
+        "duration": duration,
+        "rms": rms,
+        "zcr": zcr,
+        "flatness": flatness,
+        "crest": crest,
+        "activity": activity,
+    }
+
+
+def _looks_like_barge_in_speech(audio: np.ndarray) -> bool:
+    stats = _analyze_audio_signal(audio)
+    if stats["duration"] < 0.24:
+        return False
+    if stats["rms"] < 0.006 and stats["activity"] < 0.14:
+        return False
+    if stats["activity"] < 0.12:
+        return False
+    if stats["zcr"] > 0.25 and stats["flatness"] > 0.60:
+        return False
+    if stats["crest"] > 6.6 and stats["duration"] < 0.6:
         return False
     return True
 
 
 def _handle_today_events(text: str) -> str:
-    base = datetime.now()
+    base = now_local()
     if "내일" in text:
         base = base + timedelta(days=1)
     start = base.strftime("%Y-%m-%d") + "T00:00:00"
@@ -1066,7 +1202,7 @@ def _handle_task_list(text: str) -> str:
 
 def _handle_daily_summary(text: str) -> str:
     """오늘(또는 지정된 날짜) 기준으로 간단한 하루 회고 요약."""
-    base = datetime.now()
+    base = now_local()
     # "내일 하루 정리" 같은 표현이 들어오면 날짜를 조정
     if "내일" in text:
         base = base + timedelta(days=1)
@@ -1074,7 +1210,7 @@ def _handle_daily_summary(text: str) -> str:
         base = base - timedelta(days=1)
 
     day_label = "오늘"
-    today = datetime.now().date()
+    today = now_local().date()
     if base.date() == today - timedelta(days=1):
         day_label = "어제"
     elif base.date() == today + timedelta(days=1):
@@ -1086,7 +1222,7 @@ def _handle_daily_summary(text: str) -> str:
 
     events = list_events(start_date=start, end_date=end)
 
-    now = datetime.now()
+    now = now_local()
     past_events = []
     future_events = []
     for e in events:
@@ -1141,7 +1277,7 @@ def _handle_weekly_summary(text: str) -> str:
     except Exception:
         pass
     # ── 폴백: 캘린더 기반 간단 요약 ─────────────────────────────────
-    today = datetime.now().date()
+    today = now_local().date()
     monday = today - timedelta(days=today.weekday()) - timedelta(weeks=weeks_ago)
     sunday = monday + timedelta(days=6)
     start = f"{monday.strftime('%Y-%m-%d')}T00:00:00"
@@ -1193,7 +1329,7 @@ def _handle_leave_home_checklist(text: str) -> str:
     카메라 연동이 붙으면:
     - 현관 근처 사람 감지, 외출복/가방 여부 등을 보고 이 함수를 호출하는 식으로 확장할 수 있다.
     """
-    now = datetime.now()
+    now = now_local()
     today_str = now.strftime("%Y-%m-%d")
     start = now.isoformat(timespec="seconds")
     end = f"{today_str}T23:59:59"
@@ -1260,7 +1396,7 @@ def _handle_condition_check(text: str) -> str:
         except Exception:
             sleep_hours = None
 
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = now_local().strftime("%Y-%m-%d")
     start = f"{today}T00:00:00"
     end = f"{today}T23:59:59"
     events = list_events(start_date=start, end_date=end)
@@ -1307,24 +1443,42 @@ def _handle_condition_check(text: str) -> str:
 
     base_msg_parts.append("어떤 걸 줄이거나 옮기면 좋을지 같이 보면서 고민해 줄게요.")
     return " ".join(base_msg_parts)
+
+
+def _format_relative_alarm_label(amount: int, unit: str) -> str:
+    return f"{amount}{unit}"
+
+
+def _build_relative_alarm_title(amount: int, unit: str) -> str:
+    return f"{_format_relative_alarm_label(amount, unit)} 뒤 알람"
+
+
 def _handle_relative_alarm(text: str) -> str:
-    m = re.search(r"(\d+)\s*(분|시간)\s*(뒤|후)", text)
+    m = re.search(r"(\d+)\s*(분|시간)\s*(뒤|후|있다가|있다)", text)
     if not m:
-        return "음, 시간이 잘 안 잡혀서요. '30분 뒤에 알려줘'처럼 말해 주시면 될 것 같아요."
+        return "시간 표현을 한 번 더 말해 주세요. 예를 들면 30분 뒤에 알람 맞춰줘처럼 말씀하시면 돼요."
     amount = int(m.group(1))
     unit = m.group(2)
     from datetime import timedelta  # 지역 import로 토큰/가독성 절충
 
+    if amount <= 0:
+        return "0분보다는 조금 뒤로 잡아야 해서요. 1분 이상으로 말씀해 주세요."
+    if unit == "분" and amount > 24 * 60:
+        return "분 단위가 너무 길어서요. 그 정도면 시간이나 날짜로 말씀해 주시면 더 정확하게 잡아드릴 수 있어요."
+    if unit == "시간" and amount > 24 * 14:
+        return "시간 단위가 너무 길어서요. 날짜나 구체적인 시각으로 말씀해 주시면 더 정확하게 잡아드릴게요."
+
     delta = timedelta(minutes=amount) if unit == "분" else timedelta(hours=amount)
-    now = datetime.now()
-    trigger_at = (now + delta).isoformat(timespec="seconds")
-    title = text  # 사용자가 말한 문장 전체를 제목으로 저장
+    now = now_local()
+    trigger_dt = now + delta
+    trigger_at = trigger_dt.isoformat(timespec="seconds")
+    title = _build_relative_alarm_title(amount, unit)
     add_alarm(user_id="default", trigger_at=trigger_at, title=title, alarm_type="relative")
-    return f"{amount}{unit} 뒤에 알람을 설정했어요."
+    return f"{_format_relative_alarm_label(amount, unit)} 뒤인 {_format_alarm_datetime(trigger_dt, base=now)}에 알람으로 알려드릴게요."
 
 
 def _handle_wake_recommend(text: str) -> str:
-    base = datetime.now()
+    base = now_local()
     if "모레" in text:
         base = base + timedelta(days=2)
     elif "내일" in text:
@@ -1386,7 +1540,7 @@ def _handle_wake_recommend(text: str) -> str:
 
 def _handle_wake_up_at_time(text: str) -> str:
     """'7시에 깨워줘', '오후 7시에 깨워줘', '내일 6시 30분에 깨워줘' → 해당 시각에 wake_up 알람 등록. 오전/오후 구분."""
-    base = datetime.now()
+    base = now_local()
     if "모레" in text:
         base = base + timedelta(days=2)
     elif "내일" in text:
@@ -1419,7 +1573,7 @@ def _handle_wake_up_at_time(text: str) -> str:
     elif not is_pm and hour == 12:
         hour = 0   # 오전 12시 = 자정
     wake_dt = base.replace(hour=hour % 24, minute=minute, second=0, microsecond=0)
-    now = datetime.now()
+    now = now_local()
     # 구분 없이 "7시"만 말한 경우: 이미 그 시각이 지났으면 오후로 해석 (오전 5시에 "7시" → 오전 7시, 오전 8시에 "7시" → 오후 7시)
     if not is_pm and 1 <= hour <= 11 and wake_dt <= now and base.date() == now.date():
         wake_dt = base.replace(hour=hour + 12, minute=minute, second=0, microsecond=0)
@@ -1433,7 +1587,7 @@ def _handle_wake_up_at_time(text: str) -> str:
 
 def _handle_duplicate_events(text: str) -> str:
     """오늘 중복 일정이 있으면 각 그룹에서 하나씩 삭제."""
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = now_local().strftime("%Y-%m-%d")
     start = today + "T00:00:00"
     end = today + "T23:59:59"
     events = list_events(start_date=start, end_date=end)
@@ -1470,7 +1624,7 @@ def _handle_duplicate_events(text: str) -> str:
 
 def _handle_now_time(text: str) -> str:
     """현재 시각 알려주기."""
-    now = datetime.now()
+    now = now_local()
     t_txt = _format_korean_time(now)
     return f"지금은 {t_txt}예요."
 
@@ -1510,7 +1664,7 @@ def _handle_weight_record(text: str) -> str:
     if not (20 <= weight <= 300):
         return "몸무게가 보통 범위 밖인 것 같아요. 다시 한 번 말해 줄래요?"
 
-    now = datetime.now()
+    now = now_local()
     recorded_at = now.isoformat(timespec="seconds")
     add_weight_log(user_id="default", weight_kg=weight, recorded_at=recorded_at)
     label = _time_of_day_label(now)
@@ -1650,7 +1804,7 @@ def _handle_transport_selection(text: str) -> str:
     if not transport:
         return "어떤 교통수단으로 가실 건가요? 도보, 차, 대중교통 중에 말씀해 주세요."
     
-    now = datetime.now()
+    now = now_local()
     today_str = now.strftime("%Y-%m-%d")
     start = now.isoformat(timespec="seconds")
     end = f"{today_str}T23:59:59"
@@ -1703,7 +1857,7 @@ def _handle_transport_selection(text: str) -> str:
     transport_name = {"walking": "도보", "driving": "차", "transit": "대중교통"}.get(transport, "그 교통수단")
     
     # 지금 시간 기준으로 늦었는지 체크
-    now_dt = datetime.now()
+    now_dt = now_local()
     dep_dt = datetime.fromisoformat(dep_iso) if dep_iso else None
     
     parts = []
@@ -1723,7 +1877,7 @@ def _handle_transport_selection(text: str) -> str:
 
 def _handle_greeting(text: str) -> str:
     """인사에 대한 사람 같은 응답 (시간대별 + 일정 힌트 + 루틴 제안)."""
-    now = datetime.now()
+    now = now_local()
     hour = now.hour
 
     if 5 <= hour < 12:
@@ -1765,7 +1919,7 @@ def _handle_thanks(text: str) -> str:
 
 def _handle_bye(text: str) -> str:
     """작별 인사에 대한 자연스러운 응답 (시간대 반영)."""
-    now = datetime.now()
+    now = now_local()
     hour = now.hour
     base = _get_guard_response("bye")
     if 22 <= hour or hour < 5:
@@ -1778,7 +1932,7 @@ def _handle_stressed(text: str) -> str:
     base = _get_guard_response("stressed")
 
     # 오늘 남은 집중 작업 시간을 확인해서 부담을 정량화
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = now_local().strftime("%Y-%m-%d")
     events = list_events(
         start_date=f"{today}T00:00:00",
         end_date=f"{today}T23:59:59",
@@ -1890,7 +2044,7 @@ def _enrich_response(answer: str, user_text: str) -> str:
     - 과밀 일정 경고
     - 빈 하루 힌트
     """
-    now = datetime.now()
+    now = now_local()
     hour = now.hour
 
     # 늦은 시간 (자정~새벽 4시) 경고: 일정/할일 관련 답변에만 붙임
@@ -2009,7 +2163,7 @@ RULES = [
     },
     {
         "name": "relative_alarm",
-        "pattern": r"\d+\s*(분|시간)\s*(뒤|후)",
+        "pattern": r"\d+\s*(분|시간)\s*(뒤|후|있다가|있다)",
         "handler": _handle_relative_alarm,
     },
     {
@@ -2129,7 +2283,7 @@ def _run_tool(name: str, args: dict, user_text: str = "") -> str:
             query = (args.get("query") or "").strip().lower()
             if not query:
                 return "검색어가 비었습니다."
-            now = datetime.now()
+            now = now_local()
             start = args.get("start_date") or (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
             end = args.get("end_date") or (now + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
             events = list_events(start_date=start, end_date=end)
@@ -2286,7 +2440,7 @@ def get_gpt_response(
     """GPT-4o-mini로 응답 생성 (캘린더 연동, function calling, day planner)"""
     # 1) 하루 계획 인텐트면 전용 플로우 (GPT 1회 + 로컬 스케줄러)
     if is_day_plan(user_text):
-        base_date = datetime.now()
+        base_date = now_local()
         if "모레" in user_text:
             base_date = base_date + timedelta(days=2)
         elif "내일" in user_text:
@@ -2522,6 +2676,8 @@ def main():
         frame_size = int(SAMPLE_RATE * frame_duration)
         consecutive_speech = 0
         noise_floor = 0.003
+        recent_frames: deque[np.ndarray] = deque(maxlen=18)
+        started_at = time.time()
 
         try:
             with sd.InputStream(
@@ -2539,6 +2695,7 @@ def main():
                     if frame.size == 0:
                         continue
 
+                    recent_frames.append(frame.copy())
                     rms = float(np.sqrt(np.mean(frame ** 2)))
                     observed = min(rms, noise_floor * 2.0 if noise_floor > 0 else rms)
                     noise_floor = (noise_floor * 0.985) + (observed * 0.015)
@@ -2547,13 +2704,18 @@ def main():
                     is_speech = vad.is_speech(pcm16, SAMPLE_RATE) and rms >= speech_gate
 
                     if is_speech:
+                        if (time.time() - started_at) < 0.45:
+                            continue
                         consecutive_speech += 1
                     else:
                         consecutive_speech = max(0, consecutive_speech - 1)
 
-                    if consecutive_speech >= 8:
-                        logger.info("Barge-in detected during TTS")
-                        return True
+                    if consecutive_speech >= 12:
+                        candidate = np.concatenate(list(recent_frames)) if recent_frames else frame
+                        if _looks_like_barge_in_speech(candidate):
+                            logger.info("Barge-in detected during TTS")
+                            return True
+                        consecutive_speech = max(0, consecutive_speech - 4)
         except Exception:
             logger.debug("Barge-in monitor unavailable", exc_info=True)
 
@@ -2631,7 +2793,10 @@ def main():
                 print(f"   ??TTS ?ъ깮 ?ㅽ뙣: {tts_err}")
                 error_logger.exception("TTS error")
 
-    def _process_command(prefilled_text: str | None = None):
+    def _process_command(
+        prefilled_text: str | None = None,
+        wake_payload: dict | None = None,
+    ):
         """녹음 → 화자 인증 → Whisper → GPT → TTS 공통 처리"""
         nonlocal history
 
@@ -2646,9 +2811,19 @@ def main():
             session_id = None
 
         if prefilled_text and prefilled_text.strip():
-            logger.info("Using wake carry-over command text: %r", prefilled_text)
-            _handle_transcribed_text(prefilled_text.strip(), session_id=session_id)
-            return
+            carry_over_text = prefilled_text.strip()
+            carry_over_score = float((wake_payload or {}).get("match_score") or 0.0)
+            if _should_use_wake_carry_over(carry_over_text, match_score=carry_over_score):
+                logger.info("Using wake carry-over command text: %r", carry_over_text)
+                _handle_transcribed_text(carry_over_text, session_id=session_id)
+                return
+            logger.info(
+                "Wake carry-over rejected. Falling back to live capture. text=%r score=%.3f",
+                carry_over_text,
+                carry_over_score,
+            )
+            _acknowledge_wake()
+            time.sleep(0.18)
 
         audio_path = record_audio_vad(max_duration=12, silence_duration=1.1, vad_aggressiveness=2)
 
@@ -2759,7 +2934,9 @@ def main():
                 # 웨이크워드 또는 Enter 트리거 (빈 문자열은 트리거 아님)
                 if _wake_event.is_set() or kb_input == "enter":
                     prefilled_text = None
+                    wake_payload = None
                     if _wake_event.is_set():
+                        wake_payload = _wake_payload
                         prefilled_text = ((_wake_payload or {}).get("command_text") or "").strip() or None
                         print("\n  [자비스 감지] 명령을 말씀하세요!")
                         if not prefilled_text:
@@ -2767,7 +2944,7 @@ def main():
                     _wake_event.clear()
                     _wake_payload = None
                     try:
-                        _process_command(prefilled_text=prefilled_text)
+                        _process_command(prefilled_text=prefilled_text, wake_payload=wake_payload)
                     except Exception as e:
                         print(f"   ❌ 오류: {e}")
                         error_logger.exception("Command processing error")

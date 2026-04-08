@@ -21,6 +21,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from time_utils import now_iso as _app_now_iso
+
 _DATABASE_URL: str = os.getenv("DATABASE_URL", "")
 
 
@@ -67,5 +69,4 @@ def fetchone(cursor) -> dict | None:
 
 def now_iso() -> str:
     """현재 시각 ISO 8601 문자열"""
-    from datetime import datetime
-    return datetime.now().isoformat(timespec="seconds")
+    return _app_now_iso()

@@ -12,7 +12,7 @@ from pathlib import Path
 import os
 import re
 
-from fastapi import FastAPI, Form
+from fastapi import FastAPI, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse
 
@@ -303,7 +303,10 @@ def _page(
 </head>
 <body>
   <div class="wrap">
-    <h1>AI Daily Manager</h1>
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+      <h1>AI Daily Manager</h1>
+      <a href="/usage" style="font-size:.85rem;padding:7px 14px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text);text-decoration:none">AI 사용량 →</a>
+    </div>
     <div class="muted">간단 웹 대시보드 (일정/할일)</div>
     {f"<div class='msg'>{message}</div>" if message else ""}
     <div class="grid">
@@ -402,3 +405,277 @@ def create_task(
         due_at=_normalize_dt(due_at),
     )
     return RedirectResponse(url="/?message=할일이%20추가되었습니다", status_code=303)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# /usage  AI 사용량 대시보드
+# ──────────────────────────────────────────────────────────────────────────────
+
+_TYPE_LABEL = {
+    "gpt":       ("GPT",       "#2563eb"),
+    "stt_api":   ("STT API",   "#d97706"),
+    "stt_local": ("STT 로컬",   "#16a34a"),
+    "tts_api":   ("TTS API",   "#7c3aed"),
+    "tts_local": ("TTS 로컬",   "#16a34a"),
+}
+
+_PERIOD_LABEL = {
+    "today": "오늘",
+    "week":  "이번 주",
+    "month": "이번 달",
+    "all":   "전체",
+}
+
+
+def _fmt_krw(v: float) -> str:
+    return f"{int(v):,}원"
+
+
+def _fmt_sec(v: float) -> str:
+    if v >= 60:
+        return f"{v/60:.1f}분"
+    return f"{v:.1f}초"
+
+
+def _usage_page(period: str) -> str:
+    from db.usage_log import get_stats, get_recent_calls, get_session_summary
+
+    stats    = get_stats(period)
+    sessions = get_session_summary(period)
+    calls    = get_recent_calls(limit=200, period=period)
+
+    # ── 요약 카드 ────────────────────────────────────────────────────────────
+    total_krw   = stats.get("total_krw", 0.0)
+    total_usd   = stats.get("total_usd", 0.0)
+    gpt_krw     = stats.get("gpt_krw", 0.0)
+    stt_krw     = stats.get("stt_krw", 0.0)
+    tts_krw     = stats.get("tts_krw", 0.0)
+    saved_krw   = stats.get("saved_krw", 0.0)
+    sess_cnt    = stats.get("session_count", 0)
+    call_cnt    = stats.get("call_count", 0)
+    in_tok      = stats.get("input_tokens", 0)
+    out_tok     = stats.get("output_tokens", 0)
+    audio_sec   = stats.get("audio_seconds", 0.0)
+    txt_chars   = stats.get("text_chars", 0)
+
+    # ── 탭 HTML ──────────────────────────────────────────────────────────────
+    tabs_html = "".join(
+        f'<a href="/usage?period={p}" class="tab{"  tab-active" if p == period else ""}">'
+        f'{lbl}</a>'
+        for p, lbl in _PERIOD_LABEL.items()
+    )
+
+    # ── 세션 테이블 ──────────────────────────────────────────────────────────
+    if sessions:
+        sess_rows = "".join(
+            f"<tr>"
+            f"<td>{s.get('started_at','')[:19].replace('T',' ')}</td>"
+            f"<td class='mono'>{s.get('session_id','')[:20]}</td>"
+            f"<td>{s.get('calls',0)}</td>"
+            f"<td class='num'>{int(s.get('tokens',0)):,}</td>"
+            f"<td class='num cost'>{_fmt_krw(s.get('krw',0.0))}</td>"
+            f"<td class='muted small'>{(s.get('user_text') or '')[:40]}</td>"
+            f"</tr>"
+            for s in sessions
+        )
+    else:
+        sess_rows = "<tr><td colspan='6' class='muted'>데이터 없음</td></tr>"
+
+    # ── 원시 호출 테이블 ─────────────────────────────────────────────────────
+    if calls:
+        def _call_row(c: dict) -> str:
+            ct = c.get("call_type", "")
+            lbl, color = _TYPE_LABEL.get(ct, (ct, "#6b7280"))
+            badge = f'<span class="badge" style="background:{color}">{lbl}</span>'
+
+            detail = ""
+            if ct == "gpt":
+                detail = f"in {c.get('input_tokens',0):,} / out {c.get('output_tokens',0):,} tok"
+            elif ct in ("stt_api", "stt_local"):
+                detail = _fmt_sec(c.get("audio_seconds", 0.0))
+            elif ct in ("tts_api", "tts_local"):
+                detail = f"{c.get('text_chars',0):,} chars"
+
+            cost_str = _fmt_krw(c.get("krw", 0.0)) if c.get("krw", 0.0) > 0 else '<span class="free">무료</span>'
+            return (
+                f"<tr>"
+                f"<td>{c.get('recorded_at','')[:19].replace('T',' ')}</td>"
+                f"<td>{badge}</td>"
+                f"<td class='mono small'>{c.get('session_id','')[:16]}</td>"
+                f"<td class='muted small'>{detail}</td>"
+                f"<td class='num'>{cost_str}</td>"
+                f"<td class='muted small'>{(c.get('user_text') or '')[:30]}</td>"
+                f"</tr>"
+            )
+
+        call_rows = "".join(_call_row(c) for c in calls)
+    else:
+        call_rows = "<tr><td colspan='6' class='muted'>데이터 없음</td></tr>"
+
+    period_lbl = _PERIOD_LABEL.get(period, period)
+
+    return f"""<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>AI 사용량 대시보드</title>
+  <style>
+    :root{{
+      --bg:#f0f4ff; --card:#fff; --text:#111827; --muted:#6b7280;
+      --line:#e5e7eb; --accent:#2563eb; --green:#16a34a; --red:#dc2626;
+    }}
+    *{{box-sizing:border-box;margin:0;padding:0}}
+    body{{font-family:"Pretendard","Noto Sans KR",sans-serif;background:var(--bg);color:var(--text);padding:24px 16px}}
+    .wrap{{max-width:1200px;margin:0 auto}}
+    h1{{font-size:1.5rem;margin-bottom:4px}}
+    .subtitle{{color:var(--muted);font-size:.85rem;margin-bottom:20px}}
+    nav.tabs{{display:flex;gap:8px;margin-bottom:20px;flex-wrap:wrap}}
+    a.tab{{padding:8px 18px;border-radius:999px;border:1px solid var(--line);
+           background:var(--card);color:var(--text);text-decoration:none;font-size:.9rem;transition:.15s}}
+    a.tab:hover{{border-color:var(--accent);color:var(--accent)}}
+    a.tab-active{{background:var(--accent);color:#fff;border-color:var(--accent)}}
+    .home-link{{float:right;font-size:.85rem;color:var(--muted);text-decoration:none;padding:6px 12px;
+                border:1px solid var(--line);border-radius:8px;background:var(--card)}}
+    .home-link:hover{{border-color:var(--accent);color:var(--accent)}}
+
+    /* 요약 카드 그리드 */
+    .summary-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:24px}}
+    .card{{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px}}
+    .card-label{{font-size:.78rem;color:var(--muted);margin-bottom:6px;text-transform:uppercase;letter-spacing:.04em}}
+    .card-value{{font-size:1.7rem;font-weight:700;line-height:1}}
+    .card-sub{{font-size:.8rem;color:var(--muted);margin-top:4px}}
+    .card-accent{{border-left:4px solid var(--accent)}}
+    .card-green{{border-left:4px solid var(--green)}}
+
+    /* 세부 분류 */
+    .breakdown{{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}}
+    .bk-item{{font-size:.82rem;padding:4px 10px;border-radius:6px;background:#f3f4f6}}
+    .bk-gpt{{background:#dbeafe;color:#1d4ed8}}
+    .bk-stt{{background:#fef3c7;color:#92400e}}
+    .bk-tts{{background:#ede9fe;color:#5b21b6}}
+
+    /* 테이블 공통 */
+    .section{{margin-bottom:32px}}
+    .section-title{{font-size:1rem;font-weight:600;margin-bottom:10px;color:var(--text)}}
+    .tbl-wrap{{overflow-x:auto}}
+    table{{width:100%;border-collapse:collapse;font-size:.85rem}}
+    th{{background:#f9fafb;color:var(--muted);font-weight:600;padding:10px 12px;
+        text-align:left;border-bottom:2px solid var(--line);white-space:nowrap}}
+    td{{padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:middle}}
+    tr:last-child td{{border-bottom:none}}
+    tr:hover td{{background:#f9fafb}}
+    .num{{text-align:right;font-variant-numeric:tabular-nums}}
+    .mono{{font-family:monospace;font-size:.78rem;color:var(--muted)}}
+    .small{{font-size:.8rem}}
+    .muted{{color:var(--muted)}}
+    .cost{{font-weight:600;color:var(--accent)}}
+    .free{{color:var(--green);font-weight:600}}
+
+    /* 배지 */
+    .badge{{display:inline-block;padding:2px 8px;border-radius:999px;
+            font-size:.75rem;font-weight:600;color:#fff;white-space:nowrap}}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div style="display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:4px">
+    <h1>AI 사용량 대시보드</h1>
+    <a href="/" class="home-link">캘린더로</a>
+  </div>
+  <div class="subtitle">OpenAI API 실제 비용 + 로컬 모델 절감액 — {period_lbl} 기준</div>
+
+  <nav class="tabs">{tabs_html}</nav>
+
+  <!-- 요약 카드 -->
+  <div class="summary-grid">
+    <div class="card card-accent">
+      <div class="card-label">총 비용 ({period_lbl})</div>
+      <div class="card-value">{_fmt_krw(total_krw)}</div>
+      <div class="card-sub">${total_usd:.4f} USD</div>
+      <div class="breakdown">
+        <span class="bk-item bk-gpt">GPT {_fmt_krw(gpt_krw)}</span>
+        <span class="bk-item bk-stt">STT {_fmt_krw(stt_krw)}</span>
+        <span class="bk-item bk-tts">TTS {_fmt_krw(tts_krw)}</span>
+      </div>
+    </div>
+
+    <div class="card card-green">
+      <div class="card-label">로컬 모드 절감액</div>
+      <div class="card-value" style="color:var(--green)">{_fmt_krw(saved_krw)}</div>
+      <div class="card-sub">edge-tts · faster-whisper 사용분</div>
+    </div>
+
+    <div class="card">
+      <div class="card-label">대화 세션</div>
+      <div class="card-value">{sess_cnt}<span style="font-size:1rem;font-weight:400">회</span></div>
+      <div class="card-sub">API 호출 총 {call_cnt}건</div>
+    </div>
+
+    <div class="card">
+      <div class="card-label">GPT 토큰</div>
+      <div class="card-value">{int(in_tok+out_tok):,}</div>
+      <div class="card-sub">입력 {in_tok:,} / 출력 {out_tok:,}</div>
+    </div>
+
+    <div class="card">
+      <div class="card-label">STT 오디오</div>
+      <div class="card-value">{_fmt_sec(audio_sec)}</div>
+      <div class="card-sub">처리된 총 음성 길이</div>
+    </div>
+
+    <div class="card">
+      <div class="card-label">TTS 문자</div>
+      <div class="card-value">{int(txt_chars):,}</div>
+      <div class="card-sub">합성된 총 글자 수</div>
+    </div>
+  </div>
+
+  <!-- 세션별 내역 -->
+  <div class="section">
+    <div class="section-title">대화 세션별 비용</div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>시간</th><th>세션 ID</th><th>호출</th><th>토큰</th><th>비용</th><th>발화 내용</th>
+          </tr>
+        </thead>
+        <tbody>{sess_rows}</tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 원시 호출 내역 -->
+  <div class="section">
+    <div class="section-title">호출 상세 내역</div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>시간</th><th>유형</th><th>세션</th><th>상세</th><th>비용</th><th>발화</th>
+          </tr>
+        </thead>
+        <tbody>{call_rows}</tbody>
+      </table>
+    </div>
+  </div>
+</div>
+</body>
+</html>"""
+
+
+@app.get("/usage", response_class=HTMLResponse)
+def usage_dashboard(period: str = Query(default="today")):
+    if period not in ("today", "week", "month", "all"):
+        period = "today"
+    return _usage_page(period)
+
+
+@app.get("/api/usage/stats")
+def api_usage_stats(period: str = Query(default="today")):
+    """모바일 앱용 JSON 통계 엔드포인트."""
+    from db.usage_log import get_stats
+    if period not in ("today", "week", "month", "all"):
+        period = "today"
+    return get_stats(period)

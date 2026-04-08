@@ -11,12 +11,20 @@ import sys
 from dotenv import load_dotenv
 
 # .env 로딩 (모든 모듈에서 공통 사용)
-load_dotenv()
+load_dotenv() # config.py에서는 load_dotenv()를 하지않는다 보통 main에서 한다. .env를 읽어서 환경변수들을 메모리에 올린다
+# 이유 config import 시 실행됨 -> side effect 발생 (side effect란 ? 함수 밖(외부 상태)에 영향을 주는 동작)
+# config는 pure 해야한다 = 값만 정의하는 곳이라는걸 명확히해야함
+"""
+“config 값이 import 시점에 필요해서 load_dotenv를 넣었지만,
+side effect를 줄이기 위해서는 entry point에서 초기화하는 게 더 좋은 구조라고 생각합니다.”
+"""
 
-# ========== 플랫폼 감지 ==========
+
+# ========== 플랫폼 감지 ========== 현재 실행중인 운영체제를 Boolean 값으로 저장하는 부분.
 IS_WINDOWS = sys.platform == "win32"
 IS_LINUX = sys.platform.startswith("linux")
-IS_RASPBERRY_PI = IS_LINUX  # 라즈베리파이 OS = 리눅스 (필요 시 추가 체크)
+IS_RASPBERRY_PI = IS_LINUX  # 라즈베리파이 OS = 리눅스 (필요 시 추가 체크) # 완전히 잘못된 가정 모든 리눅스 = 라즈베리파이가 되어버림
+
 
 # ========== 오디오 장치 (하드웨어 경로) ==========
 # None = 시스템 기본 장치 사용
@@ -27,7 +35,7 @@ IS_RASPBERRY_PI = IS_LINUX  # 라즈베리파이 OS = 리눅스 (필요 시 추�
 # 리눅스/라즈베리파이: USB 마이크/스피커 사용 시 장치명 확인 필요
 #   → 터미널에서: python -c "import sounddevice; print(sounddevice.query_devices())"
 
-INPUT_DEVICE = None   # 마이크 (None = 기본)
+INPUT_DEVICE = 1 # 마이크 (None = 기본)
 OUTPUT_DEVICE = None  # 스피커 (TTS 사용 시, None = 기본)
 
 # ---- 라즈베리파이 전용 예시 (이식 시 주석 해제 후 값 수정) ----
@@ -143,6 +151,13 @@ LOCAL_TTS_VOICE = "ko-KR-SunHiNeural"
 # ========== TTS 사용 여부 ==========
 TTS_ENABLED = True
 
+# ========== 웨이크워드 반응 ==========
+# beep: 즉시 짧은 반응음
+# tts : "네?" 같은 짧은 음성 응답
+# none: 소리 없이 바로 녹음
+WAKE_ACK_MODE = "beep"
+WAKE_ACK_TEXT = "네?"
+
 # ========== 대화 기록 (기억력) ==========
 MAX_HISTORY_PAIRS = 10  # 마지막 N개 대화(질문+답변)만 유지 (토큰 비용 고려)
 
@@ -181,3 +196,15 @@ EMERGENCY_PHONE = os.getenv("EMERGENCY_PHONE", "")
 
 # 112 자동신고까지 대기 시간 (초, 기본 60초)
 ALERT_COUNTDOWN_SECONDS = int(os.getenv("ALERT_COUNTDOWN_SECONDS", "60"))
+
+
+"""
+1. 상수처럼 쓰는 설정값을 한 곳에 모은다
+2. 운영체제 차이는 config에서 흡수한다
+3. 민감정보는 .env에서 읽는다
+4. 로컬 모델과 API 모델을 스위치처럼 바꾼다
+5. 파일 경로는 하드코딩보다 os.path로 만든다
+6. 환경변수는 문자열로 오기 때문에 필요하면 int() 변환한다
+7. 시스템 프롬프트도 설정의 일부다
+
+"""

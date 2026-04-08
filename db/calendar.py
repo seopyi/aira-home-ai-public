@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime
 
 from db.connection import get_conn, Q, fetchall, fetchone, now_iso as _now_iso
+from time_utils import now_local
 
 DEFAULT_USER = "default"
 
@@ -323,7 +324,7 @@ def list_weight_logs(
 
 def get_today_weight_logs(user_id: str = DEFAULT_USER) -> list[dict]:
     """오늘 날짜의 몸무게 기록."""
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = now_local().strftime("%Y-%m-%d")
     return list_weight_logs(user_id=user_id, start_date=today + "T00:00:00",
                             end_date=today + "T23:59:59", limit=10)
 
@@ -348,7 +349,7 @@ def add_water_log(user_id: str = DEFAULT_USER, recorded_at: str | None = None) -
 
 def get_today_water_count(user_id: str = DEFAULT_USER) -> int:
     """오늘 기록된 물 잔 수."""
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = now_local().strftime("%Y-%m-%d")
     start = today + "T00:00:00"
     end = today + "T23:59:59"
     conn = _get_conn()

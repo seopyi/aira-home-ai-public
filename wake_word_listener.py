@@ -42,11 +42,13 @@ WAKE_ALIASES = [
     "\uc57c \uc790\ube44\uc2a4",
     "\ud5e4\uc774 \uc790\ube44\uc2a4",
     "\ud558\uc774 \uc790\ube44\uc2a4",
+    "\uc790\ube57\uc2a4",
     "jarvis",
     "hey jarvis",
     "hi jarvis",
     "\uc11c\ube44\uc2a4",
     "\uc7a1\ube44\uc2a4",
+    "\uc7a1\ud788\uc2a4",
     "\ucc28\ube44\uc2a4",
 ]
 
@@ -62,6 +64,32 @@ _LEAD_IN_FRAMES = 10
 _MIN_SPEECH_SECONDS = 0.22
 _FUZZY_MATCH_THRESHOLD = 0.78
 _WAKE_ONLY_MATCH_THRESHOLD = 0.72
+_SHORT_COMMANDS = {
+    "네",
+    "응",
+    "아니",
+    "아냐",
+    "안녕",
+    "잘자",
+    "꺼",
+    "켜",
+    "멈춰",
+    "정지",
+    "취소",
+    "다시",
+    "계속",
+    "잠깐",
+    "bye",
+    "hi",
+    "hey",
+    "stop",
+}
+_COMMAND_HINT_RE = re.compile(
+    r"(알람|일정|날씨|시간|타이머|브리핑|메모|루틴|음악|볼륨|불|조명|"
+    r"검색|추천|확인|기록|저장|정리|추가|삭제|설정|예약|계산|번역|"
+    r"켜|꺼|열어|닫아|말해|알려|보여|찾아|줘|해|어때|뭐야|뭐해|뭐지|"
+    r"왜|언제|어디|누구|가능해|될까|맞아|알아|괜찮아)$"
+)
 
 
 class WakeWordListener:
@@ -144,6 +172,37 @@ class WakeWordListener:
 
         return None, None
 
+    def _looks_like_command_text(self, text: str | None, match_score: float = 0.0) -> bool:
+        normalized = self._normalize_text(text or "")
+        if not normalized:
+            return False
+        if re.fullmatch(r"[ㄱ-ㅎㅏ-ㅣ\s]+", normalized):
+            return False
+
+        compact = normalized.replace(" ", "")
+        if compact in _SHORT_COMMANDS or compact.lower() in _SHORT_COMMANDS:
+            return True
+        if re.search(r"\d", normalized):
+            return True
+        if _COMMAND_HINT_RE.search(normalized):
+            return True
+        if len(normalized.split()) >= 2 and len(compact) >= 3:
+            return True
+
+        return match_score >= 0.92 and len(compact) >= 3
+
+    def _has_direct_keyword_hit(self, text: str, keyword: str) -> bool:
+        normalized = self._normalize_text(text)
+        compact_text = normalized.replace(" ", "")
+        compact_keyword = self._normalize_text(keyword).replace(" ", "")
+        if not compact_text or not compact_keyword:
+            return False
+        return (
+            normalized.startswith(self._normalize_text(keyword))
+            or compact_text.startswith(compact_keyword)
+            or compact_keyword in compact_text
+        )
+
     def _dispatch_wake(self, payload: dict[str, Any]) -> None:
         try:
             self._on_wake(payload)
@@ -179,6 +238,7 @@ class WakeWordListener:
         return best
 
     def _match_keyword(self, text: str) -> tuple[str | None, float]:
+        normalized = self._normalize_text(text)
         candidates = list(dict.fromkeys(self._keywords + [self._normalize_text(x) for x in WAKE_ALIASES]))
         best_keyword = None
         best_score = 0.0
@@ -188,7 +248,17 @@ class WakeWordListener:
                 best_keyword = candidate
                 best_score = score
         if best_score >= _FUZZY_MATCH_THRESHOLD:
-            return best_keyword, best_score
+            if best_keyword and self._has_direct_keyword_hit(normalized, best_keyword):
+                return best_keyword, best_score
+            if self._looks_like_wake_only_phrase(normalized):
+                return best_keyword, best_score
+            logger.info(
+                "Wake fuzzy match rejected without direct alias hit: text=%r keyword=%r score=%.3f",
+                normalized,
+                best_keyword,
+                best_score,
+            )
+            return None, best_score
         return None, best_score
 
     def _looks_like_wake_only_phrase(self, text: str) -> bool:
@@ -396,7 +466,6 @@ class WakeWordListener:
                 return
 
             normalized = self._normalize_text(text)
-            print(f"  [wake heard] {normalized!r}", flush=True)
             logger.debug("Wake-word candidate: %r", normalized)
 
             matched_kw, match_score = self._match_keyword(normalized)
@@ -419,13 +488,22 @@ class WakeWordListener:
             if matched_kw is None:
                 return
 
+            carry_over_text = command_text if self._looks_like_command_text(command_text, match_score) else None
+            if command_text and not carry_over_text:
+                logger.info(
+                    "Wake carry-over rejected as unreliable: text=%r score=%.3f",
+                    command_text,
+                    match_score,
+                )
+
             self._last_triggered_at = time.time()
             payload = {
                 "text": normalized,
                 "matched_keyword": matched_kw,
-                "command_text": command_text,
+                "command_text": carry_over_text,
                 "match_score": round(match_score, 3),
             }
+            print(f"  [wake heard] {normalized!r}", flush=True)
             logger.info("Wake word detected: %s | payload=%r", matched_kw, payload)
             threading.Thread(
                 target=self._dispatch_wake,
