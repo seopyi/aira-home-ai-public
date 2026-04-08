@@ -33,7 +33,7 @@ Recommended split:
 
 Goal:
 
-- make `자비스` react faster
+- make `아리아` react faster
 - reduce the feeling of "I called it but it didn't wake up"
 
 Implemented:
@@ -41,7 +41,7 @@ Implemented:
 - faster wake polling in the main loop
 - immediate wake acknowledgement support
 - reduced wake-listener pause window after wake
-- carry-over command flow so `자비스 오늘 일정 알려줘` can continue naturally
+- carry-over command flow so `아리아 오늘 일정 알려줘` can continue naturally
 
 Effect:
 
@@ -54,7 +54,7 @@ Effect:
 Goal:
 
 - make wake detection less brittle
-- allow common misrecognitions of `자비스`
+- allow common misrecognitions of `아리아`
 - improve short wake-only phrase handling
 
 Implemented:
@@ -67,7 +67,7 @@ Implemented:
 
 Effect:
 
-- better detection for `자비스`, `자비스야`, `야 자비스`
+- better detection for `아리아`, `아리아야`, `야 아리아`
 - more resilience when STT hears similar-sounding variants
 - better reaction when the user only says the wake word
 

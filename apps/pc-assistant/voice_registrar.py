@@ -34,18 +34,18 @@ PROFILE_PATH = Path(__file__).parent / "data" / "voice_profile.pkl"
 
 # 등록 시 사용할 샘플 문장 (다양성 확보용)
 SAMPLE_PROMPTS = [
-    "자비스, 오늘 일정 알려줘.",
+    "아리아, 오늘 일정 알려줘.",
     "내일 오전 10시에 병원 예약 추가해줘.",
     "지금 날씨 어때?",
     "오늘 할 일 목록 보여줘.",
-    "자비스, 안녕! 잘 있었어?",
+    "아리아, 안녕! 잘 있었어?",
     "타이머 30분 맞춰줘.",
     "오늘 기분이 좀 피곤한 것 같아.",
     "이번 주 일정 정리해줘.",
     "몸무게 65킬로그램 기록해줘.",
     "오늘 물 몇 잔 마셨어?",
     "스트레칭할 시간 됐어?",
-    "자비스, 지금 몇 시야?",
+    "아리아, 지금 몇 시야?",
 ]
 
 
@@ -211,7 +211,7 @@ def delete_profile() -> None:
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def _parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="JARVIS 음성 프로필 관리")
+    p = argparse.ArgumentParser(description="ARIA 음성 프로필 관리")
     p.add_argument("--name", default="주인", help="등록할 이름 (기본: 주인)")
     p.add_argument(
         "--samples",

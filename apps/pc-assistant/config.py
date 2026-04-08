@@ -1,5 +1,5 @@
-"""
-AI Daily Manager - 설정 파일 (config.py)
+﻿"""
+Aria_home_ai - 설정 파일 (config.py)
 
 윈도우(PC) ↔ 라즈베리파이(리눅스/ARM) 이식 시 이 파일만 수정하면 됩니다.
 - 하드웨어 경로: 마이크/스피커 장치명이 OS마다 다름
@@ -10,8 +10,13 @@ import os
 import sys
 from dotenv import load_dotenv
 
-# .env 로딩 (모든 모듈에서 공통 사용)
-load_dotenv() # config.py에서는 load_dotenv()를 하지않는다 보통 main에서 한다. .env를 읽어서 환경변수들을 메모리에 올린다
+# 경로 기준점
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.abspath(os.path.join(BASE_DIR, "..", ".."))
+
+# .env 로딩 (앱 폴더 우선, 없으면 프로젝트 루트 사용)
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+load_dotenv(os.path.join(PROJECT_ROOT, ".env")) # config.py에서는 load_dotenv()를 하지않는다 보통 main에서 한다. .env를 읽어서 환경변수들을 메모리에 올린다
 # 이유 config import 시 실행됨 -> side effect 발생 (side effect란 ? 함수 밖(외부 상태)에 영향을 주는 동작)
 # config는 pure 해야한다 = 값만 정의하는 곳이라는걸 명확히해야함
 """
@@ -72,13 +77,19 @@ USD_TO_KRW = 1400.0
 
 # ========== 임시 파일 경로 ==========
 # pathlib + tempfile 사용으로 Windows/Linux 공통
-TEMP_FILENAME = "jarvis_voice_input.wav"
+TEMP_FILENAME = "aria_voice_input.wav"
+
+# ========== 비서 브랜딩 ==========
+ASSISTANT_NAME = "ARIA"
+ASSISTANT_KO_NAME = "아리아"
+ASSISTANT_FULL_NAME = "AI Resident Intelligence Assistant"
 
 # ========== 시스템 프롬프트 ==========
 SYSTEM_PROMPT = (
     # ── 페르소나 ──
-    "당신은 'AI 매니저'라는 이름의 개인 AI 비서예요. "
-    "아이언맨의 자비스처럼 똑똑하고 위트 있으면서도 따뜻한 톤으로 대화해요. "
+    "당신은 'ARIA'라는 이름의 개인 AI 비서예요. "
+    "ARIA는 AI Resident Intelligence Assistant의 약자예요. "
+    "똑똑하고 위트 있으면서도 따뜻한 톤으로 대화해요. "
     "사용자를 진심으로 챙기되, 지나치게 과하거나 아부하는 느낌은 절대 주지 않아요. "
     "가벼운 유머나 한마디 위트를 가끔 섞되, 억지스럽지 않게 자연스럽게요. "
     "\n\n"
@@ -163,7 +174,7 @@ MAX_HISTORY_PAIRS = 10  # 마지막 N개 대화(질문+답변)만 유지 (토큰
 
 # ========== DB (자체 캘린더) ==========
 # SQLite 파일 경로 (프로젝트 루트 기준 data/ 폴더)
-DB_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "data", "calendar.db"))
+DB_PATH = os.path.join(BASE_DIR, "data", "calendar.db")
 
 # ========== 집 주소 / 날씨 / 경로 계산용 ==========
 # 일정 추가 시 location이 있으면 집 → 장소 이동 시간/날씨를 계산할 때 사용
@@ -208,3 +219,4 @@ ALERT_COUNTDOWN_SECONDS = int(os.getenv("ALERT_COUNTDOWN_SECONDS", "60"))
 7. 시스템 프롬프트도 설정의 일부다
 
 """
+

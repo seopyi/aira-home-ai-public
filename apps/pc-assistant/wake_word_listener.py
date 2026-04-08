@@ -27,29 +27,26 @@ from config import CHANNELS, INPUT_DEVICE, SAMPLE_RATE
 logger = logging.getLogger("wake_word")
 
 DEFAULT_KEYWORDS = [
-    "\uc790\ube44\uc2a4",
-    "\uc790\ube44\uc2a4\uc57c",
-    "\uc57c \uc790\ube44\uc2a4",
-    "\ud5e4\uc774 \uc790\ube44\uc2a4",
-    "\ud558\uc774 \uc790\ube44\uc2a4",
-    "jarvis",
-    "hey jarvis",
+    "아리아",
+    "아리아야",
+    "야 아리아",
+    "헤이 아리아",
+    "하이 아리아",
+    "aria",
+    "hey aria",
 ]
 
 WAKE_ALIASES = [
-    "\uc790\ube44\uc2a4",
-    "\uc790\ube44\uc2a4\uc57c",
-    "\uc57c \uc790\ube44\uc2a4",
-    "\ud5e4\uc774 \uc790\ube44\uc2a4",
-    "\ud558\uc774 \uc790\ube44\uc2a4",
-    "\uc790\ube57\uc2a4",
-    "jarvis",
-    "hey jarvis",
-    "hi jarvis",
-    "\uc11c\ube44\uc2a4",
-    "\uc7a1\ube44\uc2a4",
-    "\uc7a1\ud788\uc2a4",
-    "\ucc28\ube44\uc2a4",
+    "아리아",
+    "아리아야",
+    "야 아리아",
+    "헤이 아리아",
+    "하이 아리아",
+    "아리야",
+    "아리어",
+    "aria",
+    "hey aria",
+    "hi aria",
 ]
 
 COOLDOWN_SECONDS = 2.0
@@ -459,7 +456,7 @@ class WakeWordListener:
                 beam_size=1,
                 vad_filter=False,
                 condition_on_previous_text=False,
-                initial_prompt="\uc790\ube44\uc2a4, \uc57c \uc790\ube44\uc2a4, hey jarvis",
+                initial_prompt="아리아, 야 아리아, hey aria",
             )
             text = " ".join(seg.text.strip() for seg in segments).strip()
             if not text:

@@ -26,7 +26,7 @@ from init_db import init_db
 from weather_client import get_weather_brief
 from home_location import get_current_home_address, get_current_grid
 
-app = FastAPI(title="AI Daily Manager Web")
+app = FastAPI(title="ARIA Home AI Web")
 
 # React Native 앱에서 직접 호출할 수 있도록 CORS 허용
 app.add_middleware(
@@ -281,7 +281,7 @@ def _page(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AI Daily Manager</title>
+  <title>ARIA Home AI</title>
   <style>
     :root {{ --bg:#f6f7fb; --card:#ffffff; --text:#111827; --muted:#6b7280; --line:#e5e7eb; --accent:#2563eb; }}
     body {{ font-family: "Pretendard", "Noto Sans KR", sans-serif; background:var(--bg); color:var(--text); margin:0; }}
@@ -304,7 +304,7 @@ def _page(
 <body>
   <div class="wrap">
     <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
-      <h1>AI Daily Manager</h1>
+      <h1>ARIA Home AI</h1>
       <a href="/usage" style="font-size:.85rem;padding:7px 14px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text);text-decoration:none">AI 사용량 →</a>
     </div>
     <div class="muted">간단 웹 대시보드 (일정/할일)</div>

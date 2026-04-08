@@ -1,4 +1,4 @@
-# API credentials
+﻿# API credentials
 .env
 
 # Python
@@ -23,3 +23,8 @@ data/
 # Runtime artifacts
 logs/*.log
 *.wav
+
+# App-local runtime data
+apps/pc-assistant/data/
+apps/pc-assistant/logs/*.log
+

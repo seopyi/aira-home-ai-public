@@ -1,4 +1,5 @@
 {
+  "name": "aria_home_ai",
   "dependencies": {
     "morphdom": "^2.7.8"
   }

@@ -1,5 +1,5 @@
 """
-AI Daily Manager - JARVIS 스타일 음성 비서
+Aria_home_ai - ARIA 음성 비서
 마이크 → Whisper API (STT) → GPT-4o-mini → 텍스트 출력 + 캘린더 연동
 
 실행: python voice_assistant.py
@@ -2613,7 +2613,7 @@ def main():
         pass
 
     print("=" * 50)
-    print("  🤖 AI Daily Manager - 음성 비서")
+    print("  🤖 Aria_home_ai - ARIA 음성 비서")
     print("  마이크 → Whisper → GPT → 텍스트 + 캘린더 연동")
     print("=" * 50)
 
@@ -2642,7 +2642,7 @@ def main():
         _wake_listener = WakeWordListener(on_wake=_on_wake)
         _wake_listener.start()
         _wake_mode = True
-        print("  🎙  웨이크워드 활성: \"자비스\" 라고 부르면 시작해요")
+        print("  🎙  웨이크워드 활성: \"아리아\" 라고 부르면 시작해요")
     except Exception as _we:
         print(f"  ⚠  웨이크워드 비활성 ({_we})")
         print("     설치: pip install faster-whisper")
@@ -2890,7 +2890,7 @@ def main():
     try:
         if _wake_mode:
             # ── 웨이크워드 모드 ─────────────────────────────────────────
-            print("\n  대기 중... \"자비스\" 라고 부르거나 Enter를 눌러 시작")
+            print("\n  대기 중... \"아리아\" 라고 부르거나 Enter를 눌러 시작")
             print("  (q + Enter: 종료  |  h + Enter: 대화 초기화)\n")
 
             import select
@@ -2938,7 +2938,7 @@ def main():
                     if _wake_event.is_set():
                         wake_payload = _wake_payload
                         prefilled_text = ((_wake_payload or {}).get("command_text") or "").strip() or None
-                        print("\n  [자비스 감지] 명령을 말씀하세요!")
+                        print("\n  [아리아 감지] 명령을 말씀하세요!")
                         if not prefilled_text:
                             _acknowledge_wake()
                     _wake_event.clear()
@@ -2948,7 +2948,7 @@ def main():
                     except Exception as e:
                         print(f"   ❌ 오류: {e}")
                         error_logger.exception("Command processing error")
-                    print("\n  대기 중... \"자비스\" 라고 부르거나 Enter를 눌러 시작")
+                    print("\n  대기 중... \"아리아\" 라고 부르거나 Enter를 눌러 시작")
 
         else:
             # ── Enter 모드 (fallback) ────────────────────────────────────

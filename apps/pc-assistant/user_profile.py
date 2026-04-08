@@ -26,7 +26,7 @@ PROFILE_PATH = Path(__file__).parent / "data" / "user_profile.json"
 
 # ── 기본값 ──────────────────────────────────────────────────────────────────
 _DEFAULTS: dict = {
-    "ai_name": "자비스",
+    "ai_name": "아리아",
     "user_name": None,          # 사용자 호칭 (None = 설정 안 됨)
     "speech_style": "formal",   # "formal" (존댓말) | "casual" (반말)
     "custom_instructions": [],  # 추가 지시사항 목록
@@ -137,7 +137,7 @@ def build_profile_prompt() -> str:
     p = _load()
     lines: list[str] = ["\n\n── 사용자 커스텀 설정 (최우선 적용) ──"]
 
-    ai_name = p.get("ai_name") or "자비스"
+    ai_name = p.get("ai_name") or "아리아"
     lines.append(f"당신의 이름은 '{ai_name}'입니다. 자기소개나 이름 물을 때 반드시 이 이름을 사용하세요.")
 
     user_name = p.get("user_name")
@@ -165,7 +165,7 @@ def build_profile_prompt() -> str:
 def profile_summary() -> str:
     """현재 설정 요약 (사용자에게 보여줄 텍스트)"""
     p = _load()
-    ai_name = p.get("ai_name") or "자비스"
+    ai_name = p.get("ai_name") or "아리아"
     user_name = p.get("user_name") or "설정 안 됨"
     style = "반말" if p.get("speech_style") == "casual" else "존댓말"
     instrs = p.get("custom_instructions", [])

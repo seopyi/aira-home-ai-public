@@ -1,4 +1,4 @@
-"""
+﻿"""
 AI Daily Manager - JARVIS 스타일 음성 비서
 마이크 → Whisper API (STT) → GPT-4o-mini → 텍스트 출력 + 캘린더 연동
 
@@ -1065,6 +1065,8 @@ def _handle_home_location_query(text: str) -> str:
         "격자 좌표는 아직 정확히 계산되지 않아서, 나중에 한 번 더 집 주소를 자세히 알려주면 다시 맞춰 볼게요."
 
 
+)
+
 def _handle_transport_selection(text: str) -> str:
     """
     사용자가 교통수단을 선택했을 때, 오늘 가장 가까운 일정의 출발 시간을 추천.
@@ -1558,3 +1560,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

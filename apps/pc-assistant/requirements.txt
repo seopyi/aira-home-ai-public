@@ -1,4 +1,4 @@
-# AI Daily Manager - JARVIS 스타일 AI 비서
+# Aria_home_ai - ARIA 스타일 AI 비서
 # 마이크 → Whisper → GPT-4o-mini 파이프라인
 
 openai>=1.0.0
