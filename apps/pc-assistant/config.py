@@ -148,6 +148,12 @@ SYSTEM_PROMPT = (
 USE_LOCAL_STT = True             # faster-whisper 로컬 STT
 USE_LOCAL_TTS = True             # edge-tts 로컬 TTS (인터넷 필요, API 키 불필요)
 
+# ========== 중앙 서버 모드 ==========
+# Mac mini 서버를 중앙 두뇌로 사용할 때 켭니다.
+USE_REMOTE_SERVER = os.getenv("USE_REMOTE_SERVER", "false").strip().lower() in ("1", "true", "yes", "on")
+ARIA_SERVER_URL = os.getenv("ARIA_SERVER_URL", "http://127.0.0.1:8000")
+ARIA_SERVER_TIMEOUT_SEC = float(os.getenv("ARIA_SERVER_TIMEOUT_SEC", "5.0"))
+
 # faster-whisper 모델 크기
 #   tiny  : ~75MB  한국어 정확도 낮음  (웨이크워드 전용)
 #   base  : ~150MB 한국어 95~97%       ← 권장
@@ -219,4 +225,5 @@ ALERT_COUNTDOWN_SECONDS = int(os.getenv("ALERT_COUNTDOWN_SECONDS", "60"))
 7. 시스템 프롬프트도 설정의 일부다
 
 """
+
 

@@ -1,4 +1,4 @@
-"""
+﻿"""
 Aria_home_ai - ARIA 음성 비서
 마이크 → Whisper API (STT) → GPT-4o-mini → 텍스트 출력 + 캘린더 연동
 
@@ -54,7 +54,10 @@ from config import (
     USE_LOCAL_TTS,
     LOCAL_STT_MODEL,
     LOCAL_TTS_VOICE,
+    USE_REMOTE_SERVER,
+    ARIA_SERVER_URL,
 )
+from remote_server_client import RemoteServerClient
 try:
     from config import WAKE_ACK_MODE, WAKE_ACK_TEXT
 except ImportError:
@@ -2596,11 +2599,13 @@ def speak_tts(client: OpenAI, text: str, session_id: str | None = None) -> None:
 
 def main():
     api_key = os.getenv("OPENAI_API_KEY")
+    remote_server = RemoteServerClient() if USE_REMOTE_SERVER else None
     if not api_key:
         print("❌ OPENAI_API_KEY 환경변수를 설정해 주세요.")
         print("   Windows: set OPENAI_API_KEY=sk-...")
         print("   Linux:   export OPENAI_API_KEY=sk-...")
         print("   또는 .env 파일에 OPENAI_API_KEY=sk-... 추가")
+        print("   참고: 서버 모드는 준비 중이며, 현재는 로컬 클라이언트도 API 키가 필요합니다.")
         sys.exit(1)
 
     client = OpenAI(api_key=api_key)
@@ -2615,6 +2620,14 @@ def main():
     print("=" * 50)
     print("  🤖 Aria_home_ai - ARIA 음성 비서")
     print("  마이크 → Whisper → GPT → 텍스트 + 캘린더 연동")
+    if USE_REMOTE_SERVER:
+        health = remote_server.safe_health() if remote_server else None
+        if health and health.get("ok"):
+            print(f"  ☁ 서버 모드: {ARIA_SERVER_URL} 연결됨")
+        else:
+            print(f"  ⚠ 서버 모드: {ARIA_SERVER_URL} 연결 확인 실패")
+    else:
+        print("  💻 로컬 단독 모드: AI 로직을 이 기기에서 직접 처리합니다")
     print("=" * 50)
 
     # ── 화자 인증 초기화 ────────────────────────────────────────────────
@@ -2980,3 +2993,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+

@@ -4,16 +4,19 @@ ARIA Home AI monorepo입니다.
 
 ## Structure
 
-- `apps/pc-assistant`: 현재 동작 중인 PC 기반 AI 엔진, 음성 비서, 웹 대시보드, API, DB 로직
+- `apps/pc-assistant`: 로컬 음성 입력/출력과 장치 제어를 맡는 PC 클라이언트
+- `apps/server`: Mac mini에서 돌아갈 중앙 AI 서버
 - `apps/mobile`: 앞으로 만들 Android/iOS 모바일 클라이언트 자리
-- `docs`: 음성 UX 업그레이드 노트와 트러블슈팅 문서
+- `docs`: 음성 UX 업그레이드 노트, 서버 분리 문서, 트러블슈팅
 
 ## Current Focus
 
-지금 실제 기능은 `apps/pc-assistant`에 들어 있습니다.
-모바일 앱은 AI가 만든 일정, 알람, 요약, 대화 기반 계획을 휴대폰에서 확인하고 관리하는 클라이언트로 분리할 예정입니다.
+지금은 `apps/server`를 중심으로 AI 로직과 데이터 처리를 옮기고,
+`apps/pc-assistant`는 웨이크워드, 마이크, 스피커, 장치 연동 중심의 클라이언트로 가볍게 만드는 단계입니다.
 
 ## Quick Start
+
+PC 클라이언트 실행:
 
 ```bash
 cd apps/pc-assistant
@@ -21,18 +24,25 @@ pip install -r requirements.txt
 python voice_assistant.py
 ```
 
-웹 대시보드는 아래처럼 실행할 수 있습니다.
+웹 대시보드 실행:
 
 ```bash
 cd apps/pc-assistant
 python -m uvicorn web_app:app --reload
 ```
 
-루트에서 바로 실행하고 싶다면 아래 스크립트를 써도 됩니다.
+중앙 서버 실행:
+
+```bash
+python -m uvicorn apps.server.main:app --reload
+```
+
+루트 편의 스크립트도 사용할 수 있습니다.
 
 ```bash
 ./run-pc-assistant.sh
 ./run-pc-web.sh
+./run-server.sh
 ```
 
-Windows에서는 `run-pc-assistant.bat`, `run-pc-web.bat`를 사용할 수 있습니다.
+Windows에서는 `.bat` 스크립트를 사용할 수 있습니다.
