@@ -43,6 +43,9 @@ python -m uvicorn apps.server.main:app --reload
 ./run-pc-assistant.sh
 ./run-pc-web.sh
 ./run-server.sh
+./run-server-24h.sh
 ```
 
-Windows에서는 `.bat` 스크립트를 사용할 수 있습니다.
+Windows에서는 `.bat` 스크립트를 사용할 수 있고, 24시간 운영용은 `run-server-24h.bat`를 쓰면 됩니다.
+
+

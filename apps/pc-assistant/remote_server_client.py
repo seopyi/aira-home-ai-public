@@ -32,8 +32,12 @@ class RemoteServerClient:
     def today(self, user_id: str = "default") -> dict[str, Any]:
         return self._request("/api/today", params={"user_id": user_id})
 
+    def agenda_today(self, user_id: str = "default") -> dict[str, Any]:
+        return self._request("/server/agenda/today", params={"user_id": user_id})
+
     def safe_health(self) -> dict[str, Any] | None:
         try:
             return self.health()
         except (HTTPError, URLError, TimeoutError, OSError, ValueError):
             return None
+

@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
@@ -9,10 +9,15 @@ except ImportError:  # pragma: no cover
 
 
 APP_TIMEZONE_NAME = "Asia/Seoul"
+_FALLBACK_KST = timezone(timedelta(hours=9), name="KST")
+
 if ZoneInfo is not None:
-    APP_TIMEZONE = ZoneInfo(APP_TIMEZONE_NAME)
+    try:
+        APP_TIMEZONE = ZoneInfo(APP_TIMEZONE_NAME)
+    except Exception:  # pragma: no cover
+        APP_TIMEZONE = _FALLBACK_KST
 else:  # pragma: no cover
-    APP_TIMEZONE = timezone(timedelta(hours=9), name="KST")
+    APP_TIMEZONE = _FALLBACK_KST
 
 
 def now_kst() -> datetime:

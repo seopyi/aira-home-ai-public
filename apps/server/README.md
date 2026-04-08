@@ -7,6 +7,7 @@
 - AI 로직과 일정/알람/기억/통계의 단일 백엔드
 - PC 클라이언트와 모바일 앱이 함께 붙는 공통 API
 - 저사양 사용자 기기에서도 동일한 서비스 경험 제공
+- 24시간 알람 워커와 오늘 일정 집계를 서버에서 유지
 
 ## Current Phase
 
@@ -15,8 +16,16 @@
 
 ## Run
 
+개발용:
+
 ```bash
 python -m uvicorn apps.server.main:app --reload
+```
+
+24시간 운영용:
+
+```bash
+python apps/server/run_24h.py
 ```
 
 ## First Endpoints
@@ -25,4 +34,6 @@ python -m uvicorn apps.server.main:app --reload
 - `/health`
 - `/capabilities`
 - `/topology`
+- `/server/runtime`
+- `/server/agenda/today`
 - `/api/*` via existing shared API router

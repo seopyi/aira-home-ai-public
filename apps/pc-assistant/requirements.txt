@@ -1,4 +1,4 @@
-# Aria_home_ai - ARIA 스타일 AI 비서
+﻿# Aria_home_ai - ARIA 스타일 AI 비서
 # 마이크 → Whisper → GPT-4o-mini 파이프라인
 
 openai>=1.0.0
@@ -26,3 +26,6 @@ pyttsx3>=2.90
 psycopg2-binary>=2.9.0
 # Firebase Cloud Messaging - iOS/Android 푸시 알림 (선택)
 firebase-admin>=6.0.0
+
+tzdata>=2024.1
+

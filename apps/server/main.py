@@ -1,10 +1,12 @@
 ﻿from __future__ import annotations
 
-from datetime import datetime
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from .agenda_service import build_today_schedule_snapshot
 from .bootstrap import ensure_pc_assistant_on_path
+from .runtime import runtime_snapshot, start_alarm_worker_if_enabled
 
 ensure_pc_assistant_on_path()
 
@@ -12,10 +14,17 @@ from api_router import api_router  # noqa: E402
 from time_utils import APP_TIMEZONE_NAME, now_iso  # noqa: E402
 
 
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    start_alarm_worker_if_enabled()
+    yield
+
+
 app = FastAPI(
     title="ARIA Server",
     description="Central ARIA backend running on the home server.",
-    version="0.1.0",
+    version="0.2.0",
+    lifespan=lifespan,
 )
 
 app.include_router(api_router)
@@ -28,6 +37,7 @@ def root() -> dict[str, object]:
         "role": "home-ai-backend",
         "time": now_iso(),
         "timezone": APP_TIMEZONE_NAME,
+        "runtime": runtime_snapshot(),
     }
 
 
@@ -37,6 +47,7 @@ def health() -> dict[str, object]:
         "ok": True,
         "service": "aria-server",
         "checked_at": now_iso(),
+        "runtime": runtime_snapshot(),
     }
 
 
@@ -51,6 +62,8 @@ def capabilities() -> dict[str, object]:
             "chat-history",
             "usage-stats",
             "time-aware-planning",
+            "background-alarm-runtime",
+            "today-schedule-snapshot",
         ],
         "client_owned": [
             "wake-word-detection",
@@ -79,5 +92,16 @@ def topology() -> dict[str, object]:
                 "responsibility": "schedule/task/alarm UI and notifications",
             },
         ],
-        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "runtime": runtime_snapshot(),
+        "updated_at": now_iso(),
     }
+
+
+@app.get("/server/runtime")
+def server_runtime() -> dict[str, object]:
+    return runtime_snapshot()
+
+
+@app.get("/server/agenda/today")
+def server_agenda_today(user_id: str = "default") -> dict[str, object]:
+    return build_today_schedule_snapshot(user_id=user_id)

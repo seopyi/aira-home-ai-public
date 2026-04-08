@@ -1,4 +1,4 @@
-"""
+﻿"""
 React Native 앱 전용 REST API 라우터 (/api/*)
 
 포함 엔드포인트:
@@ -27,6 +27,7 @@ React Native 앱 전용 REST API 라우터 (/api/*)
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from time_utils import now_local, now_iso
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
@@ -166,7 +167,7 @@ def api_list_events(
     - 없으면 오늘부터 `days`일 이내
     """
     if not start_date:
-        now = datetime.now()
+        now = now_local()
         start_date = now.strftime("%Y-%m-%dT00:00:00")
         end_date = (now + timedelta(days=days)).strftime("%Y-%m-%dT23:59:59")
     return list_events(user_id=user_id, start_date=start_date, end_date=end_date)
@@ -253,8 +254,8 @@ def api_list_alarms(user_id: str = DEFAULT_USER):
     현재 시각 기준 아직 울리지 않은 대기 중 알람 목록.
     앱에서 폴링하거나 wake-lock 처리 시 사용.
     """
-    now_iso = datetime.now().isoformat(timespec="seconds")
-    return list_pending_alarms(now_iso=now_iso, user_id=user_id)
+    current_iso = now_iso()
+    return list_pending_alarms(now_iso=current_iso, user_id=user_id)
 
 
 @api_router.post("/alarms", status_code=201)
@@ -379,7 +380,7 @@ def api_list_meal(user_id: str = DEFAULT_USER, days: int = 7):
 @api_router.get("/lifelog/journal")
 def api_get_journal(user_id: str = DEFAULT_USER, date: Optional[str] = None):
     """특정 날 일기 조회 (date=YYYY-MM-DD, 없으면 오늘)"""
-    target = date or datetime.now().strftime("%Y-%m-%d")
+    target = date or now_local().strftime("%Y-%m-%d")
     entry = get_journal(user_id=user_id, entry_date=target)
     if not entry:
         return {"entry": None}
@@ -403,7 +404,7 @@ def api_add_journal(body: JournalIn):
 @api_router.get("/lifelog/summary")
 def api_lifelog_summary(user_id: str = DEFAULT_USER, date: Optional[str] = None):
     """오늘 라이프로그 텍스트 요약 (GPT 컨텍스트 포맷)"""
-    target = date or datetime.now().strftime("%Y-%m-%d")
+    target = date or now_local().strftime("%Y-%m-%d")
     summary = get_daily_summary(user_id=user_id, date=target)
     return {"date": target, "summary": summary}
 
@@ -449,7 +450,7 @@ def api_today(user_id: str = DEFAULT_USER):
     앱 홈 화면용 오늘 전체 데이터 집계.
     한 번의 요청으로 일정·할일·수면·컨디션·물·알람을 모두 반환.
     """
-    now = datetime.now()
+    now = now_local()
     today_start = now.strftime("%Y-%m-%dT00:00:00")
     today_end = now.strftime("%Y-%m-%dT23:59:59")
 
@@ -460,8 +461,8 @@ def api_today(user_id: str = DEFAULT_USER):
     tasks = list_tasks(user_id=user_id, include_completed=False)
 
     # 대기 중 알람
-    now_iso = now.isoformat(timespec="seconds")
-    alarms = list_pending_alarms(now_iso=now_iso, user_id=user_id)
+    current_iso = now.isoformat(timespec="seconds")
+    alarms = list_pending_alarms(now_iso=current_iso, user_id=user_id)
 
     # 최근 수면
     sleep_logs = list_sleep_logs(user_id=user_id, days=1)
@@ -621,3 +622,5 @@ def api_monthly_report(user_id: str = DEFAULT_USER, months_ago: int = 0):
         return {"months_ago": months_ago, "report": text}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+

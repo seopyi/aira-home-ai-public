@@ -59,7 +59,7 @@ ARIA의 무거운 연산과 상태 관리를 Mac mini 서버로 모아야
 
 - `apps/server`: Mac mini에서 띄울 중앙 서버 앱 뼈대
 - shared API reuse via existing `api_router`
-- server health/capabilities/topology endpoints
+- server health/capabilities/topology endpoints`r`n- background alarm runtime for 24/7 server mode`r`n- today agenda snapshot endpoint for schedule-first clients
 
 ## Next Migration Targets
 
@@ -67,3 +67,4 @@ ARIA의 무거운 연산과 상태 관리를 Mac mini 서버로 모아야
 2. `voice_assistant.py`에서 GPT/일정 처리 부분을 서버 호출로 치환
 3. 알람 워커를 서버 프로세스로 분리
 4. 모바일 앱이 같은 서버를 보도록 인증/사용자 모델 정리
+
