@@ -1,0 +1,24 @@
+services:
+  aria-postgres:
+    image: postgres:17-bookworm
+    container_name: aria-postgres
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Seoul}
+      POSTGRES_DB: ${POSTGRES_DB:-aria_home_ai}
+      POSTGRES_USER: ${POSTGRES_USER:-aria}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+    ports:
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - aria_postgres_data:/var/lib/postgresql/data
+
+  aria-server:
+    depends_on:
+      - aria-postgres
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-aria}:${POSTGRES_PASSWORD:-change-me}@aria-postgres:5432/${POSTGRES_DB:-aria_home_ai}
+      DB_PATH: /app/apps/pc-assistant/data/calendar.db
+
+volumes:
+  aria_postgres_data:

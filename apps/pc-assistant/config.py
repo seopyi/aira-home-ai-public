@@ -1,4 +1,4 @@
-﻿"""
+"""
 Aria_home_ai - 설정 파일 (config.py)
 
 윈도우(PC) ↔ 라즈베리파이(리눅스/ARM) 이식 시 이 파일만 수정하면 됩니다.
@@ -179,8 +179,8 @@ WAKE_ACK_TEXT = "네?"
 MAX_HISTORY_PAIRS = 10  # 마지막 N개 대화(질문+답변)만 유지 (토큰 비용 고려)
 
 # ========== DB (자체 캘린더) ==========
-# SQLite 파일 경로 (프로젝트 루트 기준 data/ 폴더)
-DB_PATH = os.path.join(BASE_DIR, "data", "calendar.db")
+# SQLite 파일 경로 (환경변수로 override 가능)
+DB_PATH = os.getenv("DB_PATH", os.path.join(BASE_DIR, "data", "calendar.db"))
 
 # ========== 집 주소 / 날씨 / 경로 계산용 ==========
 # 일정 추가 시 location이 있으면 집 → 장소 이동 시간/날씨를 계산할 때 사용

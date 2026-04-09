@@ -1,4 +1,4 @@
-﻿# Aria_home_ai
+# Aria_home_ai
 
 ARIA Home AI monorepo입니다.
 
@@ -48,4 +48,28 @@ python -m uvicorn apps.server.main:app --reload
 
 Windows에서는 `.bat` 스크립트를 사용할 수 있고, 24시간 운영용은 `run-server-24h.bat`를 쓰면 됩니다.
 
+## Docker
 
+Mac mini 서버용 최소 Docker 구성도 추가돼 있습니다.
+현재 기본 compose는 SQLite 유지형이고, PostgreSQL 전환용 예시 파일도 같이 들어 있습니다.
+
+올리기:
+
+```bash
+docker compose up -d --build
+```
+
+내리기:
+
+```bash
+docker compose down
+```
+
+스크립트로는 이렇게 쓸 수 있습니다.
+
+```bash
+./run-docker-server.sh
+./stop-docker-server.sh
+```
+
+추후 PostgreSQL로 바꿀 때는 `compose.postgres.example.yaml`을 참고하면 됩니다.

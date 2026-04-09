@@ -1,0 +1,38 @@
+name: aria-home-ai
+
+services:
+  aria-server:
+    build:
+      context: .
+      dockerfile: apps/server/Dockerfile
+    container_name: aria-server
+    restart: unless-stopped
+    ports:
+      - "${ARIA_SERVER_HOST_PORT:-8000}:8000"
+    env_file:
+      - .env
+    environment:
+      TZ: ${TZ:-Asia/Seoul}
+      ARIA_SERVER_HOST: 0.0.0.0
+      ARIA_SERVER_PORT: 8000
+      ARIA_SERVER_RUN_ALARM_WORKER: ${ARIA_SERVER_RUN_ALARM_WORKER:-false}
+      ARIA_SERVER_RUN_PROACTIVE_SCHEDULER: ${ARIA_SERVER_RUN_PROACTIVE_SCHEDULER:-true}
+      ARIA_SERVER_ENABLE_WATCHDOG: ${ARIA_SERVER_ENABLE_WATCHDOG:-true}
+      ARIA_SERVER_ALARM_POLL_SEC: ${ARIA_SERVER_ALARM_POLL_SEC:-10}
+      ARIA_SERVER_PROACTIVE_INTERVAL_SEC: ${ARIA_SERVER_PROACTIVE_INTERVAL_SEC:-300}
+      ARIA_SERVER_WATCHDOG_INTERVAL_SEC: ${ARIA_SERVER_WATCHDOG_INTERVAL_SEC:-20}
+      DB_PATH: /app/apps/pc-assistant/data/calendar.db
+      DATABASE_URL: ${DATABASE_URL:-}
+    volumes:
+      - aria_sqlite_data:/app/apps/pc-assistant/data
+      - aria_logs:/app/apps/pc-assistant/logs
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  aria_sqlite_data:
+  aria_logs:
