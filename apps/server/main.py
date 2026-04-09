@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Body, FastAPI
 
 from .agenda_service import build_today_briefing_text, build_today_schedule_snapshot
+from .assistant_service import respond_to_user_text
 from .bootstrap import ensure_pc_assistant_on_path
 from .planning_service import (
     build_leave_briefing_text,
@@ -32,7 +33,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(
     title="ARIA Server",
     description="Central ARIA backend running on the home server.",
-    version="0.4.0",
+    version="0.5.0",
     lifespan=lifespan,
 )
 
@@ -78,12 +79,15 @@ def capabilities() -> dict[str, object]:
             "proactive-planning-signals",
             "departure-and-sleep-briefing",
             "watchdog-recovery",
+            "assistant-fast-response",
+            "day-plan-orchestration",
         ],
         "client_owned": [
             "wake-word-detection",
             "microphone-capture",
             "local-audio-playback",
             "device-specific-automation",
+            "general-chat-fallback",
         ],
         "generated_at": now_iso(),
     }
@@ -114,6 +118,22 @@ def topology() -> dict[str, object]:
 @app.get("/server/runtime")
 def server_runtime() -> dict[str, object]:
     return runtime_snapshot()
+
+
+@app.post("/server/assistant/respond")
+def server_assistant_respond(payload: dict[str, object] = Body(...)) -> dict[str, object]:
+    user_text = str(payload.get("user_text") or "").strip()
+    user_id = str(payload.get("user_id") or "default")
+    history = payload.get("history")
+    session_id = payload.get("session_id")
+    safe_history = history if isinstance(history, list) else None
+    safe_session = str(session_id) if session_id is not None else None
+    return respond_to_user_text(
+        user_text,
+        user_id=user_id,
+        history=safe_history,
+        session_id=safe_session,
+    )
 
 
 @app.get("/server/agenda/today")

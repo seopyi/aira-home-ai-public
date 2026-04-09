@@ -14,20 +14,51 @@ class RemoteServerClient:
         self.base_url = (base_url or ARIA_SERVER_URL).rstrip("/")
         self.timeout = timeout or ARIA_SERVER_TIMEOUT_SEC
 
-    def _request(self, path: str, params: dict[str, Any] | None = None, method: str = "GET") -> dict[str, Any]:
+    def _request(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        method: str = "GET",
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         if params:
             url = f"{url}?{urlencode(params)}"
-        req = Request(url, headers={"Accept": "application/json"}, method=method)
+
+        headers = {"Accept": "application/json"}
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+
+        req = Request(url, headers=headers, method=method, data=data)
         with urlopen(req, timeout=self.timeout) as resp:
-            body = resp.read().decode("utf-8")
-        return json.loads(body) if body else {}
+            raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw else {}
 
     def health(self) -> dict[str, Any]:
         return self._request("/health")
 
     def capabilities(self) -> dict[str, Any]:
         return self._request("/capabilities")
+
+    def assistant_respond(
+        self,
+        user_text: str,
+        *,
+        user_id: str = "default",
+        history: list[dict[str, Any]] | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "user_text": user_text,
+            "user_id": user_id,
+        }
+        if history is not None:
+            body["history"] = history
+        if session_id is not None:
+            body["session_id"] = session_id
+        return self._request("/server/assistant/respond", method="POST", body=body)
 
     def today(self, user_id: str = "default") -> dict[str, Any]:
         return self._request("/api/today", params={"user_id": user_id})

@@ -21,6 +21,8 @@
 - 다음 일정 출발 준비 브리핑
 - 내일 첫 일정 기준 취침 브리핑
 - proactive 알람 생성
+- 서버 우선 fast response 판단 엔진
+- 하루 계획 생성과 스케줄 반영
 - watchdog 기반 24시간 런타임 복구
 
 ## Run
@@ -44,6 +46,7 @@ python apps/server/run_24h.py
 - `/capabilities`
 - `/topology`
 - `/server/runtime`
+- `/server/assistant/respond`
 - `/server/agenda/today`
 - `/server/planning/today`
 - `/server/planning/replan`

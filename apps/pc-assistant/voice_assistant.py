@@ -2735,6 +2735,34 @@ def get_gpt_response(
     session_id: str | None = None,
 ) -> tuple[str, list[dict]]:
     """GPT-4o-mini로 응답 생성 (캘린더 연동, function calling, day planner)"""
+    trimmed_history = history[-(MAX_HISTORY_PAIRS * 2):] if len(history) > (MAX_HISTORY_PAIRS * 2) else history
+
+    if USE_REMOTE_SERVER:
+        try:
+            remote_payload = RemoteServerClient().assistant_respond(
+                user_text,
+                user_id="default",
+                history=trimmed_history,
+                session_id=session_id,
+            )
+            if remote_payload.get("handled"):
+                remote_answer = str(remote_payload.get("answer") or "").strip()
+                if remote_answer:
+                    remote_answer = _enrich_response(remote_answer, user_text)
+                    new_history = trimmed_history + [
+                        {"role": "user", "content": user_text},
+                        {"role": "assistant", "content": remote_answer},
+                    ]
+                    logger.info(
+                        "Remote assistant response selected. user_text=%r intent=%r answer=%r",
+                        user_text,
+                        remote_payload.get("intent"),
+                        remote_answer,
+                    )
+                    return remote_answer, new_history
+        except Exception:
+            logger.debug("Remote assistant response unavailable", exc_info=True)
+
     # 1) 하루 계획 인텐트면 전용 플로우 (GPT 1회 + 로컬 스케줄러)
     if is_day_plan(user_text):
         base_date = now_local()
@@ -2743,7 +2771,7 @@ def get_gpt_response(
         elif "내일" in user_text:
             base_date = base_date + timedelta(days=1)
         answer = plan_from_text(client, user_text, base_date=base_date)
-        new_history = history[-(MAX_HISTORY_PAIRS * 2):] + [
+        new_history = trimmed_history + [
             {"role": "user", "content": user_text},
             {"role": "assistant", "content": answer},
         ]
@@ -2754,7 +2782,7 @@ def get_gpt_response(
     local_answer = _local_fast_response(user_text)
     if local_answer is not None:
         local_answer = _enrich_response(local_answer, user_text)
-        new_history = history[-(MAX_HISTORY_PAIRS * 2):] + [
+        new_history = trimmed_history + [
             {"role": "user", "content": user_text},
             {"role": "assistant", "content": local_answer},
         ]
