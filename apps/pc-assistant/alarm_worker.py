@@ -1,26 +1,27 @@
-"""
-알람 스케줄러 - 별도 프로세스로 실행
-
-실행: python alarm_worker.py
-
-- alarms 테이블에서 trigger_at <= now AND is_triggered = 0 인 것들을 찾아
-  TTS로 멘트를 말해주고 is_triggered = 1 로 업데이트.
-"""
-
 from __future__ import annotations
 
+import json
 import logging
 import os
 import random
 import re
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from openai import OpenAI
 
-from config import TTS_ENABLED, USE_LOCAL_TTS
+from config import (
+    ARIA_TTS_BRIDGE_FALLBACK,
+    ARIA_TTS_BRIDGE_TIMEOUT_SEC,
+    ARIA_TTS_BRIDGE_TOKEN,
+    ARIA_TTS_BRIDGE_URL,
+    TTS_ENABLED,
+    USE_LOCAL_TTS,
+)
 from db.calendar import (
     add_alarm,
     get_event,
@@ -31,9 +32,8 @@ from db.calendar import (
 from init_db import init_db
 from morning_script import build_morning_wakeup_script, get_wakeup_followup_scripts
 from time_utils import now_iso, now_local
-from voice_assistant import speak_tts
+from tts_client import speak_tts
 
-# FCM 푸시 (선택적 - firebase-admin 미설치 시 자동 비활성화)
 try:
     from fcm_sender import FCMSender as _FCMSender
 
@@ -87,7 +87,7 @@ def _format_alarm_datetime(dt: datetime, base: datetime | None = None) -> str:
 
 def _build_relative_alarm_message(alarm: dict) -> str:
     title = (alarm.get("title") or "").strip()
-    match = re.search(r"(\d+\s*(?:분|시간))\s*뒤 알람", title)
+    match = re.search(r"(\d+\s*(?:분|시간))\s*(?:뒤|후).*(?:알람|깨워)", title)
     if match:
         return f"{match.group(1)} 지났어요. 알람이에요."
     trigger_at = alarm.get("trigger_at") or ""
@@ -102,7 +102,7 @@ def _build_departure_reminder_message(alarm: dict) -> str:
     event = get_event(str(alarm.get("event_id") or "")) if alarm.get("event_id") else None
     if not event:
         title = alarm.get("title") or "외출 일정"
-        return f"{title} 준비를 시작할 시간이예요. 지갑, 휴대폰, 열쇠를 한 번 더 확인해 주세요."
+        return f"{title} 준비를 시작할 시간이에요. 지갑, 열쇠, 휴대폰을 한 번 더 확인해 주세요."
 
     title = event.get("title") or "일정"
     location = str(event.get("location") or "").strip()
@@ -116,15 +116,15 @@ def _build_departure_reminder_message(alarm: dict) -> str:
     if start_dt:
         parts.append(f"일정 시작은 {_format_korean_time(start_dt)}예요.")
     if location:
-        parts.append(f"장소는 {location}라서 필요한 물건을 지금 챙겨 두면 좋아요.")
-    parts.append("지갑, 휴대폰, 열쇠, 충전 상태를 마지막으로 확인해 주세요.")
+        parts.append(f"장소는 {location}이니까 필요한 물건을 지금 챙겨 두면 좋아요.")
+    parts.append("지갑, 열쇠, 휴대폰, 충전 상태를 마지막으로 확인해 주세요.")
     return " ".join(parts)
 
 
 def _build_sleep_briefing_message(alarm: dict) -> str:
     event = get_event(str(alarm.get("event_id") or "")) if alarm.get("event_id") else None
     if not event:
-        return "내일을 위해 이제 쉬는 흐름으로 넘어가면 좋겠어요. 충전 상태와 알람만 한 번 더 확인해 주세요."
+        return "내일을 위해 이제는 천천히 쉬는 흐름으로 들어가면 좋겠어요. 충전 상태와 알람만 한 번 더 확인해 주세요."
 
     title = event.get("title") or "일정"
     location = str(event.get("location") or "").strip()
@@ -136,17 +136,16 @@ def _build_sleep_briefing_message(alarm: dict) -> str:
 
     parts = []
     if start_dt:
-        parts.append(f"내일 첫 일정은 {_format_alarm_datetime(start_dt)}에 '{title}'이에요.")
+        parts.append(f"내일 첫 일정은 {_format_alarm_datetime(start_dt)} '{title}'이에요.")
     else:
-        parts.append(f"내일 '{title}' 일정이 있어서 이제 쉬는 흐름으로 넘어가면 좋겠어요.")
+        parts.append(f"내일 '{title}' 일정이 있어요. 이제는 쉬는 흐름으로 들어가면 좋겠어요.")
     if location:
         parts.append(f"장소는 {location}예요.")
-    parts.append("자기 전에 휴대폰 충전이랑 기상 알람, 내일 챙길 물건만 가볍게 확인해 주세요.")
+    parts.append("자기 전에 기기 충전, 기상 알람, 내일 챙길 물건만 가볍게 확인해 주세요.")
     return " ".join(parts)
 
 
 def _build_alarm_message(alarm: dict) -> str:
-    """알람 DB 레코드 기반으로 기본 멘트 생성"""
     atype = (alarm.get("alarm_type") or "").strip()
     if atype == "wake_up":
         return build_morning_wakeup_script(user_id="default")
@@ -167,17 +166,73 @@ def _build_alarm_message(alarm: dict) -> str:
         return f"알람이에요. {title}"
 
 
+def _deliver_via_tts_bridge(text: str) -> bool:
+    if not ARIA_TTS_BRIDGE_URL:
+        return False
+
+    payload = json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if ARIA_TTS_BRIDGE_TOKEN:
+        headers["X-Aria-Bridge-Token"] = ARIA_TTS_BRIDGE_TOKEN
+
+    req = urllib.request.Request(
+        ARIA_TTS_BRIDGE_URL,
+        data=payload,
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=ARIA_TTS_BRIDGE_TIMEOUT_SEC) as response:
+            response.read()
+            status = getattr(response, "status", 200)
+        logger.info("Delivered alarm speech to TTS bridge. status=%s", status)
+        return True
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        logger.error("TTS bridge HTTP error: status=%s body=%s", exc.code, body)
+    except Exception as exc:
+        logger.error("TTS bridge request failed: %s", exc)
+    return False
+
+
+def _deliver_alarm_audio(client: OpenAI | None, text: str) -> bool:
+    if not TTS_ENABLED:
+        return False
+
+    if ARIA_TTS_BRIDGE_URL:
+        if _deliver_via_tts_bridge(text):
+            return True
+        if not ARIA_TTS_BRIDGE_FALLBACK:
+            logger.warning("TTS bridge delivery failed and local fallback is disabled.")
+            return False
+        logger.warning("TTS bridge delivery failed; falling back to direct TTS.")
+
+    try:
+        speak_tts(client, text)
+        return True
+    except Exception as exc:
+        logger.error("Direct TTS playback failed: %s", exc)
+        return False
+
+
 def run_loop(poll_interval: int = 10):
     api_key = os.getenv("OPENAI_API_KEY")
     client = OpenAI(api_key=api_key) if api_key else None
+    bridge_enabled = bool(ARIA_TTS_BRIDGE_URL)
 
-    if TTS_ENABLED and not USE_LOCAL_TTS and client is None:
-        logger.error("OPENAI_API_KEY가 설정되어 있지 않아 OpenAI TTS를 사용할 수 없습니다.")
+    if TTS_ENABLED and not bridge_enabled and not USE_LOCAL_TTS and client is None:
+        logger.error("OPENAI_API_KEY is missing, so direct OpenAI TTS is unavailable.")
         return
 
     init_db()
 
-    logger.info("Alarm worker started. interval=%s sec local_tts=%s", poll_interval, USE_LOCAL_TTS)
+    logger.info(
+        "Alarm worker started. interval=%s sec local_tts=%s bridge_tts=%s fallback=%s",
+        poll_interval,
+        USE_LOCAL_TTS,
+        bridge_enabled,
+        ARIA_TTS_BRIDGE_FALLBACK,
+    )
 
     while True:
         try:
@@ -189,11 +244,8 @@ def run_loop(poll_interval: int = 10):
                 msg = _build_alarm_message(alarm)
                 atype = (alarm.get("alarm_type") or "").strip()
                 logger.info("Trigger alarm id=%s type=%r title=%r", alarm["id"], atype, alarm.get("title"))
-                if TTS_ENABLED:
-                    try:
-                        speak_tts(client, msg)
-                    except Exception as e:
-                        logger.error("TTS 실패: %s", e)
+                _deliver_alarm_audio(client, msg)
+
                 if _HAS_FCM:
                     try:
                         if atype == "wake_up":
@@ -203,15 +255,15 @@ def run_loop(poll_interval: int = 10):
                                 alarm_title=alarm.get("title") or "알람",
                                 alarm_id=alarm["id"],
                             )
-                    except Exception as fe:
-                        logger.warning("FCM 발송 실패: %s", fe)
+                    except Exception as exc:
+                        logger.warning("FCM send failed: %s", exc)
 
                 if atype == "wake_up":
-                    esc = int(alarm.get("escalation_count") or 0)
+                    escalation_count = int(alarm.get("escalation_count") or 0)
                     done = mark_alarm_escalation(alarm["id"], current_iso, max_escalations=3)
                     if not done:
-                        logger.info("wake_up 알람 %s: 10분 후 재울림 예정 (escalation)", alarm["id"])
-                    if esc == 0:
+                        logger.info("wake_up alarm %s: scheduled 10-minute retry", alarm["id"])
+                    if escalation_count == 0:
                         follow_at = (now_local() + timedelta(minutes=5)).isoformat(timespec="seconds")
                         add_alarm(
                             user_id="default",
@@ -227,8 +279,8 @@ def run_loop(poll_interval: int = 10):
         except KeyboardInterrupt:
             logger.info("Alarm worker stopped by KeyboardInterrupt")
             break
-        except Exception as e:
-            logger.exception("Alarm worker loop error: %s", e)
+        except Exception as exc:
+            logger.exception("Alarm worker loop error: %s", exc)
             time.sleep(poll_interval)
 
 

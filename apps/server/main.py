@@ -15,6 +15,7 @@ from .planning_service import (
     ensure_proactive_alarms,
 )
 from .runtime import runtime_snapshot, start_runtime_services
+from .sqlite_backup import backup_runtime_config, create_backup, list_backups
 
 ensure_pc_assistant_on_path()
 
@@ -74,6 +75,8 @@ def capabilities() -> dict[str, object]:
             "time-aware-planning",
             "background-alarm-runtime",
             "today-schedule-snapshot",
+            "sqlite-backup-automation",
+            "manual-backup-trigger",
             "weather-intelligence",
             "home-location-memory",
             "proactive-planning-signals",
@@ -118,6 +121,25 @@ def topology() -> dict[str, object]:
 @app.get("/server/runtime")
 def server_runtime() -> dict[str, object]:
     return runtime_snapshot()
+
+
+@app.get("/server/maintenance/backups")
+def server_backups(limit: int = 20) -> dict[str, object]:
+    safe_limit = max(1, min(limit, 100))
+    return {
+        "ok": True,
+        "checked_at": now_iso(),
+        "config": backup_runtime_config(),
+        "backups": list_backups(limit=safe_limit),
+    }
+
+
+@app.post("/server/maintenance/backup")
+def server_backup_now(tag: str | None = None) -> dict[str, object]:
+    result = create_backup(tag=tag)
+    if result.get("ok"):
+        result["backups"] = list_backups(limit=10)
+    return result
 
 
 @app.post("/server/assistant/respond")

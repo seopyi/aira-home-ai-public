@@ -153,6 +153,10 @@ USE_LOCAL_TTS = True             # edge-tts 로컬 TTS (인터넷 필요, API �
 USE_REMOTE_SERVER = os.getenv("USE_REMOTE_SERVER", "false").strip().lower() in ("1", "true", "yes", "on")
 ARIA_SERVER_URL = os.getenv("ARIA_SERVER_URL", "http://127.0.0.1:8000")
 ARIA_SERVER_TIMEOUT_SEC = float(os.getenv("ARIA_SERVER_TIMEOUT_SEC", "5.0"))
+ARIA_TTS_BRIDGE_URL = os.getenv("ARIA_TTS_BRIDGE_URL", "").strip()
+ARIA_TTS_BRIDGE_TOKEN = os.getenv("ARIA_TTS_BRIDGE_TOKEN", "").strip()
+ARIA_TTS_BRIDGE_TIMEOUT_SEC = float(os.getenv("ARIA_TTS_BRIDGE_TIMEOUT_SEC", "10.0"))
+ARIA_TTS_BRIDGE_FALLBACK = os.getenv("ARIA_TTS_BRIDGE_FALLBACK", "false").strip().lower() in ("1", "true", "yes", "on")
 
 # faster-whisper 모델 크기
 #   tiny  : ~75MB  한국어 정확도 낮음  (웨이크워드 전용)

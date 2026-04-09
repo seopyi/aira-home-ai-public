@@ -191,4 +191,6 @@ def runtime_snapshot() -> dict[str, Any]:
         "watchdog_alive": bool(_watchdog_thread and _watchdog_thread.is_alive()),
         "watchdog_interval_sec": watchdog_interval,
         "watchdog_last_check_at": _runtime_state.get("watchdog_last_check_at"),
+        "tts_bridge_configured": bool(os.getenv("ARIA_TTS_BRIDGE_URL", "").strip()),
+        "tts_bridge_url": os.getenv("ARIA_TTS_BRIDGE_URL", "").strip() or None,
     }

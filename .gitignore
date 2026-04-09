@@ -29,3 +29,7 @@ apps/pc-assistant/data/
 apps/pc-assistant/logs/*.log
 .pydeps/
 .tmp-py/
+
+# Generated SQLite backups
+backups/sqlite/*
+!backups/sqlite/.gitkeep

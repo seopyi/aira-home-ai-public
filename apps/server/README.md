@@ -1,39 +1,36 @@
 # ARIA Server
 
-이 앱은 Mac mini에서 24시간 돌아갈 ARIA 중앙 서버입니다.
+???깆? Mac mini?먯꽌 24?쒓컙 ?뚯븘媛?ARIA 以묒븰 ?쒕쾭?낅땲??
 
 ## Role
 
-- 일정, 할 일, 알람, 수면, 라이프로그를 한곳에서 관리하는 중앙 두뇌
-- PC 음성 클라이언트와 모바일 앱이 함께 붙는 공통 API
-- 저사양 기기에서도 동일한 서비스 경험을 만들기 위한 서버 중심 구조
-- proactive 플래닝, 출발/취침 브리핑, 자동 리마인더를 서버가 책임지는 구조
+- ?쇱젙, ???? ?뚮엺, ?섎㈃, ?쇱씠?꾨줈洹몃? ?쒓납?먯꽌 愿由ы븯??以묒븰 ?먮뇤
+- PC ?뚯꽦 ?대씪?댁뼵?몄? 紐⑤컮???깆씠 ?④퍡 遺숇뒗 怨듯넻 API
+- ??ъ뼇 湲곌린?먯꽌???숈씪???쒕퉬??寃쏀뿕??留뚮뱾湲??꾪븳 ?쒕쾭 以묒떖 援ъ“
+- proactive ?뚮옒?? 異쒕컻/痍⑥묠 釉뚮━?? ?먮룞 由щ쭏?몃뜑瑜??쒕쾭媛 梨낆엫吏??援ъ“
 
 ## Current Phase
 
-현재는 `apps/pc-assistant`에 있던 판단 로직을 서버 중심으로 옮기는 2차 단계입니다.
-이미 서버가 맡기 시작한 영역은 아래와 같습니다.
+?꾩옱??`apps/pc-assistant`???덈뜕 ?먮떒 濡쒖쭅???쒕쾭 以묒떖?쇰줈 ??린??2李??④퀎?낅땲??
+?대? ?쒕쾭媛 留↔린 ?쒖옉???곸뿭? ?꾨옒? 媛숈뒿?덈떎.
 
-- 오늘 일정 스냅샷과 브리핑
-- 날씨/집 위치 기반 일정 컨텍스트
-- 일정 충돌 감지와 재조정 제안
-- overdue 할 일 재배치 제안
-- 다음 일정 출발 준비 브리핑
-- 내일 첫 일정 기준 취침 브리핑
-- proactive 알람 생성
-- 서버 우선 fast response 판단 엔진
-- 하루 계획 생성과 스케줄 반영
-- watchdog 기반 24시간 런타임 복구
+- ?ㅻ뒛 ?쇱젙 ?ㅻ깄?룰낵 釉뚮━??- ?좎뵪/吏??꾩튂 湲곕컲 ?쇱젙 而⑦뀓?ㅽ듃
+- ?쇱젙 異⑸룎 媛먯?? ?ъ“???쒖븞
+- overdue ?????щ같移??쒖븞
+- ?ㅼ쓬 ?쇱젙 異쒕컻 以鍮?釉뚮━??- ?댁씪 泥??쇱젙 湲곗? 痍⑥묠 釉뚮━??- proactive ?뚮엺 ?앹꽦
+- ?쒕쾭 ?곗꽑 fast response ?먮떒 ?붿쭊
+- ?섎（ 怨꾪쉷 ?앹꽦怨??ㅼ?以?諛섏쁺
+- watchdog 湲곕컲 24?쒓컙 ?고???蹂듦뎄
 
 ## Local Run
 
-개발용:
+媛쒕컻??
 
 ```bash
 python -m uvicorn apps.server.main:app --reload
 ```
 
-24시간 운영용:
+24?쒓컙 ?댁쁺??
 
 ```bash
 python apps/server/run_24h.py
@@ -41,42 +38,42 @@ python apps/server/run_24h.py
 
 ## Docker Run
 
-현재 기본 Docker 구성은 SQLite 유지형입니다.
-Mac mini에서 바로 올릴 때는 루트에서 아래처럼 실행하면 됩니다.
+?꾩옱 湲곕낯 Docker 援ъ꽦? SQLite ?좎??뺤엯?덈떎.
+Mac mini?먯꽌 諛붾줈 ?щ┫ ?뚮뒗 猷⑦듃?먯꽌 ?꾨옒泥섎읆 ?ㅽ뻾?섎㈃ ?⑸땲??
 
 ```bash
 docker compose up -d --build
 ```
 
-내릴 때:
+?대┫ ??
 
 ```bash
 docker compose down
 ```
 
-로그 확인:
+濡쒓렇 ?뺤씤:
 
 ```bash
 docker compose logs -f aria-server
 ```
 
-편의 스크립트도 같이 들어 있습니다.
+?몄쓽 ?ㅽ겕由쏀듃??媛숈씠 ?ㅼ뼱 ?덉뒿?덈떎.
 
 ```bash
 ./run-docker-server.sh
 ./stop-docker-server.sh
 ```
 
-Windows에서는 `.bat` 스크립트를 쓰면 됩니다.
+Windows?먯꽌??`.bat` ?ㅽ겕由쏀듃瑜??곕㈃ ?⑸땲??
 
 ## Important Notes
 
-- 현재 `compose.yaml`은 SQLite volume을 사용합니다.
-- SQLite 파일은 컨테이너 내부 `/app/apps/pc-assistant/data/calendar.db` 에 놓이고, volume으로 영속화됩니다.
-- PostgreSQL로 바꿀 때는 `compose.postgres.example.yaml`을 참고하면 됩니다.
-- Docker 기본 설정에서는 `ARIA_SERVER_RUN_ALARM_WORKER=false` 입니다.
-  이유: 지금 alarm worker는 오디오 출력/TTS와 엮여 있어서, Mac mini에서 컨테이너 내부 오디오까지 바로 안정적으로 처리하도록 만들진 않았기 때문입니다.
-- 그래서 현재 Docker 서버는 API, planning, proactive scheduler 중심으로 돌고, 오디오 재생형 알람은 다음 단계에서 별도 정리하는 게 안전합니다.
+- ?꾩옱 `compose.yaml`? SQLite volume???ъ슜?⑸땲??
+- SQLite ?뚯씪? 而⑦뀒?대꼫 ?대? `/app/apps/pc-assistant/data/calendar.db` ???볦씠怨? volume?쇰줈 ?곸냽?붾맗?덈떎.
+- PostgreSQL濡?諛붽? ?뚮뒗 `compose.postgres.example.yaml`??李멸퀬?섎㈃ ?⑸땲??
+- Docker 湲곕낯 ?ㅼ젙?먯꽌??`ARIA_SERVER_RUN_ALARM_WORKER=false` ?낅땲??
+  ?댁쑀: 吏湲?alarm worker???ㅻ뵒??異쒕젰/TTS? ??뿬 ?덉뼱?? Mac mini?먯꽌 而⑦뀒?대꼫 ?대? ?ㅻ뵒?ㅺ퉴吏 諛붾줈 ?덉젙?곸쑝濡?泥섎━?섎룄濡?留뚮뱾吏??딆븯湲??뚮Ц?낅땲??
+- 洹몃옒???꾩옱 Docker ?쒕쾭??API, planning, proactive scheduler 以묒떖?쇰줈 ?뚭퀬, ?ㅻ뵒???ъ깮???뚮엺? ?ㅼ쓬 ?④퀎?먯꽌 蹂꾨룄 ?뺣━?섎뒗 寃??덉쟾?⑸땲??
 
 ## Key Endpoints
 
@@ -98,9 +95,13 @@ Windows에서는 `.bat` 스크립트를 쓰면 됩니다.
 
 ## Runtime Notes
 
-`run_24h.py`와 Docker 런타임은 기본으로 아래 백그라운드 루틴을 켭니다.
+`run_24h.py`? Docker ?고??꾩? 湲곕낯?쇰줈 ?꾨옒 諛깃렇?쇱슫??猷⑦떞??耳?땲??
 
 - proactive scheduler
 - watchdog restart loop
 
-즉 Mac mini에 올리면 서버가 스스로 일정 신호와 planning 상태를 계속 챙기는 방향으로 설계돼 있습니다.
+利?Mac mini???щ━硫??쒕쾭媛 ?ㅼ뒪濡??쇱젙 ?좏샇? planning ?곹깭瑜?怨꾩냽 梨숆린??諛⑺뼢?쇰줈 ?ㅺ퀎???덉뒿?덈떎.
+
+## Mac mini operations
+
+For the current Docker + SQLite operating flow, host TTS bridge setup, and backup policy, see `docs/MAC_MINI_OPERATIONS.md`.

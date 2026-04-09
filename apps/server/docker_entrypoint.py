@@ -19,6 +19,10 @@ def main() -> None:
     os.environ.setdefault("ARIA_SERVER_ALARM_POLL_SEC", "10")
     os.environ.setdefault("ARIA_SERVER_PROACTIVE_INTERVAL_SEC", "300")
     os.environ.setdefault("ARIA_SERVER_WATCHDOG_INTERVAL_SEC", "20")
+    os.environ.setdefault("SQLITE_BACKUP_DIR", "/app/backups")
+    os.environ.setdefault("SQLITE_BACKUP_INTERVAL_SEC", "1800")
+    os.environ.setdefault("SQLITE_BACKUP_KEEP_DAYS", "14")
+    os.environ.setdefault("SQLITE_BACKUP_COMPRESS", "false")
 
     init_db()
 

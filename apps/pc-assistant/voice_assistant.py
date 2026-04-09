@@ -57,6 +57,7 @@ from config import (
     ARIA_SERVER_URL,
 )
 from remote_server_client import RemoteServerClient
+from tts_client import speak_tts as shared_speak_tts
 try:
     from config import WAKE_ACK_MODE, WAKE_ACK_TEXT
 except ImportError:
@@ -2875,51 +2876,7 @@ def get_gpt_response(
 
 
 def speak_tts(client: OpenAI | None, text: str, session_id: str | None = None) -> None:
-    """
-    텍스트를 음성으로 재생.
-
-    USE_LOCAL_TTS=True  → edge-tts (로컬, 무료, 인터넷 필요)
-    USE_LOCAL_TTS=False → OpenAI TTS API (유료)
-    로컬 실패 시 자동으로 API 폴백.
-    """
-    if not text:
-        return
-
-    if USE_LOCAL_TTS:
-        import local_tts
-        success = local_tts.speak(text, voice=LOCAL_TTS_VOICE, output_device=OUTPUT_DEVICE)
-        if success:
-            try:
-                from db.usage_log import log_tts
-                log_tts(session_id, len(text), is_local=True)
-            except Exception:
-                pass
-            return
-        logger.warning("로컬 TTS 실패 → OpenAI TTS API 폴백")
-
-    # OpenAI TTS API
-    chars = len(text)
-    tts_usd = (chars / 1000.0) * TTS1_USD_PER_1K_CHAR
-    logger.info("TTS API usage: chars=%d usd=%.6f", chars, tts_usd)
-    try:
-        from db.usage_log import log_tts
-        log_tts(session_id, chars, is_local=False)
-    except Exception:
-        pass
-
-    if client is None:
-        raise RuntimeError("OpenAI TTS client is not available.")
-
-    audio_resp = client.audio.speech.create(
-        model=TTS_MODEL,
-        voice=TTS_VOICE,
-        input=text,
-        response_format="wav",
-    )
-    audio_bytes = audio_resp.read()
-    data, samplerate = sf.read(io.BytesIO(audio_bytes), dtype="float32")
-    sd.play(data, samplerate, device=OUTPUT_DEVICE)
-    sd.wait()
+    shared_speak_tts(client, text, session_id=session_id)
 
 
 def main():

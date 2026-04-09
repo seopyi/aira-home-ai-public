@@ -21,17 +21,49 @@ services:
       ARIA_SERVER_ALARM_POLL_SEC: ${ARIA_SERVER_ALARM_POLL_SEC:-10}
       ARIA_SERVER_PROACTIVE_INTERVAL_SEC: ${ARIA_SERVER_PROACTIVE_INTERVAL_SEC:-300}
       ARIA_SERVER_WATCHDOG_INTERVAL_SEC: ${ARIA_SERVER_WATCHDOG_INTERVAL_SEC:-20}
+      ARIA_TTS_BRIDGE_URL: ${ARIA_TTS_BRIDGE_URL:-}
+      ARIA_TTS_BRIDGE_TOKEN: ${ARIA_TTS_BRIDGE_TOKEN:-}
+      ARIA_TTS_BRIDGE_TIMEOUT_SEC: ${ARIA_TTS_BRIDGE_TIMEOUT_SEC:-10}
+      ARIA_TTS_BRIDGE_FALLBACK: ${ARIA_TTS_BRIDGE_FALLBACK:-false}
       DB_PATH: /app/apps/pc-assistant/data/calendar.db
       DATABASE_URL: ${DATABASE_URL:-}
+      SQLITE_BACKUP_DIR: /app/backups
+      SQLITE_BACKUP_INTERVAL_SEC: ${SQLITE_BACKUP_INTERVAL_SEC:-1800}
+      SQLITE_BACKUP_KEEP_DAYS: ${SQLITE_BACKUP_KEEP_DAYS:-14}
+      SQLITE_BACKUP_COMPRESS: ${SQLITE_BACKUP_COMPRESS:-false}
     volumes:
       - aria_sqlite_data:/app/apps/pc-assistant/data
       - aria_logs:/app/apps/pc-assistant/logs
+      - ${ARIA_SQLITE_BACKUP_PATH:-./backups/sqlite}:/app/backups
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).read()"]
       interval: 30s
       timeout: 5s
       retries: 5
       start_period: 20s
+
+  aria-backup:
+    build:
+      context: .
+      dockerfile: apps/server/Dockerfile
+    container_name: aria-backup
+    restart: unless-stopped
+    depends_on:
+      - aria-server
+    env_file:
+      - .env
+    environment:
+      TZ: ${TZ:-Asia/Seoul}
+      DB_PATH: /app/apps/pc-assistant/data/calendar.db
+      DATABASE_URL: ${DATABASE_URL:-}
+      SQLITE_BACKUP_DIR: /app/backups
+      SQLITE_BACKUP_INTERVAL_SEC: ${SQLITE_BACKUP_INTERVAL_SEC:-1800}
+      SQLITE_BACKUP_KEEP_DAYS: ${SQLITE_BACKUP_KEEP_DAYS:-14}
+      SQLITE_BACKUP_COMPRESS: ${SQLITE_BACKUP_COMPRESS:-false}
+    command: ["python", "-m", "apps.server.backup_sqlite", "loop"]
+    volumes:
+      - aria_sqlite_data:/app/apps/pc-assistant/data
+      - ${ARIA_SQLITE_BACKUP_PATH:-./backups/sqlite}:/app/backups
 
 volumes:
   aria_sqlite_data:
