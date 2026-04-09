@@ -1,4 +1,4 @@
-﻿# API credentials
+# API credentials
 .env
 
 # Python
@@ -27,4 +27,5 @@ logs/*.log
 # App-local runtime data
 apps/pc-assistant/data/
 apps/pc-assistant/logs/*.log
-
+.pydeps/
+.tmp-py/
