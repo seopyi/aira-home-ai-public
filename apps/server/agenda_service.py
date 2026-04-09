@@ -189,8 +189,8 @@ def format_today_briefing(snapshot: dict[str, Any]) -> str:
         parts.append(f"오늘 안에 볼 할 일은 {due_today_count}개예요")
 
     next_alarm = snapshot.get("next_alarm") if isinstance(snapshot, dict) else None
-    if isinstance(next_alarm, dict) and next_alarm.get("alarm_at"):
-        alarm_dt = _safe_parse_iso(next_alarm.get("alarm_at"))
+    if isinstance(next_alarm, dict) and next_alarm.get("trigger_at"):
+        alarm_dt = _safe_parse_iso(next_alarm.get("trigger_at"))
         if alarm_dt:
             parts.append(f"가장 가까운 알람은 {_format_alarm_datetime(alarm_dt, now)}에 예정돼 있어요")
 

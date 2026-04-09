@@ -6,7 +6,14 @@ from fastapi import FastAPI
 
 from .agenda_service import build_today_briefing_text, build_today_schedule_snapshot
 from .bootstrap import ensure_pc_assistant_on_path
-from .runtime import runtime_snapshot, start_alarm_worker_if_enabled
+from .planning_service import (
+    build_leave_briefing_text,
+    build_replan_summary_text,
+    build_sleep_briefing_text,
+    build_today_intelligence,
+    ensure_proactive_alarms,
+)
+from .runtime import runtime_snapshot, start_runtime_services
 
 ensure_pc_assistant_on_path()
 
@@ -18,14 +25,14 @@ from weather_client import get_weather_report  # noqa: E402
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    start_alarm_worker_if_enabled()
+    start_runtime_services()
     yield
 
 
 app = FastAPI(
     title="ARIA Server",
     description="Central ARIA backend running on the home server.",
-    version="0.3.0",
+    version="0.4.0",
     lifespan=lifespan,
 )
 
@@ -68,6 +75,9 @@ def capabilities() -> dict[str, object]:
             "today-schedule-snapshot",
             "weather-intelligence",
             "home-location-memory",
+            "proactive-planning-signals",
+            "departure-and-sleep-briefing",
+            "watchdog-recovery",
         ],
         "client_owned": [
             "wake-word-detection",
@@ -111,6 +121,22 @@ def server_agenda_today(user_id: str = "default") -> dict[str, object]:
     return build_today_schedule_snapshot(user_id=user_id)
 
 
+@app.get("/server/planning/today")
+def server_planning_today(user_id: str = "default") -> dict[str, object]:
+    return build_today_intelligence(user_id=user_id)
+
+
+@app.get("/server/planning/replan")
+def server_replan_summary(user_id: str = "default") -> dict[str, object]:
+    intelligence = build_today_intelligence(user_id=user_id)
+    return {
+        "ok": True,
+        "checked_at": now_iso(),
+        "summary": build_replan_summary_text(user_id=user_id),
+        "intelligence": intelligence,
+    }
+
+
 @app.get("/server/location/home")
 def server_home_location() -> dict[str, object]:
     location = get_current_home_location()
@@ -141,4 +167,44 @@ def server_today_briefing(user_id: str = "default") -> dict[str, object]:
         "checked_at": now_iso(),
         "briefing": build_today_briefing_text(user_id=user_id),
         "snapshot": build_today_schedule_snapshot(user_id=user_id),
+    }
+
+
+@app.get("/server/briefing/leave")
+def server_leave_briefing(user_id: str = "default") -> dict[str, object]:
+    return {
+        "ok": True,
+        "checked_at": now_iso(),
+        "briefing": build_leave_briefing_text(user_id=user_id),
+        "intelligence": build_today_intelligence(user_id=user_id),
+    }
+
+
+@app.get("/server/briefing/sleep")
+def server_sleep_briefing(user_id: str = "default") -> dict[str, object]:
+    return {
+        "ok": True,
+        "checked_at": now_iso(),
+        "briefing": build_sleep_briefing_text(user_id=user_id),
+        "intelligence": build_today_intelligence(user_id=user_id),
+    }
+
+
+@app.get("/server/proactive/signals")
+def server_proactive_signals(user_id: str = "default") -> dict[str, object]:
+    intelligence = build_today_intelligence(user_id=user_id)
+    return {
+        "ok": True,
+        "checked_at": now_iso(),
+        "signals": intelligence.get("signals") or [],
+        "intelligence": intelligence,
+    }
+
+
+@app.post("/server/proactive/sync")
+def server_proactive_sync(user_id: str = "default") -> dict[str, object]:
+    result = ensure_proactive_alarms(user_id=user_id)
+    return {
+        **result,
+        "runtime": runtime_snapshot(),
     }

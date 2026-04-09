@@ -118,7 +118,7 @@ if not logger.handlers: # 로그 핸들러가 없으면 생성
     eh.setLevel(logging.ERROR) # 에러 로그 레벨
     eh.setFormatter(_fmt)
 
-    sh = logging.StreamHandler(sys.stdout) # 콘솔 핸들러        
+    sh = logging.StreamHandler(sys.stdout) # 콘솔 핸들러
     sh.setLevel(logging.INFO) # 일반 로그 레벨
     sh.setFormatter(_fmt) # 로그 포맷
 
@@ -1309,8 +1309,8 @@ def _format_today_briefing_snapshot(snapshot: dict[str, object]) -> str:
         parts.append(f"오늘 안에 볼 할 일은 {due_today_count}개예요")
 
     next_alarm = snapshot.get("next_alarm") if isinstance(snapshot, dict) else None
-    if isinstance(next_alarm, dict) and next_alarm.get("alarm_at"):
-        alarm_dt = _safe_iso_parse(next_alarm.get("alarm_at"))
+    if isinstance(next_alarm, dict) and next_alarm.get("trigger_at"):
+        alarm_dt = _safe_iso_parse(next_alarm.get("trigger_at"))
         if alarm_dt:
             parts.append(f"가장 가까운 알람은 {_format_alarm_datetime(alarm_dt)}에 예정돼 있어요")
 
@@ -1464,14 +1464,16 @@ def _handle_monthly_summary(text: str) -> str:
 
 
 def _handle_leave_home_checklist(text: str) -> str:
-    """
-    집을 나가기 전, 꼭 확인하면 좋은 것들을 한 번에 되물어 주는 가드.
-    - 오늘 남은 일정 중 가장 가까운 일정을 보고 간단히 리마인드
-    - 지갑/핸드폰/열쇠/교통카드/가스/창문 등 기본 체크리스트 안내
+    """외출 전 체크를 서버 브리핑 우선으로 처리한다."""
+    if USE_REMOTE_SERVER:
+        try:
+            remote_payload = RemoteServerClient().briefing_leave(user_id="default")
+            remote_briefing = str(remote_payload.get("briefing") or "").strip()
+            if remote_briefing:
+                return remote_briefing
+        except Exception:
+            logger.debug("Remote leave briefing unavailable", exc_info=True)
 
-    카메라 연동이 붙으면:
-    - 현관 근처 사람 감지, 외출복/가방 여부 등을 보고 이 함수를 호출하는 식으로 확장할 수 있다.
-    """
     now = now_local()
     today_str = now.strftime("%Y-%m-%d")
     start = now.isoformat(timespec="seconds")
@@ -1493,35 +1495,116 @@ def _handle_leave_home_checklist(text: str) -> str:
             next_event = e
 
     parts: list[str] = []
-
     if next_event and next_start_dt is not None:
         t_txt = _format_korean_time(next_start_dt)
         title = next_event.get("title") or "일정"
         where = next_event.get("location") or ""
         if where:
-            parts.append(
-                f"오늘 {t_txt}에 '{title}' 일정이 {where}에서 예정되어 있어요. "
-                "출발 시간은 여유 있게 잡으셨는지도 한 번 생각해 보시면 좋겠어요."
-            )
+            route_times = get_route_times(origin=get_current_home_address(), destination=where)
+            drive_minutes = int(route_times.get("driving") or 30)
+            dep_iso, dep_korean = calculate_departure_time(next_event["start_at"], commute_minutes=drive_minutes, prep_minutes=12)
+            dep_dt = _safe_iso_parse(dep_iso)
+            if dep_dt and dep_dt <= now:
+                parts.append(
+                    f"오늘 {t_txt}에 '{title}' 일정이 {where}에서 있어요. 준비 출발 시간은 이미 가까워졌으니 바로 움직이는 편이 좋겠어요."
+                )
+            elif dep_korean:
+                parts.append(
+                    f"오늘 {t_txt}에 '{title}' 일정이 {where}에서 있고, 지금 흐름이면 {dep_korean}부터 준비를 시작하는 쪽이 좋아 보여요."
+                )
+            else:
+                parts.append(f"오늘 {t_txt}에 '{title}' 일정이 {where}에서 예정되어 있어요.")
         else:
-            parts.append(
-                f"오늘 {t_txt}에 '{title}' 일정이 예정되어 있어요. "
-                "집을 나가기 전에 시간 여유가 괜찮은지도 같이 확인해 보세요."
-            )
+            parts.append(f"오늘 {t_txt}에 '{title}' 일정이 예정되어 있어요. 집을 나가기 전에 시간 여유를 한 번 더 확인해 보세요.")
 
-    parts.append(
-        "이제 집을 나가기 전에 지갑, 교통카드나 현금, 휴대폰, 열쇠는 다 챙기셨는지 한 번만 더 확인해 주세요."
-    )
-    parts.append(
-        "가스 밸브, 창문, 전기 제품은 꺼져 있는지, 에어컨이나 난방은 괜찮은지도 같이 점검해 주시면 좋아요."
-    )
-    # 날씨 기반 추가 안내 (기상청 API가 설정되어 있을 때만)
+    parts.append("이제 지갑, 휴대폰, 열쇠, 충전 상태를 한 번만 더 확인해 주세요.")
+    parts.append("가스 밸브, 창문, 전기 제품, 냉난방 상태도 같이 점검해 두면 마음이 훨씬 편해져요.")
     weather_msg = get_weather_brief(hours_ahead=5)
     if weather_msg:
         parts.append(weather_msg)
     else:
-        parts.append("우산이나 보조 배터리, 이어폰, 약이 필요하면 지금 챙겨 두는 게 좋고요.")
+        parts.append("우산이나 이어폰, 약, 보조 배터리처럼 자주 빠뜨리는 물건도 지금 챙겨 두면 좋아요.")
+    return " ".join(parts)
 
+
+def _handle_sleep_briefing(text: str) -> str:
+    if USE_REMOTE_SERVER:
+        try:
+            remote_payload = RemoteServerClient().briefing_sleep(user_id="default")
+            remote_briefing = str(remote_payload.get("briefing") or "").strip()
+            if remote_briefing:
+                return remote_briefing
+        except Exception:
+            logger.debug("Remote sleep briefing unavailable", exc_info=True)
+
+    tomorrow = now_local().date() + timedelta(days=1)
+    start = f"{tomorrow.strftime('%Y-%m-%d')}T00:00:00"
+    end = f"{tomorrow.strftime('%Y-%m-%d')}T23:59:59"
+    events = list_events(start_date=start, end_date=end)
+    if not events:
+        return "내일 이른 일정이 아직 안 보여서, 오늘은 평소 리듬대로 너무 늦지 않게 쉬는 쪽을 추천해요."
+
+    next_event = None
+    next_start_dt: datetime | None = None
+    for event in events:
+        candidate = _safe_iso_parse(event.get("start_at"))
+        if not candidate:
+            continue
+        if next_start_dt is None or candidate < next_start_dt:
+            next_start_dt = candidate
+            next_event = event
+
+    if not next_event or not next_start_dt:
+        return "내일 일정 정보를 정리하는 중에 시간이 조금 꼬였어요. 조금 뒤에 한 번만 더 물어봐 주세요."
+
+    location = str(next_event.get("location") or "").strip()
+    route_times = get_route_times(origin=get_current_home_address(), destination=location)
+    commute_minutes = int(route_times.get("driving") or 30)
+    dep_iso, dep_korean = calculate_departure_time(next_event["start_at"], commute_minutes=commute_minutes, prep_minutes=15)
+    dep_dt = _safe_iso_parse(dep_iso)
+    bedtime_dt = dep_dt - timedelta(hours=7, minutes=30) if dep_dt else None
+    title = next_event.get("title") or "일정"
+
+    parts = [f"내일 가장 이른 일정은 {_format_korean_time(next_start_dt)}에 '{title}'이에요."]
+    if bedtime_dt:
+        parts.append(f"오늘은 {_format_korean_time(bedtime_dt)} 전후로 쉬는 흐름이 무난하고, {dep_korean}쯤부터 준비를 시작하면 좋아 보여요.")
+    if location:
+        parts.append(f"장소는 {location}라서 내일 챙길 물건도 미리 꺼내 두면 좋아요.")
+    parts.append("자기 전에 알람이랑 충전 상태만 한 번 더 확인해 주세요.")
+    return " ".join(parts)
+
+
+def _handle_replan_request(text: str) -> str:
+    if USE_REMOTE_SERVER:
+        try:
+            remote_payload = RemoteServerClient().replan_summary(user_id="default")
+            remote_summary = str(remote_payload.get("summary") or "").strip()
+            if remote_summary:
+                return remote_summary
+        except Exception:
+            logger.debug("Remote replan summary unavailable", exc_info=True)
+
+    snapshot = _build_local_today_briefing_snapshot()
+    conflict_count = int(snapshot.get("conflict_count") or 0)
+    overdue_task_count = int(snapshot.get("overdue_task_count") or 0)
+    due_today_count = int(snapshot.get("due_today_count") or 0)
+
+    parts: list[str] = []
+    if conflict_count > 0:
+        parts.append(f"지금 겹치는 일정이 {conflict_count}건 보여서 우선 시간 충돌부터 푸는 게 좋아 보여요.")
+    if overdue_task_count > 0:
+        parts.append(f"마감이 지난 할 일은 {overdue_task_count}개라서 새 일정보다 overdue 항목부터 먼저 정리하는 편이 좋아요.")
+    elif due_today_count > 0:
+        parts.append(f"오늘 안에 볼 할 일은 {due_today_count}개 정도라서 남는 시간 한 블록에 묶어 처리하면 흐름이 좋아질 것 같아요.")
+
+    next_event = snapshot.get("next_event") if isinstance(snapshot, dict) else None
+    if isinstance(next_event, dict) and next_event.get("start_at"):
+        start_dt = _safe_iso_parse(next_event.get("start_at"))
+        if start_dt:
+            parts.append(f"가장 가까운 일정은 {_format_korean_time(start_dt)}에 있어서 그 전후 여유 시간을 먼저 확보하는 쪽으로 다시 짜볼게요.")
+
+    if not parts:
+        return "지금 일정 흐름은 크게 꼬여 보이진 않아요. 그래도 중요한 것 하나만 먼저 끝내고 나머지는 가볍게 분산하면 더 안정적일 것 같아요."
     return " ".join(parts)
 
 
@@ -2002,20 +2085,20 @@ def _handle_transport_selection(text: str) -> str:
     transport = parse_transport_hint(text)
     if not transport:
         return "어떤 교통수단으로 가실 건가요? 도보, 차, 대중교통 중에 말씀해 주세요."
-    
+
     now = now_local()
     today_str = now.strftime("%Y-%m-%d")
     start = now.isoformat(timespec="seconds")
     end = f"{today_str}T23:59:59"
-    
+
     events = list_events(start_date=start, end_date=end)
     if not events:
         return "오늘 남은 일정이 없어서 출발 시간 추천이 어렵네요."
-    
+
     # 가장 가까운 일정 찾기
     next_event = None
     next_start_dt: datetime | None = None
-    
+
     for e in events:
         try:
             s = datetime.fromisoformat(e["start_at"])
@@ -2026,10 +2109,10 @@ def _handle_transport_selection(text: str) -> str:
         if next_start_dt is None or s < next_start_dt:
             next_start_dt = s
             next_event = e
-    
+
     if not next_event or not next_start_dt:
         return "오늘 남은 일정이 없어서 출발 시간 추천이 어렵네요."
-    
+
     # 이동 시간 계산 (location이 있으면 힌트 파싱, 없으면 기본값)
     location = next_event.get("location") or ""
     route_times = get_route_times(
@@ -2037,28 +2120,28 @@ def _handle_transport_selection(text: str) -> str:
         destination=location,
         user_text=text,
     )
-    
+
     commute_min = route_times.get(transport, 30)
-    
+
     # 출발 시간 계산
     dep_iso, dep_korean = calculate_departure_time(
         next_event["start_at"],
         commute_minutes=commute_min,
         prep_minutes=10,
     )
-    
+
     if not dep_korean:
         return "출발 시간을 계산하는 중 문제가 생겼어요."
-    
+
     title = next_event.get("title") or "일정"
     event_time = _format_korean_time(next_start_dt)
-    
+
     transport_name = {"walking": "도보", "driving": "차", "transit": "대중교통"}.get(transport, "그 교통수단")
-    
+
     # 지금 시간 기준으로 늦었는지 체크
     now_dt = now_local()
     dep_dt = datetime.fromisoformat(dep_iso) if dep_iso else None
-    
+
     parts = []
     if dep_dt and dep_dt < now_dt:
         parts.append(
@@ -2070,7 +2153,7 @@ def _handle_transport_selection(text: str) -> str:
             f"'{title}' 일정({event_time})까지 {transport_name}로 약 {commute_min}분 걸리니까, "
             f"{dep_korean}쯤 출발하시면 여유 있을 것 같아요."
         )
-    
+
     return " ".join(parts)
 
 
@@ -2347,13 +2430,23 @@ RULES = [
     },
     {
         "name": "leave_home_checklist",
-        "pattern": r"(외출|나갈|집\s*나가|출근|학교\s*가).*(준비|체크|점검|확인)|외출\s*준비",
+        "pattern": r"(외출|나갈|집\s*나가|출근|학교\s*가).*(준비|체크|점검|확인|브리핑|정리)|외출\s*준비|출발\s*브리핑",
         "handler": _handle_leave_home_checklist,
+    },
+    {
+        "name": "sleep_briefing",
+        "pattern": r"(취침|자기\s*전|잘\s*시간|잠들기\s*전).*(브리핑|정리|체크)|내일.*(언제\s*자|몇\s*시.*자면)",
+        "handler": _handle_sleep_briefing,
     },
     {
         "name": "condition_check",
         "pattern": r"(너무\s*피곤|컨디션이\s*안좋|기운이\s*없|지쳤어|잠을\s*.*\s*시간|잠을\s*못잤)",
         "handler": _handle_condition_check,
+    },
+    {
+        "name": "replan_day",
+        "pattern": r"(일정|할일|할\s*일|오늘).*(다시\s*짜|재조정|재정리|재배치)|겹치는\s*일정.*(정리|조정)|밀린\s*할\s*일.*(정리|배치)",
+        "handler": _handle_replan_request,
     },
     {
         "name": "duplicate_events_delete",
@@ -2455,7 +2548,7 @@ def _run_tool(name: str, args: dict, user_text: str = "") -> str:
                 location=args.get("location"),
             )
             base_msg = f"일정 '{args['title']}' 추가해 뒀어요."
-            
+
             # location이 있으면 이동 시간 계산 + 출발 시간 추천
             location = args.get("location")
             if location:
@@ -2466,7 +2559,7 @@ def _run_tool(name: str, args: dict, user_text: str = "") -> str:
                 )
                 route_msg = format_route_times_message(route_times)
                 base_msg += " " + route_msg
-                
+
                 # 교통수단이 이미 선택되었으면 출발 시간까지 추천
                 selected = route_times.get("selected")
                 if selected and args.get("start_at"):
@@ -2478,7 +2571,7 @@ def _run_tool(name: str, args: dict, user_text: str = "") -> str:
                     )
                     if dep_korean:
                         base_msg += f" 그럼 {dep_korean}쯤 출발하시면 여유 있을 것 같아요."
-            
+
             return base_msg
         if name == "add_task":
             add_task(user_id="default", title=args["title"], due_at=args.get("due_at"))
@@ -2753,7 +2846,7 @@ def get_gpt_response(
             })
 
 
-def speak_tts(client: OpenAI, text: str, session_id: str | None = None) -> None:
+def speak_tts(client: OpenAI | None, text: str, session_id: str | None = None) -> None:
     """
     텍스트를 음성으로 재생.
 
@@ -2785,6 +2878,9 @@ def speak_tts(client: OpenAI, text: str, session_id: str | None = None) -> None:
         log_tts(session_id, chars, is_local=False)
     except Exception:
         pass
+
+    if client is None:
+        raise RuntimeError("OpenAI TTS client is not available.")
 
     audio_resp = client.audio.speech.create(
         model=TTS_MODEL,

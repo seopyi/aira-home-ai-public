@@ -20,8 +20,14 @@ from pathlib import Path
 
 from openai import OpenAI
 
-from config import TTS_ENABLED
-from db.calendar import add_alarm, list_pending_alarms, mark_alarm_triggered, mark_alarm_escalation
+from config import TTS_ENABLED, USE_LOCAL_TTS
+from db.calendar import (
+    add_alarm,
+    get_event,
+    list_pending_alarms,
+    mark_alarm_escalation,
+    mark_alarm_triggered,
+)
 from init_db import init_db
 from morning_script import build_morning_wakeup_script, get_wakeup_followup_scripts
 from time_utils import now_iso, now_local
@@ -30,6 +36,7 @@ from voice_assistant import speak_tts
 # FCM 푸시 (선택적 - firebase-admin 미설치 시 자동 비활성화)
 try:
     from fcm_sender import FCMSender as _FCMSender
+
     _fcm = _FCMSender()
     _HAS_FCM = True
 except Exception:
@@ -91,6 +98,53 @@ def _build_relative_alarm_message(alarm: dict) -> str:
         return "설정한 시간이 되었어요. 알람이에요."
 
 
+def _build_departure_reminder_message(alarm: dict) -> str:
+    event = get_event(str(alarm.get("event_id") or "")) if alarm.get("event_id") else None
+    if not event:
+        title = alarm.get("title") or "외출 일정"
+        return f"{title} 준비를 시작할 시간이예요. 지갑, 휴대폰, 열쇠를 한 번 더 확인해 주세요."
+
+    title = event.get("title") or "일정"
+    location = str(event.get("location") or "").strip()
+    start_dt = None
+    try:
+        start_dt = datetime.fromisoformat(str(event.get("start_at") or ""))
+    except Exception:
+        start_dt = None
+
+    parts = [f"이제 '{title}' 일정 준비를 시작할 시간이예요."]
+    if start_dt:
+        parts.append(f"일정 시작은 {_format_korean_time(start_dt)}예요.")
+    if location:
+        parts.append(f"장소는 {location}라서 필요한 물건을 지금 챙겨 두면 좋아요.")
+    parts.append("지갑, 휴대폰, 열쇠, 충전 상태를 마지막으로 확인해 주세요.")
+    return " ".join(parts)
+
+
+def _build_sleep_briefing_message(alarm: dict) -> str:
+    event = get_event(str(alarm.get("event_id") or "")) if alarm.get("event_id") else None
+    if not event:
+        return "내일을 위해 이제 쉬는 흐름으로 넘어가면 좋겠어요. 충전 상태와 알람만 한 번 더 확인해 주세요."
+
+    title = event.get("title") or "일정"
+    location = str(event.get("location") or "").strip()
+    start_dt = None
+    try:
+        start_dt = datetime.fromisoformat(str(event.get("start_at") or ""))
+    except Exception:
+        start_dt = None
+
+    parts = []
+    if start_dt:
+        parts.append(f"내일 첫 일정은 {_format_alarm_datetime(start_dt)}에 '{title}'이에요.")
+    else:
+        parts.append(f"내일 '{title}' 일정이 있어서 이제 쉬는 흐름으로 넘어가면 좋겠어요.")
+    if location:
+        parts.append(f"장소는 {location}예요.")
+    parts.append("자기 전에 휴대폰 충전이랑 기상 알람, 내일 챙길 물건만 가볍게 확인해 주세요.")
+    return " ".join(parts)
+
+
 def _build_alarm_message(alarm: dict) -> str:
     """알람 DB 레코드 기반으로 기본 멘트 생성"""
     atype = (alarm.get("alarm_type") or "").strip()
@@ -100,6 +154,10 @@ def _build_alarm_message(alarm: dict) -> str:
         return random.choice(get_wakeup_followup_scripts())
     if atype == "relative":
         return _build_relative_alarm_message(alarm)
+    if atype == "departure_reminder":
+        return _build_departure_reminder_message(alarm)
+    if atype == "sleep_briefing":
+        return _build_sleep_briefing_message(alarm)
     title = alarm.get("title") or "알람 시간입니다."
     trigger_at = alarm.get("trigger_at") or ""
     try:
@@ -111,14 +169,15 @@ def _build_alarm_message(alarm: dict) -> str:
 
 def run_loop(poll_interval: int = 10):
     api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        logger.error("OPENAI_API_KEY가 설정되어 있지 않습니다.")
+    client = OpenAI(api_key=api_key) if api_key else None
+
+    if TTS_ENABLED and not USE_LOCAL_TTS and client is None:
+        logger.error("OPENAI_API_KEY가 설정되어 있지 않아 OpenAI TTS를 사용할 수 없습니다.")
         return
 
     init_db()
-    client = OpenAI(api_key=api_key)
 
-    logger.info("Alarm worker started. interval=%s sec", poll_interval)
+    logger.info("Alarm worker started. interval=%s sec local_tts=%s", poll_interval, USE_LOCAL_TTS)
 
     while True:
         try:
@@ -135,7 +194,6 @@ def run_loop(poll_interval: int = 10):
                         speak_tts(client, msg)
                     except Exception as e:
                         logger.error("TTS 실패: %s", e)
-                # FCM 푸시 발송 (TTS와 병행)
                 if _HAS_FCM:
                     try:
                         if atype == "wake_up":
@@ -153,7 +211,6 @@ def run_loop(poll_interval: int = 10):
                     done = mark_alarm_escalation(alarm["id"], current_iso, max_escalations=3)
                     if not done:
                         logger.info("wake_up 알람 %s: 10분 후 재울림 예정 (escalation)", alarm["id"])
-                    # 첫 울림일 때만 5분 후 재촉 (카메라로 기상 감지 안 됐을 때 한 번 더)
                     if esc == 0:
                         follow_at = (now_local() + timedelta(minutes=5)).isoformat(timespec="seconds")
                         add_alarm(

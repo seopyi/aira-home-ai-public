@@ -99,6 +99,16 @@ def delete_event(event_id: str):
     conn.close()
 
 
+def get_event(event_id: str) -> dict | None:
+    """일정 ID로 단건 조회."""
+    conn = _get_conn()
+    cur = conn.cursor()
+    cur.execute(Q("SELECT * FROM events WHERE id = ?"), (event_id,))
+    row = fetchone(cur)
+    conn.close()
+    return row
+
+
 # ========== Tasks ==========
 
 def list_tasks(user_id: str = DEFAULT_USER, include_completed: bool = False):
@@ -149,6 +159,22 @@ def complete_task(task_id: str):
     conn.commit()
     conn.close()
 
+def update_task(task_id: str, **kwargs):
+    """할일 수정."""
+    allowed = ("title", "description", "due_at", "priority", "is_completed", "completed_at")
+    updates = [(k, v) for k, v in kwargs.items() if k in allowed]
+    if not updates:
+        return
+    conn = _get_conn()
+    cur = conn.cursor()
+    set_clause = ", ".join(f"{k} = ?" for k, _ in updates)
+    set_clause += ", updated_at = ?"
+    values = [v for _, v in updates] + [_now_iso(), task_id]
+    cur.execute(Q(f"UPDATE tasks SET {set_clause} WHERE id = ?"), values)
+    conn.commit()
+    conn.close()
+
+
 
 def delete_task(task_id: str):
     """할일 삭제"""
@@ -158,6 +184,35 @@ def delete_task(task_id: str):
     conn.commit()
     conn.close()
 
+
+def list_alarms(
+    user_id: str = DEFAULT_USER,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    include_triggered: bool = False,
+    alarm_type: str | None = None,
+) -> list[dict]:
+    """알람 조회."""
+    conn = _get_conn()
+    cur = conn.cursor()
+    sql = "SELECT * FROM alarms WHERE user_id = ?"
+    params = [user_id]
+    if not include_triggered:
+        sql += " AND is_triggered = 0"
+    if start_date:
+        sql += " AND trigger_at >= ?"
+        params.append(start_date)
+    if end_date:
+        sql += " AND trigger_at <= ?"
+        params.append(end_date)
+    if alarm_type:
+        sql += " AND alarm_type = ?"
+        params.append(alarm_type)
+    sql += " ORDER BY trigger_at"
+    cur.execute(Q(sql), params)
+    rows = fetchall(cur)
+    conn.close()
+    return rows
 
 # ========== 알람 (Alarms) ==========
 
