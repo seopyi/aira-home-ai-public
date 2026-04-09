@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
 from typing import Any
@@ -35,9 +35,17 @@ class RemoteServerClient:
     def agenda_today(self, user_id: str = "default") -> dict[str, Any]:
         return self._request("/server/agenda/today", params={"user_id": user_id})
 
+    def home_location(self) -> dict[str, Any]:
+        return self._request("/server/location/home")
+
+    def weather(self, hours_ahead: int = 0, address: str | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {"hours_ahead": hours_ahead}
+        if address:
+            params["address"] = address
+        return self._request("/server/weather", params=params)
+
     def safe_health(self) -> dict[str, Any] | None:
         try:
             return self.health()
         except (HTTPError, URLError, TimeoutError, OSError, ValueError):
             return None
-

@@ -1,6 +1,5 @@
-﻿# Aria_home_ai - ARIA 스타일 AI 비서
-# 마이크 → Whisper → GPT-4o-mini 파이프라인
-
+# Aria_home_ai - ARIA ?ㅽ???AI 鍮꾩꽌
+# 留덉씠????Whisper ??GPT-4o-mini ?뚯씠?꾨씪??
 openai>=1.0.0
 sounddevice>=0.4.6
 soundfile>=0.12.1
@@ -12,20 +11,23 @@ uvicorn>=0.27.0
 python-multipart>=0.0.9
 webrtcvad>=2.0.10
 mediapipe>=0.10.0
-# 얼굴 인식 (Windows는 install_face_recognition.bat 참고)
+# ?쇨뎬 ?몄떇 (Windows??install_face_recognition.bat 李멸퀬)
 face_recognition>=1.3.0
-# 화자 인증 (목소리 등록/인식)
+# ?붿옄 ?몄쬆 (紐⑹냼由??깅줉/?몄떇)
 resemblyzer>=0.1.3
-# 웨이크워드 감지 + 로컬 STT (비용 $0, faster-whisper base)
+# ?⑥씠?ъ썙??媛먯? + 濡쒖뺄 STT (鍮꾩슜 $0, faster-whisper base)
 faster-whisper>=1.0.0
-# 로컬 TTS - Microsoft Azure 음성 무료 (인터넷 필요, API 키 불필요)
+# 濡쒖뺄 TTS - Microsoft Azure ?뚯꽦 臾대즺 (?명꽣???꾩슂, API ??遺덊븘??
 edge-tts>=6.1.0
-# 로컬 TTS 폴백 - 오프라인 SAPI 음성
+# 濡쒖뺄 TTS ?대갚 - ?ㅽ봽?쇱씤 SAPI ?뚯꽦
 pyttsx3>=2.90
-# PostgreSQL 드라이버 (Docker / 로컬 PostgreSQL)
+# PostgreSQL ?쒕씪?대쾭 (Docker / 濡쒖뺄 PostgreSQL)
 psycopg2-binary>=2.9.0
-# Firebase Cloud Messaging - iOS/Android 푸시 알림 (선택)
+# Firebase Cloud Messaging - iOS/Android ?몄떆 ?뚮┝ (?좏깮)
 firebase-admin>=6.0.0
 
 tzdata>=2024.1
+
+
+requests>=2.31.0
 

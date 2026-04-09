@@ -1,30 +1,33 @@
 """
-집 주소/위치 관리 모듈
+집 주소/위치 관리 모듈.
 
-플로우:
-- 사용자: "우리 집은 부천시 원미구야"
-- STT → 이 문자열을 그대로 address로 받아서
-  1) 카카오 로컬 API로 지오코딩 (위도/경도)
-  2) 기상청 동네예보 격자(nx, ny)로 변환 (DFS 알고리즘)
-  3) data/home_location.json 에 저장
+사용자가 말한 집 주소를 정규화하고,
+카카오 로컬 API로 주소를 좌표로 바꾼 뒤
+기상청 격자(nx, ny)와 함께 저장한다.
 
-weather_client / 기타 모듈은 이 정보를 사용해서
-HOME 기준 날씨/격자를 활용할 수 있다.
+저장된 집 정보는 날씨, 출발 시간 추천, 서버 API에서
+공통 기준 위치로 사용한다.
 """
 
 from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+import os
+import re
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Optional, Tuple
 
 import requests
-from dotenv import load_dotenv
-import os
 
-from config import HOME_ADDRESS
+try:
+    from dotenv import load_dotenv
+except Exception:  # pragma: no cover - optional dependency fallback
+    def load_dotenv(*_args, **_kwargs):
+        return False
+
+from config import HOME_ADDRESS, KMA_NX, KMA_NY
 
 load_dotenv()
 
@@ -43,56 +46,78 @@ class HomeLocation:
     nx: int
     ny: int
 
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
 
 def _latlon_to_xy(lat: float, lon: float) -> Tuple[int, int]:
-    """
-    위도/경도를 기상청 동네예보 격자 좌표(nx, ny)로 변환.
-    - 기상청에서 공개한 DFS 좌표 변환 알고리즘을 파이썬으로 옮긴 것.
-    """
-    RE = 6371.00877  # 지구 반경(km)
-    GRID = 5.0  # 격자 간격(km)
-    SLAT1 = 30.0
-    SLAT2 = 60.0
-    OLON = 126.0
-    OLAT = 38.0
-    XO = 43
-    YO = 136
+    """위도/경도를 기상청 동네예보 격자 좌표(nx, ny)로 변환한다."""
+    earth_radius_km = 6371.00877
+    grid_km = 5.0
+    slat1 = 30.0
+    slat2 = 60.0
+    origin_lon = 126.0
+    origin_lat = 38.0
+    origin_x = 43
+    origin_y = 136
 
-    DEGRAD = math.pi / 180.0
+    deg_to_rad = math.pi / 180.0
 
-    re = RE / GRID
-    slat1 = SLAT1 * DEGRAD
-    slat2 = SLAT2 * DEGRAD
-    olon = OLON * DEGRAD
-    olat = OLAT * DEGRAD
+    re = earth_radius_km / grid_km
+    slat1_rad = slat1 * deg_to_rad
+    slat2_rad = slat2 * deg_to_rad
+    origin_lon_rad = origin_lon * deg_to_rad
+    origin_lat_rad = origin_lat * deg_to_rad
 
-    sn = math.tan(math.pi * 0.25 + slat2 * 0.5) / math.tan(math.pi * 0.25 + slat1 * 0.5)
-    sn = math.log(math.cos(slat1) / math.cos(slat2)) / math.log(sn)
-    sf = math.tan(math.pi * 0.25 + slat1 * 0.5)
-    sf = (sf**sn) * math.cos(slat1) / sn
-    ro = math.tan(math.pi * 0.25 + olat * 0.5)
+    sn = math.tan(math.pi * 0.25 + slat2_rad * 0.5) / math.tan(math.pi * 0.25 + slat1_rad * 0.5)
+    sn = math.log(math.cos(slat1_rad) / math.cos(slat2_rad)) / math.log(sn)
+    sf = math.tan(math.pi * 0.25 + slat1_rad * 0.5)
+    sf = (sf**sn) * math.cos(slat1_rad) / sn
+    ro = math.tan(math.pi * 0.25 + origin_lat_rad * 0.5)
     ro = re * sf / (ro**sn)
 
-    ra = math.tan(math.pi * 0.25 + lat * DEGRAD * 0.5)
+    ra = math.tan(math.pi * 0.25 + lat * deg_to_rad * 0.5)
     ra = re * sf / (ra**sn)
-    theta = lon * DEGRAD - olon
+    theta = lon * deg_to_rad - origin_lon_rad
     if theta > math.pi:
         theta -= 2.0 * math.pi
     if theta < -math.pi:
         theta += 2.0 * math.pi
     theta *= sn
 
-    x = ra * math.sin(theta) + XO
-    y = ro - ra * math.cos(theta) + YO
-
+    x = ra * math.sin(theta) + origin_x
+    y = ro - ra * math.cos(theta) + origin_y
     return int(x + 0.5), int(y + 0.5)
 
 
-def _geocode_with_kakao(address: str) -> Optional[Tuple[float, float]]:
-    """
-    카카오 로컬 API로 주소 → (lat, lon) 변환.
-    - .env에 KAKAO_REST_API_KEY 필요.
-    """
+def _clean_address_text(address: str) -> str:
+    cleaned = (address or "").strip()
+    if not cleaned:
+        return ""
+
+    cleaned = re.sub(r"[\n\r\t]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = re.sub(r"^(저희\s*집은|우리\s*집은|집\s*주소는|집은)\s*", "", cleaned)
+    cleaned = re.sub(r"(으로\s*해줘|로\s*해줘|로\s*저장해줘|라고\s*기억해줘|로\s*기억해줘)$", "", cleaned)
+    cleaned = re.sub(r"(야|이야|입니다|이에요|예요|이요|요)[.!?\s]*$", "", cleaned)
+    cleaned = cleaned.strip(" ,")
+    return cleaned
+
+
+def _pick_best_address(doc: dict) -> str:
+    road = ((doc.get("road_address") or {}) if isinstance(doc.get("road_address"), dict) else {})
+    if road.get("address_name"):
+        return str(road["address_name"])
+    address_info = ((doc.get("address") or {}) if isinstance(doc.get("address"), dict) else {})
+    if address_info.get("address_name"):
+        return str(address_info["address_name"])
+    if doc.get("address_name"):
+        return str(doc["address_name"])
+    return ""
+
+
+def _geocode_with_kakao(address: str) -> Optional[tuple[str, float, float]]:
+    """카카오 로컬 API로 주소를 정규화하고 (주소명, 위도, 경도)를 반환한다."""
     if not KAKAO_REST_API_KEY:
         return None
 
@@ -100,33 +125,24 @@ def _geocode_with_kakao(address: str) -> Optional[Tuple[float, float]]:
     headers = {"Authorization": f"KakaoAK {KAKAO_REST_API_KEY}"}
     params = {"query": address}
     try:
-        resp = requests.get(url, headers=headers, params=params, timeout=5)
-        resp.raise_for_status()
-        data = resp.json()
+        response = requests.get(url, headers=headers, params=params, timeout=5)
+        response.raise_for_status()
+        data = response.json()
         docs = data.get("documents", [])
         if not docs:
             return None
         doc = docs[0]
-        x = float(doc["x"])  # lon
-        y = float(doc["y"])  # lat
-        return y, x
+        normalized_address = _pick_best_address(doc) or address
+        lon = float(doc["x"])
+        lat = float(doc["y"])
+        return normalized_address, lat, lon
     except Exception:
         return None
 
 
-def save_home_location(loc: HomeLocation) -> None:
+def save_home_location(location: HomeLocation) -> None:
     HOME_FILE.write_text(
-        json.dumps(
-            {
-                "address": loc.address,
-                "lat": loc.lat,
-                "lon": loc.lon,
-                "nx": loc.nx,
-                "ny": loc.ny,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
+        json.dumps(location.to_dict(), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
@@ -137,7 +153,7 @@ def load_home_location() -> Optional[HomeLocation]:
     try:
         data = json.loads(HOME_FILE.read_text(encoding="utf-8"))
         return HomeLocation(
-            address=data.get("address", ""),
+            address=str(data.get("address", "")).strip(),
             lat=float(data.get("lat", 0.0)),
             lon=float(data.get("lon", 0.0)),
             nx=int(data.get("nx", 0)),
@@ -147,42 +163,114 @@ def load_home_location() -> Optional[HomeLocation]:
         return None
 
 
-def set_home_from_address(address: str) -> str:
-    """
-    주소 문자열을 받아서:
-    - 카카오 지오코딩 → 위도/경도
-    - DFS 알고리즘 → nx, ny
-    - home_location.json에 저장
-    """
-    addr = address.strip()
-    if not addr:
-        return "집 주소를 제대로 이해하지 못했어요. '우리 집은 부천시 ○○동'처럼 말해 줄래요?"
+def resolve_address_to_location(address: str) -> Optional[HomeLocation]:
+    cleaned_address = _clean_address_text(address)
+    if not cleaned_address:
+        return None
 
-    geocoded = _geocode_with_kakao(addr)
+    geocoded = _geocode_with_kakao(cleaned_address)
     if not geocoded:
-        return "말씀해 주신 주소를 지도에서 못 찾겠어요. 조금 더 구체적으로 말해 줄래요?"
+        return None
 
-    lat, lon = geocoded
+    normalized_address, lat, lon = geocoded
     nx, ny = _latlon_to_xy(lat, lon)
-    loc = HomeLocation(address=addr, lat=lat, lon=lon, nx=nx, ny=ny)
-    save_home_location(loc)
-
-    return (
-        f"집 위치를 '{addr}'로 설정해 뒀어요. "
-        f"기상청 기준 격자는 nx={nx}, ny={ny}라서 앞으로 이 위치 날씨를 기준으로 안내해 줄게요."
+    return HomeLocation(
+        address=normalized_address,
+        lat=lat,
+        lon=lon,
+        nx=nx,
+        ny=ny,
     )
 
 
+def resolve_reference_location(
+    address: Optional[str] = None,
+    *,
+    use_saved_home: bool = True,
+) -> Optional[HomeLocation]:
+    if address and address.strip():
+        resolved = resolve_address_to_location(address)
+        if resolved:
+            return resolved
+
+    if use_saved_home:
+        saved = load_home_location()
+        if saved and saved.address:
+            return saved
+
+    fallback_address = (HOME_ADDRESS or "").strip()
+    if not fallback_address:
+        return None
+
+    fallback_nx = int(KMA_NX or 0)
+    fallback_ny = int(KMA_NY or 0)
+    return HomeLocation(
+        address=fallback_address,
+        lat=0.0,
+        lon=0.0,
+        nx=fallback_nx,
+        ny=fallback_ny,
+    )
+
+
+def set_home_from_address(address: str) -> str:
+    """주소를 집 기준 위치로 저장하고 결과 메시지를 반환한다."""
+    cleaned_address = _clean_address_text(address)
+    if not cleaned_address:
+        return "집 주소를 제대로 이해하지 못했어요. '우리 집은 부천시 ○○동'처럼 말해 줄래요?"
+
+    location = resolve_address_to_location(cleaned_address)
+    if not location:
+        return "말씀해 주신 주소를 지도에서 못 찾겠어요. 조금 더 구체적으로 말해 줄래요?"
+
+    save_home_location(location)
+    return (
+        f"집 위치를 '{location.address}'로 저장해 뒀어요. "
+        f"위도는 {location.lat:.5f}, 경도는 {location.lon:.5f}이고, "
+        f"기상청 격자는 nx={location.nx}, ny={location.ny}예요."
+    )
+
+
+def get_current_home_location() -> Optional[HomeLocation]:
+    return resolve_reference_location(None, use_saved_home=True)
+
+
 def get_current_home_address() -> str:
-    loc = load_home_location()
-    if loc and loc.address:
-        return loc.address
-    return HOME_ADDRESS
+    location = get_current_home_location()
+    if location and location.address:
+        return location.address
+    return (HOME_ADDRESS or "").strip()
 
 
 def get_current_grid() -> Optional[Tuple[int, int]]:
-    loc = load_home_location()
-    if not loc or not loc.nx or not loc.ny:
+    location = get_current_home_location()
+    if not location or not location.nx or not location.ny:
         return None
-    return loc.nx, loc.ny
+    return location.nx, location.ny
 
+
+def get_current_home_latlon() -> Optional[Tuple[float, float]]:
+    location = get_current_home_location()
+    if not location:
+        return None
+    if not location.lat and not location.lon:
+        return None
+    return location.lat, location.lon
+
+
+def describe_current_home_location() -> Optional[str]:
+    location = get_current_home_location()
+    if not location or not location.address:
+        return None
+    if location.lat or location.lon:
+        return (
+            f"지금 집 위치는 '{location.address}'이고, "
+            f"위도 {location.lat:.5f}, 경도 {location.lon:.5f}, "
+            f"기상청 격자 nx={location.nx}, ny={location.ny}예요."
+        )
+    if location.nx and location.ny:
+        return (
+            f"지금 집 위치는 '{location.address}'이고, "
+            f"기상청 격자 nx={location.nx}, ny={location.ny} 기준으로 쓰고 있어요."
+        )
+    return f"지금 집 위치는 '{location.address}'로 기억하고 있어요."

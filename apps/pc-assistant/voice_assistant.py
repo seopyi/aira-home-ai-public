@@ -1,4 +1,4 @@
-﻿"""
+"""
 Aria_home_ai - ARIA 음성 비서
 마이크 → Whisper API (STT) → GPT-4o-mini → 텍스트 출력 + 캘린더 연동
 
@@ -36,7 +36,6 @@ from time_utils import now_local
 from config import (
     CHANNELS,
     GPT_MODEL,
-    HOME_ADDRESS,
     INPUT_DEVICE,
     MAX_HISTORY_PAIRS,
     RECORD_SECONDS,
@@ -87,8 +86,8 @@ from route_calculator import (
     calculate_departure_time,
     parse_transport_hint,
 )
-from weather_client import get_weather_brief
-from home_location import set_home_from_address, get_current_home_address, get_current_grid
+from weather_client import get_weather_brief, get_weather_report
+from home_location import describe_current_home_location, get_current_home_address, set_home_from_address
 
 # FCM 푸시 (선택적 - firebase-admin 미설치 시 자동 비활성화)
 try:
@@ -1707,20 +1706,101 @@ def _handle_water_query(text: str) -> str:
     return f"오늘 물 {n}잔 기록돼 있어요."
 
 
+def _extract_weather_query_location(text: str) -> str | None:
+    compact = re.sub(r"\s+", " ", text).strip()
+    if not compact:
+        return None
+    if any(token in compact for token in ("우리 집", "우리집", "집 기준", "집 날씨", "우리 집 날씨", "우리집 날씨")):
+        return None
+
+    keyword_match = re.search(r"(날씨|기온)", compact)
+    if not keyword_match:
+        return None
+
+    candidate = compact[: keyword_match.start()].strip(" ,.?")
+    if not candidate:
+        return None
+
+    candidate = re.sub(r"\d+\s*(분|시간)\s*(뒤|후)", " ", candidate)
+    candidate = re.sub(r"(오늘|내일|모레|지금|현재|아침|오전|점심|오후|저녁|밤|새벽)", " ", candidate)
+    candidate = re.sub(r"\s+", " ", candidate).strip(" ,.?")
+    if candidate in {"", "날씨", "기온"}:
+        return None
+    return candidate
+
+
+def _hours_until_target(target_dt: datetime) -> int:
+    delta_seconds = (target_dt - now_local()).total_seconds()
+    if delta_seconds <= 0:
+        return 0
+    return max(1, int((delta_seconds + 3599) // 3600))
+
+
+def _guess_weather_target_hour(text: str) -> int | None:
+    if "새벽" in text:
+        return 6
+    if "아침" in text or "오전" in text:
+        return 9
+    if "점심" in text:
+        return 12
+    if "오후" in text:
+        return 15
+    if "저녁" in text:
+        return 19
+    if "밤" in text:
+        return 21
+    return None
+
+
+def _extract_weather_horizon_hours(text: str) -> int:
+    relative_hours = re.search(r"(\d+)\s*시간\s*(뒤|후)", text)
+    if relative_hours:
+        return max(1, int(relative_hours.group(1)))
+
+    relative_minutes = re.search(r"(\d+)\s*분\s*(뒤|후)", text)
+    if relative_minutes:
+        minutes = int(relative_minutes.group(1))
+        if minutes < 45:
+            return 0
+        return max(1, int((minutes + 59) // 60))
+
+    now = now_local()
+    target_hour = _guess_weather_target_hour(text)
+    day_offset = None
+    if "모레" in text:
+        day_offset = 2
+    elif "내일" in text:
+        day_offset = 1
+    elif "오늘" in text or target_hour is not None:
+        day_offset = 0
+
+    if day_offset is None:
+        return 0
+
+    if target_hour is None:
+        target_hour = 9 if day_offset > 0 else 0
+
+    target_dt = now.replace(hour=target_hour, minute=0, second=0, microsecond=0) + timedelta(days=day_offset)
+    if day_offset == 0 and target_dt <= now:
+        return 0
+    return _hours_until_target(target_dt)
+
+
 def _handle_weather_query(text: str) -> str:
-    """
-    '오늘/지금 날씨 알려줘' 같은 요청을 기상청 API 기반으로 처리.
-    - 기본 기준: 현재 저장된 집 위치(home_location.json) 또는 HOME_ADDRESS
-    """
-    addr = get_current_home_address()
-    brief = get_weather_brief(hours_ahead=5)
-    if not brief:
+    """현재 또는 가까운 미래 날씨를 집 위치나 임의 주소 기준으로 안내한다."""
+    address = _extract_weather_query_location(text)
+    hours_ahead = _extract_weather_horizon_hours(text)
+    report = get_weather_report(hours_ahead=hours_ahead, address=address)
+    address_label = address or get_current_home_address()
+    if not report:
         return (
-            f"{addr} 기준으로 날씨 정보를 가져오지 못했어요. "
+            f"{address_label} 기준으로 날씨 정보를 가져오지 못했어요. "
             "잠시 후에 다시 한 번만 물어봐 줄래요?"
         )
 
-    return f"지금은 {addr} 기준으로 봤을 때, {brief}"
+    resolved_address = str(report.get("address") or address_label)
+    summary = str(report.get("summary") or "").strip()
+    return f"{resolved_address} 기준으로 {summary}"
 
 
 def _handle_set_home_location(text: str) -> str:
@@ -1730,29 +1810,22 @@ def _handle_set_home_location(text: str) -> str:
 
     전체 문장에서 주소 부분을 추출해서 set_home_from_address로 넘긴다.
     """
-    # "우리 집은", "집은", "집 주소는" 등 패턴 이후를 주소로 간주
     m = re.search(r"(우리\s*집은|집\s*주소는|집은)\s*(.+)", text)
     if m:
         addr = m.group(2)
     else:
-        # 패턴이 안 맞으면 전체 문장에서 '집은' 이후를 대략적으로 잘라서 사용
         parts = re.split(r"집은", text, maxsplit=1)
         addr = parts[1] if len(parts) == 2 else text
 
-    # 1차: '현재/지금/오늘/날씨' 같은 키워드 이전까지만 주소로 사용
-    # 예: "서울시야 현재 날씨는 어때?" -> "서울시야"
     addr = addr.strip()
-    splitter = re.search(r"(현재|지금|오늘|날씨)", addr)
+    splitter = re.search(r"(현재|지금|오늘|내일|모레|날씨|기온)", addr)
     if splitter:
         addr = addr[: splitter.start()].strip()
 
-    # 2차: 문장 중간의 '야 ' / '이야 ' 뒤는 잘라낸다
-    # 예: "서울시야 오늘 날씨는" -> "서울시"
     m_end = re.search(r"(야|이야)\s", addr)
     if m_end:
         addr = addr[: m_end.start()].strip()
 
-    # 3차: 끝에 붙는 조사/어미(야, 이야, 입니다 등) 대략 제거
     addr = re.sub(r"(야|이야|입니다|에요|예요)[.!?]*$", "", addr).strip()
 
     if not addr:
@@ -1760,43 +1833,25 @@ def _handle_set_home_location(text: str) -> str:
 
     msg = set_home_from_address(addr)
 
-    # 한 문장 안에서 날씨까지 같이 물어본 경우:
-    # 예: "우리집은 서울시야, 현재 날씨는 어때?"
-    if "날씨" in text:
-        brief = get_weather_brief(hours_ahead=5)
-        if brief:
-            # 새로 저장된 주소 기준으로 날씨 안내
-            addr_now = get_current_home_address()
-            msg += f" 그리고 지금은 {addr_now} 기준으로 봤을 때, {brief}"
+    if "날씨" in text or "기온" in text:
+        weather_hours = _extract_weather_horizon_hours(text)
+        report = get_weather_report(hours_ahead=weather_hours)
+        if report and report.get("summary"):
+            msg += f" 그리고 {report['address']} 기준으로 {report['summary']}"
 
     return msg
 
 
 def _handle_home_location_query(text: str) -> str:
-    """
-    "지금 우리집이 어디라고?", "집이 어디야?", "집 주소 뭐였지?" 같은 질문에
-    현재 저장된 집 주소(및 격자 좌표)를 알려주는 핸들러.
-    """
-    addr = get_current_home_address()
-    grid = get_current_grid()
-
-    if not addr:
-        return (
-            "아직 집 주소를 제대로 저장해 두지 않았어요. "
-            "'우리 집은 경기도 부천시 ○○동이야'처럼 한 번만 알려줄래요?"
-        )
-
-    if grid:
-        nx, ny = grid
-        return (
-            f"지금은 집 위치를 '{addr}'로 기억하고 있고, "
-            f"기상청 격자 좌표는 nx={nx}, ny={ny}로 저장해 뒀어요."
-        )
-
+    """현재 저장된 집 주소와 좌표 정보를 알려준다."""
+    description = describe_current_home_location()
+    if description:
+        return description
     return (
-        f"지금은 집 위치를 '{addr}'로 기억하고 있어요. "
-        "격자 좌표는 아직 정확히 계산되지 않아서, 나중에 한 번 더 집 주소를 자세히 알려주면 다시 맞춰 볼게요."
+        "아직 집 주소를 제대로 저장해 두지 않았어요. "
+        "'우리 집은 경기도 부천시 ○○동이야'처럼 한 번만 알려주면 기억해 둘게요."
     )
+
 
 def _handle_transport_selection(text: str) -> str:
     """
@@ -1837,7 +1892,7 @@ def _handle_transport_selection(text: str) -> str:
     # 이동 시간 계산 (location이 있으면 힌트 파싱, 없으면 기본값)
     location = next_event.get("location") or ""
     route_times = get_route_times(
-        origin=HOME_ADDRESS,
+        origin=get_current_home_address(),
         destination=location,
         user_text=text,
     )
@@ -2259,7 +2314,7 @@ def _run_tool(name: str, args: dict, user_text: str = "") -> str:
             location = args.get("location")
             if location:
                 route_times = get_route_times(
-                    origin=HOME_ADDRESS,
+                    origin=get_current_home_address(),
                     destination=location,
                     user_text=user_text,
                 )

@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
@@ -11,7 +11,9 @@ from .runtime import runtime_snapshot, start_alarm_worker_if_enabled
 ensure_pc_assistant_on_path()
 
 from api_router import api_router  # noqa: E402
+from home_location import describe_current_home_location, get_current_home_location  # noqa: E402
 from time_utils import APP_TIMEZONE_NAME, now_iso  # noqa: E402
+from weather_client import get_weather_report  # noqa: E402
 
 
 @asynccontextmanager
@@ -23,7 +25,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(
     title="ARIA Server",
     description="Central ARIA backend running on the home server.",
-    version="0.2.0",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
@@ -64,6 +66,8 @@ def capabilities() -> dict[str, object]:
             "time-aware-planning",
             "background-alarm-runtime",
             "today-schedule-snapshot",
+            "weather-intelligence",
+            "home-location-memory",
         ],
         "client_owned": [
             "wake-word-detection",
@@ -105,3 +109,26 @@ def server_runtime() -> dict[str, object]:
 @app.get("/server/agenda/today")
 def server_agenda_today(user_id: str = "default") -> dict[str, object]:
     return build_today_schedule_snapshot(user_id=user_id)
+
+
+@app.get("/server/location/home")
+def server_home_location() -> dict[str, object]:
+    location = get_current_home_location()
+    return {
+        "ok": bool(location),
+        "checked_at": now_iso(),
+        "description": describe_current_home_location(),
+        "location": location.to_dict() if location else None,
+    }
+
+
+@app.get("/server/weather")
+def server_weather(hours_ahead: int = 0, address: str | None = None) -> dict[str, object]:
+    report = get_weather_report(hours_ahead=hours_ahead, address=address)
+    return {
+        "ok": bool(report),
+        "checked_at": now_iso(),
+        "requested_address": address,
+        "requested_hours_ahead": hours_ahead,
+        "report": report,
+    }
