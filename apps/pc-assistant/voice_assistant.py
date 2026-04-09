@@ -77,6 +77,7 @@ from db.calendar import (
     get_today_weight_logs,
     list_events,
     list_tasks,
+    list_pending_alarms,
 )
 from wake_planner import recommend_wake_time, generate_wake_message
 from day_planner import is_day_plan, plan_from_text
@@ -1197,6 +1198,146 @@ def _handle_today_events(text: str) -> str:
     return _format_events_for_speech(events, base)
 
 
+def _safe_iso_parse(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except Exception:
+        return None
+
+
+def _count_event_conflicts(events: list[dict]) -> int:
+    ordered = sorted(events, key=lambda event: event.get("start_at") or "")
+    count = 0
+    for index, current in enumerate(ordered[:-1]):
+        current_end = _safe_iso_parse(current.get("end_at"))
+        if not current_end:
+            continue
+        for other in ordered[index + 1 :]:
+            other_start = _safe_iso_parse(other.get("start_at"))
+            if not other_start:
+                continue
+            if other_start >= current_end:
+                break
+            count += 1
+    return count
+
+
+def _build_local_today_briefing_snapshot() -> dict[str, object]:
+    now = now_local()
+    today_start = now.strftime("%Y-%m-%d") + "T00:00:00"
+    today_end = now.strftime("%Y-%m-%d") + "T23:59:59"
+    events = list_events(start_date=today_start, end_date=today_end)
+    tasks = list_tasks(include_completed=False)
+    alarms = list_pending_alarms(now_iso=now.isoformat(timespec="seconds"), user_id="default")
+
+    future_events = []
+    for event in events:
+        start_dt = _safe_iso_parse(event.get("start_at"))
+        if start_dt and start_dt >= now:
+            future_events.append(event)
+
+    next_event = future_events[0] if future_events else None
+    next_alarm = alarms[0] if alarms else None
+    due_today_count = 0
+    overdue_task_count = 0
+    for task in tasks:
+        due_dt = _safe_iso_parse(task.get("due_at"))
+        if not due_dt:
+            continue
+        if due_dt.date() == now.date():
+            due_today_count += 1
+        elif due_dt < now:
+            overdue_task_count += 1
+
+    next_event_weather = None
+    if next_event and next_event.get("location"):
+        next_event_weather = get_weather_report(
+            hours_ahead=_hours_until_target(_safe_iso_parse(next_event.get("start_at"))),
+            address=str(next_event.get("location") or "").strip() or None,
+        )
+
+    return {
+        "next_event": next_event,
+        "next_alarm": next_alarm,
+        "due_today_count": due_today_count,
+        "overdue_task_count": overdue_task_count,
+        "conflict_count": _count_event_conflicts(events),
+        "weather_now": get_weather_report(hours_ahead=0),
+        "next_event_weather": next_event_weather,
+    }
+
+
+def _format_today_briefing_snapshot(snapshot: dict[str, object]) -> str:
+    parts: list[str] = []
+
+    weather_now = snapshot.get("weather_now") if isinstance(snapshot, dict) else None
+    if isinstance(weather_now, dict) and weather_now.get("summary"):
+        address = weather_now.get("address") or get_current_home_address()
+        parts.append(f"우선 {address} 기준 날씨는 {weather_now['summary']}")
+
+    next_event = snapshot.get("next_event") if isinstance(snapshot, dict) else None
+    if isinstance(next_event, dict) and next_event.get("start_at"):
+        start_dt = _safe_iso_parse(next_event.get("start_at"))
+        title = next_event.get("title") or "일정"
+        where = next_event.get("location") or ""
+        if start_dt:
+            event_part = f"가장 가까운 일정은 {_format_korean_time(start_dt)}에 '{title}'"
+        else:
+            event_part = f"가장 가까운 일정은 '{title}'"
+        if where:
+            event_part += f"이고 장소는 {where}예요"
+        else:
+            event_part += "예요"
+        next_event_weather = snapshot.get("next_event_weather")
+        if isinstance(next_event_weather, dict) and next_event_weather.get("summary"):
+            event_part += f". 그쪽 날씨는 {next_event_weather['summary']}"
+        parts.append(event_part)
+    else:
+        parts.append("오늘 남은 일정은 아직 없어요")
+
+    conflict_count = int(snapshot.get("conflict_count") or 0) if isinstance(snapshot, dict) else 0
+    if conflict_count > 0:
+        parts.append(f"겹치는 일정은 {conflict_count}건 있어서 한 번 정리하는 게 좋아 보여요")
+
+    overdue_task_count = int(snapshot.get("overdue_task_count") or 0) if isinstance(snapshot, dict) else 0
+    due_today_count = int(snapshot.get("due_today_count") or 0) if isinstance(snapshot, dict) else 0
+    if overdue_task_count > 0:
+        parts.append(f"마감이 지난 할 일은 {overdue_task_count}개 남아 있어요")
+    elif due_today_count > 0:
+        parts.append(f"오늘 안에 볼 할 일은 {due_today_count}개예요")
+
+    next_alarm = snapshot.get("next_alarm") if isinstance(snapshot, dict) else None
+    if isinstance(next_alarm, dict) and next_alarm.get("alarm_at"):
+        alarm_dt = _safe_iso_parse(next_alarm.get("alarm_at"))
+        if alarm_dt:
+            parts.append(f"가장 가까운 알람은 {_format_alarm_datetime(alarm_dt)}에 예정돼 있어요")
+
+    return " ".join(part.strip() for part in parts if part).strip()
+
+
+def _handle_today_briefing(text: str) -> str:
+    if USE_REMOTE_SERVER:
+        try:
+            remote_client = RemoteServerClient()
+            remote_payload = remote_client.briefing_today(user_id="default")
+            remote_briefing = str(remote_payload.get("briefing") or "").strip()
+            if remote_briefing:
+                return remote_briefing
+            snapshot = remote_payload.get("snapshot") or remote_client.agenda_today(user_id="default")
+            formatted = _format_today_briefing_snapshot(snapshot)
+            if formatted:
+                return formatted
+        except Exception:
+            logger.debug("Remote agenda briefing unavailable", exc_info=True)
+
+    formatted = _format_today_briefing_snapshot(_build_local_today_briefing_snapshot())
+    if formatted:
+        return formatted
+    return "오늘 브리핑을 만들 정보가 아직 부족해요. 일정이나 할 일을 조금 더 알려주시면 바로 정리해 드릴게요."
+
+
 def _handle_task_list(text: str) -> str:
     tasks = list_tasks(include_completed=False)
     return format_tasks_for_gpt(tasks)
@@ -2243,6 +2384,11 @@ RULES = [
         "name": "water_query",
         "pattern": r"(오늘\s*)?물\s*(몇\s*잔|얼마나)\s*(마셨어|드셨어)",
         "handler": _handle_water_query,
+    },
+    {
+        "name": "today_briefing",
+        "pattern": r"(오늘|지금|아침).*(브리핑|체크)|브리핑.*(오늘|일정|알람|할일)",
+        "handler": _handle_today_briefing,
     },
     {
         "name": "today_events_simple",

@@ -63,6 +63,27 @@ def _hours_until(target_dt: datetime | None, *, base_dt: datetime) -> int:
     return max(1, int((delta_seconds + 3599) // 3600))
 
 
+def _format_korean_time(dt: datetime) -> str:
+    hour = dt.hour
+    minute = dt.minute
+    ampm = "오전" if hour < 12 else "오후"
+    hour12 = hour % 12 or 12
+    if minute == 0:
+        return f"{ampm} {hour12}시"
+    return f"{ampm} {hour12}시 {minute}분"
+
+
+def _format_alarm_datetime(dt: datetime, base_dt: datetime) -> str:
+    day_diff = (dt.date() - base_dt.date()).days
+    if day_diff == 0:
+        return _format_korean_time(dt)
+    if day_diff == 1:
+        return f"내일 {_format_korean_time(dt)}"
+    if day_diff == 2:
+        return f"모레 {_format_korean_time(dt)}"
+    return f"{dt.month}월 {dt.day}일 {_format_korean_time(dt)}"
+
+
 def build_today_schedule_snapshot(user_id: str = "default") -> dict[str, Any]:
     now = now_local()
     today_start = now.strftime("%Y-%m-%dT00:00:00")
@@ -125,3 +146,57 @@ def build_today_schedule_snapshot(user_id: str = "default") -> dict[str, Any]:
         "pending_alarms": alarms,
         "sleep_stats": sleep_stats,
     }
+
+
+def format_today_briefing(snapshot: dict[str, Any]) -> str:
+    now = now_local()
+    parts: list[str] = []
+
+    weather_now = snapshot.get("weather_now") if isinstance(snapshot, dict) else None
+    if isinstance(weather_now, dict) and weather_now.get("summary"):
+        address = weather_now.get("address") or "집"
+        parts.append(f"우선 {address} 기준 날씨는 {weather_now['summary']}")
+
+    next_event = snapshot.get("next_event") if isinstance(snapshot, dict) else None
+    if isinstance(next_event, dict) and next_event.get("start_at"):
+        start_dt = _safe_parse_iso(next_event.get("start_at"))
+        title = next_event.get("title") or "일정"
+        where = next_event.get("location") or ""
+        if start_dt:
+            event_part = f"가장 가까운 일정은 {_format_korean_time(start_dt)}에 '{title}'"
+        else:
+            event_part = f"가장 가까운 일정은 '{title}'"
+        if where:
+            event_part += f"이고 장소는 {where}예요"
+        else:
+            event_part += "예요"
+        next_event_weather = snapshot.get("next_event_weather")
+        if isinstance(next_event_weather, dict) and next_event_weather.get("summary"):
+            event_part += f". 그쪽 날씨는 {next_event_weather['summary']}"
+        parts.append(event_part)
+    else:
+        parts.append("오늘 남은 일정은 아직 없어요")
+
+    conflict_count = int(snapshot.get("conflict_count") or 0) if isinstance(snapshot, dict) else 0
+    if conflict_count > 0:
+        parts.append(f"겹치는 일정은 {conflict_count}건 있어서 한 번 정리하는 게 좋아 보여요")
+
+    overdue_task_count = int(snapshot.get("overdue_task_count") or 0) if isinstance(snapshot, dict) else 0
+    due_today_count = int(snapshot.get("due_today_count") or 0) if isinstance(snapshot, dict) else 0
+    if overdue_task_count > 0:
+        parts.append(f"마감이 지난 할 일은 {overdue_task_count}개 남아 있어요")
+    elif due_today_count > 0:
+        parts.append(f"오늘 안에 볼 할 일은 {due_today_count}개예요")
+
+    next_alarm = snapshot.get("next_alarm") if isinstance(snapshot, dict) else None
+    if isinstance(next_alarm, dict) and next_alarm.get("alarm_at"):
+        alarm_dt = _safe_parse_iso(next_alarm.get("alarm_at"))
+        if alarm_dt:
+            parts.append(f"가장 가까운 알람은 {_format_alarm_datetime(alarm_dt, now)}에 예정돼 있어요")
+
+    return " ".join(part.strip() for part in parts if part).strip()
+
+
+def build_today_briefing_text(user_id: str = "default") -> str:
+    snapshot = build_today_schedule_snapshot(user_id=user_id)
+    return format_today_briefing(snapshot)

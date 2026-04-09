@@ -38,6 +38,9 @@ class RemoteServerClient:
     def home_location(self) -> dict[str, Any]:
         return self._request("/server/location/home")
 
+    def briefing_today(self, user_id: str = "default") -> dict[str, Any]:
+        return self._request("/server/briefing/today", params={"user_id": user_id})
+
     def weather(self, hours_ahead: int = 0, address: str | None = None) -> dict[str, Any]:
         params: dict[str, Any] = {"hours_ahead": hours_ahead}
         if address:

@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from .agenda_service import build_today_schedule_snapshot
+from .agenda_service import build_today_briefing_text, build_today_schedule_snapshot
 from .bootstrap import ensure_pc_assistant_on_path
 from .runtime import runtime_snapshot, start_alarm_worker_if_enabled
 
@@ -131,4 +131,14 @@ def server_weather(hours_ahead: int = 0, address: str | None = None) -> dict[str
         "requested_address": address,
         "requested_hours_ahead": hours_ahead,
         "report": report,
+    }
+
+
+@app.get("/server/briefing/today")
+def server_today_briefing(user_id: str = "default") -> dict[str, object]:
+    return {
+        "ok": True,
+        "checked_at": now_iso(),
+        "briefing": build_today_briefing_text(user_id=user_id),
+        "snapshot": build_today_schedule_snapshot(user_id=user_id),
     }
