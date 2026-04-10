@@ -42,6 +42,12 @@ class RemoteServerClient:
     def capabilities(self) -> dict[str, Any]:
         return self._request("/capabilities")
 
+    def topology(self) -> dict[str, Any]:
+        return self._request("/topology")
+
+    def runtime(self) -> dict[str, Any]:
+        return self._request("/server/runtime")
+
     def assistant_respond(
         self,
         user_text: str,
@@ -96,8 +102,23 @@ class RemoteServerClient:
             params["address"] = address
         return self._request("/server/weather", params=params)
 
+    def backups(self, limit: int = 20) -> dict[str, Any]:
+        return self._request("/server/maintenance/backups", params={"limit": limit})
+
+    def backup_now(self, tag: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] | None = None
+        if tag is not None:
+            body = {"tag": tag}
+        return self._request("/server/maintenance/backup", method="POST", body=body)
+
     def safe_health(self) -> dict[str, Any] | None:
         try:
             return self.health()
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+            return None
+
+    def safe_runtime(self) -> dict[str, Any] | None:
+        try:
+            return self.runtime()
         except (HTTPError, URLError, TimeoutError, OSError, ValueError):
             return None

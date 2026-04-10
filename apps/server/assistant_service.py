@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import os
 import re
@@ -16,6 +16,8 @@ from .planning_service import (
     build_today_intelligence,
     ensure_proactive_alarms,
 )
+from .runtime import runtime_snapshot
+from .sqlite_backup import backup_runtime_config, create_backup, list_backups
 
 ensure_pc_assistant_on_path()
 
@@ -137,9 +139,84 @@ def _extract_weather_horizon_hours(text: str) -> int:
     return _hours_until_target(target_dt)
 
 
+def _format_timestamp_label(value: str | None) -> str:
+    if not value:
+        return "기록이 아직 없어요"
+    try:
+        dt = datetime.fromisoformat(value)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return value
+
+
 def _handle_now_time(_: str, user_id: str) -> tuple[str, bool]:
     now = now_local()
     return f"지금은 {_format_korean_time(now)}예요.", False
+
+
+def _handle_server_runtime_status(_: str, user_id: str) -> tuple[str, bool]:
+    snapshot = runtime_snapshot()
+    backup = backup_runtime_config()
+
+    alarm_enabled = bool(snapshot.get("alarm_worker_enabled"))
+    alarm_alive = bool(snapshot.get("alarm_worker_alive"))
+    proactive_alive = bool(snapshot.get("proactive_scheduler_alive"))
+    watchdog_alive = bool(snapshot.get("watchdog_alive"))
+    bridge_configured = bool(snapshot.get("tts_bridge_configured"))
+
+    if alarm_enabled:
+        alarm_message = "알람 워커가 켜져 있고 정상 동작 중이에요." if alarm_alive else "알람 워커는 켜져 있는데 지금 살아 있지 않아요."
+    else:
+        alarm_message = "알람 워커는 현재 꺼져 있어요."
+
+    proactive_message = "프로액티브 스케줄러도 정상 동작 중이에요." if proactive_alive else "프로액티브 스케줄러가 지금 멈춰 있어 보여요."
+    watchdog_message = "watchdog도 살아 있어서 백그라운드 복구를 보고 있어요." if watchdog_alive else "watchdog가 꺼져 있거나 멈춰 있어 보여요."
+    bridge_message = "맥 미니 TTS 브리지 연결도 설정돼 있어요." if bridge_configured else "TTS 브리지는 아직 설정되지 않았어요."
+    backup_message = f"백업 엔진은 {backup.get('engine')} 기준이고, 주기는 {int(backup.get('interval_sec') or 0)}초예요."
+
+    return " ".join([alarm_message, proactive_message, watchdog_message, bridge_message, backup_message]), False
+
+
+def _handle_backup_status(_: str, user_id: str) -> tuple[str, bool]:
+    config = backup_runtime_config()
+    backups = list_backups(limit=3)
+    engine = str(config.get("engine") or "sqlite")
+    if engine != "sqlite":
+        return "지금은 PostgreSQL 모드라 SQLite 백업 헬퍼는 비활성 상태예요.", False
+    if not backups:
+        interval = int(config.get("interval_sec") or 0)
+        return f"아직 만들어진 백업 파일은 없어요. 현재 자동 백업 주기는 {interval}초로 잡혀 있어요.", False
+
+    latest = backups[0]
+    modified_at = _format_timestamp_label(str(latest.get("modified_at") or ""))
+    size_bytes = int(latest.get("size_bytes") or 0)
+    keep_days = int(config.get("keep_days") or 0)
+    return (
+        f"가장 최근 백업은 {modified_at}에 만들어졌고 파일 크기는 {size_bytes:,}바이트예요. "
+        f"지금은 최근 {len(backups)}개를 보고 있고, 보관 기간은 {keep_days}일로 설정돼 있어요."
+    ), False
+
+
+def _handle_backup_now(_: str, user_id: str) -> tuple[str, bool]:
+    result = create_backup(tag="manual")
+    if not result.get("ok"):
+        message = str(result.get("message") or result.get("reason") or "백업을 만들지 못했어요.")
+        return f"지금 수동 백업을 돌려봤는데 {message}", False
+
+    backup_name = str(result.get("backup_name") or "백업 파일")
+    size_bytes = int(result.get("size_bytes") or 0)
+    return f"지금 수동 백업을 만들었어요. 파일 이름은 {backup_name}이고 크기는 {size_bytes:,}바이트예요.", False
+
+
+def _handle_proactive_sync_command(_: str, user_id: str) -> tuple[str, bool]:
+    result = ensure_proactive_alarms(user_id=user_id)
+    created_count = int(result.get("created_count") or 0)
+    signals = result.get("signals") or []
+    if created_count:
+        return f"프로액티브 신호를 다시 맞췄고 알람 {created_count}개를 새로 준비해 뒀어요.", False
+    if signals:
+        return "지금 신호는 잡히지만 새로 만들 알람은 없었어요. 이미 필요한 알람이 들어가 있는 상태예요.", False
+    return "지금은 새로 맞출 프로액티브 신호가 없었어요. 오늘 흐름은 비교적 안정적이에요.", False
 
 
 def _handle_today_briefing(_: str, user_id: str) -> tuple[str, bool]:
@@ -164,33 +241,32 @@ def _handle_weather_query(text: str, user_id: str) -> tuple[str, bool]:
     report = get_weather_report(hours_ahead=hours_ahead, address=address)
     address_label = address or get_current_home_address()
     if not report:
-        return (
-            f"{address_label} 기준으로 날씨 정보를 가져오지 못했어요. 잠시 후에 다시 한 번만 물어봐 줄래요?",
-            False,
-        )
+        return f"{address_label} 기준으로 날씨 정보를 가져오지 못했어요. 잠시 후에 다시 한 번 물어봐 줄래요?", False
     resolved_address = str(report.get("address") or address_label)
     summary = str(report.get("summary") or "").strip()
     return f"{resolved_address} 기준으로 {summary}", False
 
 
-def _handle_set_home_location(text: str, user_id: str) -> tuple[str, bool]:
-    m = re.search(r"(우리\s*집은|집\s*주소는|집은)\s*(.+)", text)
-    if m:
-        addr = m.group(2)
-    else:
-        parts = re.split(r"집은", text, maxsplit=1)
-        addr = parts[1] if len(parts) == 2 else text
-
-    addr = addr.strip()
+def _clean_home_address(raw: str) -> str:
+    addr = raw.strip()
     splitter = re.search(r"(현재|지금|오늘|내일|모레|날씨|기온)", addr)
     if splitter:
         addr = addr[: splitter.start()].strip()
-    m_end = re.search(r"(야|이야)\s", addr)
-    if m_end:
-        addr = addr[: m_end.start()].strip()
-    addr = re.sub(r"(야|이야|입니다|에요|예요)[.!?]*$", "", addr).strip()
+    addr = re.sub(r"(이야|이고|입니다|이에요|예요|야)[.!?]*$", "", addr).strip()
+    return addr
+
+
+def _handle_set_home_location(text: str, user_id: str) -> tuple[str, bool]:
+    match = re.search(r"(?:우리\s*집은|집\s*주소는|집은)\s*(.+)", text)
+    if match:
+        addr = match.group(1)
+    else:
+        parts = re.split(r"집", text, maxsplit=1)
+        addr = parts[1] if len(parts) == 2 else text
+
+    addr = _clean_home_address(addr)
     if not addr:
-        return "집 위치를 잘 못 알아들었어요. '우리 집은 부천시 ○○동이야'처럼 말해 줄래요?", False
+        return "집 위치를 잘 못 알아들었어요. '우리 집은 부천시 상동이야'처럼 말해 주면 저장할게요.", False
 
     msg = set_home_from_address(addr)
     if "날씨" in text or "기온" in text:
@@ -205,13 +281,13 @@ def _handle_home_location_query(_: str, user_id: str) -> tuple[str, bool]:
     description = describe_current_home_location()
     if description:
         return description, False
-    return "아직 집 주소를 제대로 저장해 두지 않았어요. '우리 집은 경기도 부천시 ○○동이야'처럼 한 번만 알려주면 기억해 둘게요.", False
+    return "아직 집 주소를 서버에 저장하지 않았어요. '우리 집은 경기 부천시 상동이야'처럼 한 번만 알려주면 기억해 둘게요.", False
 
 
 def _handle_transport_selection(text: str, user_id: str) -> tuple[str, bool]:
     transport = parse_transport_hint(text)
     if not transport:
-        return "어떤 교통수단으로 가실 건가요? 도보, 차, 대중교통 중에 말씀해 주세요.", False
+        return "어떤 교통수단으로 갈지 도보, 차, 대중교통 중에서 말해 주세요.", False
 
     now = now_local()
     today_str = now.strftime("%Y-%m-%d")
@@ -219,7 +295,7 @@ def _handle_transport_selection(text: str, user_id: str) -> tuple[str, bool]:
     end = f"{today_str}T23:59:59"
     events = list_events(user_id=user_id, start_date=start, end_date=end)
     if not events:
-        return "오늘 남은 일정이 없어서 출발 시간 추천이 어렵네요.", False
+        return "오늘 남은 일정이 없어서 출발 시간 추천은 어렵네요.", False
 
     next_event = None
     next_start_dt: datetime | None = None
@@ -232,14 +308,14 @@ def _handle_transport_selection(text: str, user_id: str) -> tuple[str, bool]:
             next_event = event
 
     if not next_event or not next_start_dt:
-        return "오늘 남은 일정이 없어서 출발 시간 추천이 어렵네요.", False
+        return "오늘 남은 일정이 없어서 출발 시간 추천은 어렵네요.", False
 
     location = next_event.get("location") or ""
     route_times = get_route_times(origin=get_current_home_address(), destination=location, user_text=text)
     commute_min = int(route_times.get(transport) or 30)
     dep_iso, dep_korean = calculate_departure_time(next_event["start_at"], commute_minutes=commute_min, prep_minutes=10)
     if not dep_korean:
-        return "출발 시간을 계산하는 중 문제가 생겼어요.", False
+        return "출발 시간을 계산하는 중에 문제가 생겼어요.", False
 
     title = next_event.get("title") or "일정"
     event_time = _format_korean_time(next_start_dt)
@@ -247,7 +323,7 @@ def _handle_transport_selection(text: str, user_id: str) -> tuple[str, bool]:
     dep_dt = _safe_parse_iso(dep_iso)
     if dep_dt and dep_dt < now:
         return (
-            f"지금 시간 기준으로는 {dep_korean}에 출발해야 하는데, 이미 시간이 지나서 약간 늦을 수 있어요. 가능하면 빠르게 준비하시거나 일정 시간을 조정하는 것도 고려해 보세요.",
+            f"지금 시간 기준으로는 {dep_korean}에 출발해야 하는데 이미 그 시간이 지나 있어요. 가능하면 빠르게 준비하거나 일정 시간을 조금 조정하는 것도 고려해 보세요.",
             False,
         )
     return f"'{title}' 일정({event_time})까지 {transport_name}로 약 {commute_min}분 걸리니까, {dep_korean}쯤 출발하시면 여유 있을 것 같아요.", False
@@ -262,17 +338,17 @@ def _handle_condition_check(text: str, user_id: str) -> tuple[str, bool]:
     focus_hours = float(condition.get("focus_hours") or 0.0)
 
     sleep_hours_hint: float | None = None
-    m = re.search(r"(\d+(?:\.\d+)?)\s*시간", text)
-    if m:
+    match = re.search(r"(\d+(?:\.\d+)?)\s*시간", text)
+    if match:
         try:
-            sleep_hours_hint = float(m.group(1))
+            sleep_hours_hint = float(match.group(1))
         except Exception:
             sleep_hours_hint = None
 
     parts: list[str] = []
     if sleep_hours_hint is not None:
-        parts.append(f"어제 {sleep_hours_hint:.1f}시간 정도 주무신 거로 이해했어요.")
-    parts.append(f"지금 컨디션 흐름은 {score}점 정도로 {label} 쪽에 가깝고, 오늘 집중 일정은 약 {focus_hours:.1f}시간으로 보여요.")
+        parts.append(f"어제 {sleep_hours_hint:.1f}시간 정도 주무신 걸로 이해했어요.")
+    parts.append(f"지금 컨디션 흐름은 {score}점 정도로 {label} 쪽에 가깝고, 오늘 집중 가능 시간은 약 {focus_hours:.1f}시간으로 보여요.")
     guidance = str(load_guidance.get("message") or "").strip()
     if guidance:
         parts.append(guidance)
@@ -286,17 +362,17 @@ def _format_relative_alarm_label(amount: int, unit: str) -> str:
 
 
 def _handle_relative_alarm(text: str, user_id: str) -> tuple[str, bool]:
-    m = re.search(r"(\d+)\s*(분|시간)\s*(뒤|후|있다가|있다)", text)
-    if not m:
-        return "시간 표현을 한 번 더 말해 주세요. 예를 들면 30분 뒤에 알람 맞춰줘처럼 말씀하시면 돼요.", False
-    amount = int(m.group(1))
-    unit = m.group(2)
+    match = re.search(r"(\d+)\s*(분|시간)\s*(뒤|후|있다가|있다)", text)
+    if not match:
+        return "시간 표현을 다시 한 번만 말해 주세요. 예를 들면 30분 뒤에 알람 맞춰줘처럼 말하시면 돼요.", False
+    amount = int(match.group(1))
+    unit = match.group(2)
     if amount <= 0:
-        return "0분보다는 조금 뒤로 잡아야 해서요. 1분 이상으로 말씀해 주세요.", False
+        return "0분보다는 조금 뒤로 잡아야 해서요. 1분 이상으로 말해 주세요.", False
     if unit == "분" and amount > 24 * 60:
-        return "분 단위가 너무 길어서요. 그 정도면 시간이나 날짜로 말씀해 주시면 더 정확하게 잡아드릴 수 있어요.", False
+        return "분 단위가 너무 길어요. 그 정도면 시간이나 날짜로 말해 주시면 더 정확하게 잡아드릴 수 있어요.", False
     if unit == "시간" and amount > 24 * 14:
-        return "시간 단위가 너무 길어서요. 날짜나 구체적인 시각으로 말씀해 주시면 더 정확하게 잡아드릴게요.", False
+        return "시간 단위가 너무 길어요. 날짜와 구체적인 시각으로 말해 주시면 더 정확하게 잡아드릴게요.", False
 
     delta = timedelta(minutes=amount) if unit == "분" else timedelta(hours=amount)
     now = now_local()
@@ -318,16 +394,16 @@ def _handle_wake_recommend(text: str, user_id: str) -> tuple[str, bool]:
         base = base + timedelta(days=1)
 
     commute_minutes = 30
-    m = re.search(r"(\d+)\s*분.*(걸려|거리|가는데)", text)
-    if m:
+    match = re.search(r"(\d+)\s*분\s*(걸려|거리|가는데)", text)
+    if match:
         try:
-            commute_minutes = int(m.group(1))
+            commute_minutes = int(match.group(1))
         except Exception:
             commute_minutes = 30
 
     wake_time, first_event = recommend_wake_time(base, commute_minutes=commute_minutes, prep_minutes=40, buffer_minutes=10)
     if not wake_time or not first_event:
-        return "그 날엔 아직 일정이 없어서 기상 시간 추천이 어렵네요. 일정 먼저 넣어 주시면 계산해 드릴게요.", False
+        return "그 날엔 아직 일정이 없어서 기상 시간을 추천하기는 어려워요. 일정을 먼저 넣어 주시면 계산해 드릴게요.", False
 
     add_alarm(user_id=user_id, trigger_at=wake_time.isoformat(timespec="seconds"), title="기상", alarm_type="wake_up")
 
@@ -336,16 +412,32 @@ def _handle_wake_recommend(text: str, user_id: str) -> tuple[str, bool]:
     prev_events = list_events(user_id=user_id, start_date=f"{prev_str}T00:00:00", end_date=f"{prev_str}T23:59:59")
     last_end = None
     for event in prev_events:
-        e_dt = _safe_parse_iso(event.get("end_at"))
-        if e_dt and ((last_end is None) or (e_dt > last_end)):
-            last_end = e_dt
+        end_dt = _safe_parse_iso(event.get("end_at"))
+        if end_dt and ((last_end is None) or (end_dt > last_end)):
+            last_end = end_dt
 
-    msg = generate_wake_message(wake_time, first_event, base) + " 그 시간에 깨워줄게요."
+    msg = generate_wake_message(wake_time, first_event, base) + " 그 시간에 깨워둘게요."
     if last_end is not None:
         sleep_hours = (wake_time - last_end).total_seconds() / 3600.0
         if sleep_hours < 5:
-            msg += f" 다만 이전 일정 기준으로 예상 수면 시간이 약 {sleep_hours:.1f}시간이라 조금 부족할 수 있어요. 가능하다면 조금 더 늦게 일어나거나, 오늘 일정을 줄이는 것도 고려해 보세요."
+            msg += f" 다만 이전 일정 기준으로 예상 수면 시간이 약 {sleep_hours:.1f}시간이라 조금 부족할 수 있어요. 가능하면 조금 더 일찍 눕거나 아침 일정을 가볍게 조정하는 것도 고려해 보세요."
     return msg, True
+
+
+def _parse_explicit_time(text: str) -> tuple[int | None, int, bool]:
+    is_pm = bool(re.search(r"(오후|저녁|밤)", text))
+    half_match = re.search(r"(\d{1,2})\s*시\s*반", text)
+    if half_match:
+        return int(half_match.group(1)), 30, is_pm
+
+    minute_match = re.search(r"(\d{1,2})\s*시\s*(\d{1,2})\s*분", text)
+    if minute_match:
+        return int(minute_match.group(1)), int(minute_match.group(2)), is_pm
+
+    hour_match = re.search(r"(\d{1,2})\s*시", text)
+    if hour_match:
+        return int(hour_match.group(1)), 0, is_pm
+    return None, 0, is_pm
 
 
 def _handle_wake_up_at_time(text: str, user_id: str) -> tuple[str, bool]:
@@ -355,30 +447,12 @@ def _handle_wake_up_at_time(text: str, user_id: str) -> tuple[str, bool]:
     elif "내일" in text:
         base = base + timedelta(days=1)
 
-    hour, minute = None, 0
-    is_pm = bool(re.search(r"(오후|저녁|밤)\s*(\d{1,2})\s*시|(\d{1,2})\s*시\s*(오후|저녁|밤)", text))
-    if "반" in text:
-        m = re.search(r"(\d{1,2})\s*시\s*반", text)
-        if m:
-            hour = int(m.group(1))
-            minute = 30
+    hour, minute, is_pm = _parse_explicit_time(text)
     if hour is None:
-        m = re.search(r"(\d{1,2})\s*시\s*(\d{1,2})?\s*분?", text)
-        if m:
-            hour = int(m.group(1))
-            minute = int(m.group(2)) if m.group(2) else 0
-        if hour is None:
-            m = re.search(r"깨워.*(\d{1,2})\s*시", text)
-            if m:
-                hour = int(m.group(1))
-                minute = 0
-    if hour is None:
-        return "몇 시에 깨울지 말해 줄래요? 예: 7시에 깨워줘, 오후 7시에 깨워줘, 내일 6시 30분에 깨워줘.", False
+        return "몇 시에 깨울지 말해 주세요. 예를 들면 오전 7시에 깨워줘, 내일 6시 반에 깨워줘처럼요.", False
 
     if is_pm and 1 <= hour <= 11:
         hour += 12
-    elif is_pm and hour == 12:
-        hour = 12
     elif not is_pm and hour == 12:
         hour = 0
 
@@ -390,13 +464,13 @@ def _handle_wake_up_at_time(text: str, user_id: str) -> tuple[str, bool]:
         wake_dt = wake_dt + timedelta(days=1)
 
     add_alarm(user_id=user_id, trigger_at=wake_dt.isoformat(timespec="seconds"), title="기상", alarm_type="wake_up")
-    return f"{_format_korean_time(wake_dt)}에 깨워줄게요.", True
+    return f"{_format_alarm_datetime(wake_dt)}에 깨워드릴게요.", True
 
 
 def _handle_day_plan(text: str, user_id: str) -> tuple[str, bool]:
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
-        return "서버에 OPENAI_API_KEY가 없어서 하루 계획을 아직 자동으로 짜지 못하고 있어요.", False
+        return "서버에 OPENAI_API_KEY가 없어서 하루 계획은 아직 자동으로 짜지 못하고 있어요.", False
     client = OpenAI(api_key=api_key)
     base_date = now_local()
     if "모레" in text:
@@ -408,6 +482,10 @@ def _handle_day_plan(text: str, user_id: str) -> tuple[str, bool]:
 
 def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] | None]:
     rules: list[tuple[str, str, Any, tuple[str, ...]]] = [
+        ("server_runtime_status", r"(서버|시스템|런타임).*(상태|헬스|health)|알람\s*워커.*상태|watchdog.*상태", _handle_server_runtime_status, ()),
+        ("backup_now", r"(지금|수동|바로)?\s*백업.*(해줘|실행|만들|저장)|백업\s*(돌려|해)", _handle_backup_now, ()),
+        ("backup_status", r"(최근|마지막).*(백업)|백업.*(상태|목록|최근|마지막)", _handle_backup_status, ()),
+        ("proactive_sync", r"(프로액티브|신호|알람|브리핑).*(동기화|재생성|다시\s*만들|다시\s*맞춰)|오늘\s*신호\s*다시", _handle_proactive_sync_command, ()),
         ("set_home_location", r"(우리\s*집은|집\s*주소는|집은)", _handle_set_home_location, ()),
         ("home_location_query", r"(우리\s*집.*어디|우리집이\s*어디|집이\s*어디|집\s*주소.*뭐였지|집\s*주소.*어디)", _handle_home_location_query, ()),
         ("today_briefing", r"(오늘|지금|아침).*(브리핑|체크)|브리핑.*(오늘|일정|알람|할일)", _handle_today_briefing, ()),
@@ -415,12 +493,12 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         ("sleep_briefing", r"(취침|자기\s*전|잘\s*시간|잠들기\s*전).*(브리핑|정리|체크)|내일.*(언제\s*자|몇\s*시.*자면)", _handle_sleep_briefing, ()),
         ("replan_day", r"(일정|할일|할\s*일|오늘).*(다시\s*짜|재조정|재정리|재배치)|겹치는\s*일정.*(정리|조정)|밀린\s*할\s*일.*(정리|배치)", _handle_replan, ()),
         ("now_time", r"(지금|현재).*(몇시|시간)|몇시야|몇 시야", _handle_now_time, ()),
-        ("weather_query", r"(오늘|지금).*(날씨|기온)|날씨(가|는|좀|어때|어떄| 어떠냐| 알려줘)|기온이", _handle_weather_query, ("우리집", "우리 집", "집은", "집 주소")),
+        ("weather_query", r"(오늘|지금|내일|모레).*(날씨|기온)|날씨(가|는|좀|어때|어떄| 어떠냐| 알려줘)|기온이", _handle_weather_query, ("우리집 위치",)),
         ("transport_selection", r"(차로|도보로|대중교통으로|지하철|버스).*(갈게|갈래|가|갈|타고)", _handle_transport_selection, ()),
-        ("condition_check", r"(너무\s*피곤|컨디션이\s*안좋|기운이\s*없|지쳤어|잠을\s*.*\s*시간|잠을\s*못잤)", _handle_condition_check, ()),
+        ("condition_check", r"(너무\s*피곤|컨디션이\s*안좋|기운이\s*없|지쳤어|잠을\s*못잤|잠을\s*\d+\s*시간)", _handle_condition_check, ()),
         ("relative_alarm", r"\d+\s*(분|시간)\s*(뒤|후|있다가|있다)", _handle_relative_alarm, ()),
         ("wake_up_at_time", r"(\d{1,2})\s*시(\s*\d{1,2}\s*분?|\s*반)?\s*(에)?\s*깨워|깨워.*(\d{1,2})\s*시", _handle_wake_up_at_time, ()),
-        ("wake_recommend", r"(오늘|내일).*(깨워|기상|알람)", _handle_wake_recommend, ()),
+        ("wake_recommend", r"(오늘|내일|모레).*(깨워|기상|알람)", _handle_wake_recommend, ()),
     ]
 
     for name, pattern, handler, excludes in rules:
