@@ -1,4 +1,4 @@
-﻿# Server Split
+# Server Split
 
 ## Why
 
@@ -68,3 +68,7 @@ ARIA의 무거운 연산과 상태 관리를 Mac mini 서버로 모아야
 3. 알람 워커를 서버 프로세스로 분리
 4. 모바일 앱이 같은 서버를 보도록 인증/사용자 모델 정리
 
+
+## Related Direction
+
+?? ???? ?? ????? ??? Mac mini + Windows ?? ??? `docs/DESKTOP_VOICE_CLIENT_STRATEGY.md`? ???? ???.

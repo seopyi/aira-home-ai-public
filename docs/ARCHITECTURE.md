@@ -1,4 +1,4 @@
-﻿# Architecture
+# Architecture
 
 ## Monorepo Layout
 
@@ -26,3 +26,8 @@
 - the mobile app acts as a client surface, not the main AI engine
 - Android and iOS share one mobile app codebase when possible
 - platform-specific assets stay under `apps/mobile/android` and `apps/mobile/ios`
+
+## Related Docs
+
+- `docs/SERVER_SPLIT.md`: ??? ????? ?? ??
+- `docs/DESKTOP_VOICE_CLIENT_STRATEGY.md`: ?? ?? ?????? ???? ?? ?? ??
