@@ -1246,6 +1246,206 @@ def get_gpt_response(
             })
 
 
+
+class _SentenceBuf:
+    _END = re.compile(r'(?<=[.!?])\s+')
+
+    def __init__(self) -> None:
+        self._buf = ''
+
+    def feed(self, chunk: str) -> list[str]:
+        self._buf += chunk
+        out: list[str] = []
+        while True:
+            m = self._END.search(self._buf)
+            if not m:
+                break
+            sentence = self._buf[:m.start() + 1].strip()
+            if sentence:
+                out.append(sentence)
+            self._buf = self._buf[m.end():]
+        return out
+
+    def flush(self) -> list[str]:
+        s = self._buf.strip()
+        self._buf = ''
+        return [s] if s else []
+
+
+def get_gpt_response_streaming(
+    client: OpenAI | None,
+    history: list[dict],
+    user_text: str,
+    session_id: str | None = None,
+    on_sentence=None,
+) -> tuple[str, list[dict]]:
+    """
+    GPT 응답을 스트리밍으로 받아 문장 단위로 on_sentence(sentence) 콜백 호출.
+    on_sentence가 False를 반환하면 즉시 중단.
+    remote/local/dayplan fast path는 on_sentence를 전체 답변으로 한 번 호출.
+    """
+    def _emit(text: str) -> bool:
+        if not on_sentence or not text.strip():
+            return True
+        result = on_sentence(text.strip())
+        return result is not False
+
+    trimmed_history = history[-(MAX_HISTORY_PAIRS * 2):]
+
+    if USE_REMOTE_SERVER:
+        try:
+            remote_payload = RemoteServerClient().assistant_respond(
+                user_text, user_id='default',
+                history=trimmed_history, session_id=session_id,
+            )
+            if remote_payload.get('handled'):
+                answer = str(remote_payload.get('answer') or '').strip()
+                if answer:
+                    answer = _enrich_response(answer, user_text)
+                    _emit(answer)
+                    new_history = trimmed_history + [
+                        {'role': 'user', 'content': user_text},
+                        {'role': 'assistant', 'content': answer},
+                    ]
+                    logger.info('Remote response (stream). user_text=%r', user_text)
+                    return answer, new_history
+        except Exception:
+            logger.debug('Remote assistant unavailable', exc_info=True)
+
+    if is_day_plan(user_text):
+        base_date = now_local()
+        if '모레' in user_text:
+            base_date += timedelta(days=2)
+        elif '내일' in user_text:
+            base_date += timedelta(days=1)
+        answer = (
+            plan_from_text(client, user_text, base_date=base_date) if client
+            else '서버 응답이 없고 API 키도 없어요.'
+        )
+        _emit(answer)
+        new_history = trimmed_history + [
+            {'role': 'user', 'content': user_text},
+            {'role': 'assistant', 'content': answer},
+        ]
+        return answer, new_history
+
+    local_answer = _local_fast_response(user_text)
+    if local_answer is not None:
+        local_answer = _enrich_response(local_answer, user_text)
+        _emit(local_answer)
+        new_history = trimmed_history + [
+            {'role': 'user', 'content': user_text},
+            {'role': 'assistant', 'content': local_answer},
+        ]
+        logger.info('Local response (stream). user_text=%r', user_text)
+        return local_answer, new_history
+
+    if client is None:
+        answer = '서버 응답이 닿지 않았고 API 키가 없어요.'
+        _emit(answer)
+        new_history = trimmed_history + [
+            {'role': 'user', 'content': user_text},
+            {'role': 'assistant', 'content': answer},
+        ]
+        return answer, new_history
+
+    profile_prompt = build_profile_prompt()
+    base_prompt = VOICE_SYSTEM_PROMPT + profile_prompt
+    system_content = base_prompt
+    if _needs_calendar_context(user_text):
+        system_content = f'{base_prompt}\n\n{_get_calendar_context()}'
+
+    messages = [{'role': 'system', 'content': system_content}]
+    messages.extend(trimmed_history)
+    messages.append({'role': 'user', 'content': user_text})
+
+    tools = _select_tools(user_text)
+    full_answer = ''
+
+    while True:
+        buf = _SentenceBuf()
+        tool_calls_acc: list[dict] = []
+        stopped_early = False
+
+        with client.chat.completions.create(
+            model=GPT_MODEL,
+            messages=messages,
+            tools=tools if tools else None,
+            tool_choice='auto' if tools else None,
+            max_tokens=150,
+            stream=True,
+        ) as stream:
+            for chunk in stream:
+                choice = chunk.choices[0] if chunk.choices else None
+                if not choice:
+                    continue
+                delta = choice.delta
+
+                if delta.content:
+                    for sentence in buf.feed(delta.content):
+                        full_answer += sentence + ' '
+                        if not _emit(sentence):
+                            stopped_early = True
+                            break
+                    if stopped_early:
+                        break
+
+                if delta.tool_calls:
+                    for tc_delta in delta.tool_calls:
+                        idx = tc_delta.index
+                        while len(tool_calls_acc) <= idx:
+                            tool_calls_acc.append(
+                                {'id': '', 'type': 'function',
+                                 'function': {'name': '', 'arguments': ''}}
+                            )
+                        if tc_delta.id:
+                            tool_calls_acc[idx]['id'] = tc_delta.id
+                        if tc_delta.function:
+                            if tc_delta.function.name:
+                                tool_calls_acc[idx]['function']['name'] += tc_delta.function.name
+                            if tc_delta.function.arguments:
+                                tool_calls_acc[idx]['function']['arguments'] += tc_delta.function.arguments
+
+        if not stopped_early:
+            for sentence in buf.flush():
+                full_answer += sentence + ' '
+                if not _emit(sentence):
+                    stopped_early = True
+                    break
+
+        if stopped_early or not tool_calls_acc:
+            break
+
+        tool_msg = {
+            'role': 'assistant', 'content': None,
+            'tool_calls': [
+                {'id': tc['id'], 'type': 'function',
+                 'function': {'name': tc['function']['name'],
+                              'arguments': tc['function']['arguments']}}
+                for tc in tool_calls_acc
+            ],
+        }
+        messages.append(tool_msg)
+        for tc in tool_calls_acc:
+            name = tc['function']['name']
+            try:
+                args = json.loads(tc['function']['arguments'])
+            except Exception:
+                args = {}
+            result = _run_tool(name, args, user_text=user_text)
+            logger.info('Tool (stream): %s args=%r result=%r', name, args, result)
+            messages.append({'role': 'tool', 'tool_call_id': tc['id'], 'content': result})
+
+    answer = full_answer.strip() or '(응답 없음)'
+    answer = _enrich_response(answer, user_text)
+    new_history = trimmed_history + [
+        {'role': 'user', 'content': user_text},
+        {'role': 'assistant', 'content': answer},
+    ]
+    logger.info('GPT streaming done. user_text=%r answer=%r', user_text, answer)
+    return answer, new_history
+
+
 def speak_tts(client: OpenAI | None, text: str, session_id: str | None = None) -> None:
     shared_speak_tts(client, text, session_id=session_id)
 
@@ -1475,23 +1675,37 @@ def main():
                     error_logger.exception("TTS error (noise response)")
             return
 
-        answer, history = get_gpt_response(client, history, normalized_text, session_id=session_id)
-        print(f"\n   ?쨼 AI ?묐떟:\n   {answer}\n")
+        _interrupted = [False]
+
+        def _on_sentence(sentence: str) -> bool:
+            if not TTS_ENABLED:
+                return True
+            try:
+                interrupted = _speak_tts_interruptible(sentence, session_id=session_id)
+                if interrupted:
+                    _interrupted[0] = True
+                    return False
+                return True
+            except Exception as tts_err:
+                print(f'   ⚠ TTS 실행 실패: {tts_err}')
+                error_logger.exception('TTS error')
+                return True
+
+        answer, history = get_gpt_response_streaming(
+            client, history, normalized_text,
+            session_id=session_id,
+            on_sentence=_on_sentence,
+        )
+        print(f'\n   🤖 AI 답변:\n   {answer}\n')
 
         try:
             save_turn(normalized_text, answer)
         except Exception:
             pass
 
-        if TTS_ENABLED:
-            try:
-                interrupted = _speak_tts_interruptible(answer, session_id=session_id)
-                if interrupted:
-                    print("   ?뚮━瑜??щŹ異췄?댁슂. ?댁뼱??留먰븯硫??붾줈 ?ㅼ쓣寃뚯슂.")
-                    _process_command()
-            except Exception as tts_err:
-                print(f"   ??TTS ?ъ깮 ?ㅽ뙣: {tts_err}")
-                error_logger.exception("TTS error")
+        if _interrupted[0]:
+            print('   목소리를 끊으셨군요. 말쓰하시면 바로 들을게요.')
+            _process_command()
 
     def _process_command(
         prefilled_text: str | None = None,
