@@ -1,4 +1,4 @@
-﻿"""
+"""
 AI Daily Manager - JARVIS 스타일 음성 비서
 마이크 → Whisper API (STT) → GPT-4o-mini → 텍스트 출력 + 캘린더 연동
 

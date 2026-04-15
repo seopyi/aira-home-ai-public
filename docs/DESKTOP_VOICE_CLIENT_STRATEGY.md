@@ -1,4 +1,4 @@
-﻿# Desktop Voice Client Strategy
+# Desktop Voice Client Strategy
 
 ## Why This Document Exists
 

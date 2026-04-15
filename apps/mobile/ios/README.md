@@ -1,2 +1,2 @@
-﻿# iOS platform assets
+# iOS platform assets
 

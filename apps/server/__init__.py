@@ -1,1 +1,1 @@
-﻿"""ARIA server app package."""
+"""ARIA server app package."""

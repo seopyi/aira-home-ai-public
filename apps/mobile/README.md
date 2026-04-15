@@ -1,4 +1,4 @@
-﻿# Mobile App
+# Mobile App
 
 이 폴더는 ARIA Home AI의 모바일 클라이언트 영역입니다.
 

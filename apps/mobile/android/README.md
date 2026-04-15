@@ -1,2 +1,2 @@
-﻿# Android platform assets
+# Android platform assets
 

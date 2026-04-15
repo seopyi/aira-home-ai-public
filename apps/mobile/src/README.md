@@ -1,2 +1,2 @@
-﻿# Shared mobile source
+# Shared mobile source
 
