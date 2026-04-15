@@ -74,3 +74,16 @@ def speak_tts(client: OpenAI | None, text: str, session_id: str | None = None) -
     data, samplerate = sf.read(io.BytesIO(audio_bytes), dtype="float32")
     sd.play(data, samplerate, device=OUTPUT_DEVICE)
     sd.wait()
+
+
+def deliver_alert(text: str, client=None, fcm_title: str = "ARIA") -> None:
+    """TTS + FCM 동시 발송 — proactive_alert / autonomous_triggers 공용."""
+    try:
+        speak_tts(client, text)
+    except Exception as exc:
+        logger.error("TTS alert failed: %s", exc)
+    try:
+        from fcm_sender import FCMSender
+        FCMSender().send_notification(title=fcm_title, body=text)
+    except Exception:
+        pass

@@ -18,6 +18,10 @@ import threading
 import time
 from datetime import datetime, timedelta
 
+from time_utils import now_local
+
+from tts_client import deliver_alert
+
 logger = logging.getLogger("proactive_alert")
 
 # 중요도 기준 (1~5 중 4 이상만 음성 알림)
@@ -113,22 +117,6 @@ def _build_alert_message(event: dict, minutes_before: int, camera_state: str | N
 
 # ── 알림 발송 ─────────────────────────────────────────────────────────────────
 
-def _deliver(text: str, client=None) -> None:
-    """TTS 또는 FCM으로 알림 발송"""
-    try:
-        from tts_client import speak_tts
-        speak_tts(client, text)
-    except Exception as exc:
-        logger.error("TTS alert failed: %s", exc)
-
-    # FCM 동시 발송 (폰에도 뜨도록)
-    try:
-        from fcm_sender import FCMSender
-        FCMSender().send_notification(title="ARIA 알림", body=text)
-    except Exception:
-        pass
-
-
 def _send_fcm_only(text: str) -> None:
     """카메라가 자리 비움 감지 시 FCM만 발송"""
     try:
@@ -145,7 +133,7 @@ def _get_important_upcoming(within_minutes: int = 35) -> list[dict]:
     """priority >= _MIN_PRIORITY 인 upcoming 일정 반환"""
     try:
         from db.calendar import list_events
-        now = datetime.now()
+        now = now_local()
         start = now.isoformat(timespec="seconds")
         end = (now + timedelta(minutes=within_minutes)).isoformat(timespec="seconds")
         events = list_events(start_date=start, end_date=end) or []
@@ -184,7 +172,7 @@ def run_loop(client=None, poll_interval: int = 60) -> None:
 
     while True:
         try:
-            now = datetime.now()
+            now = now_local()
 
             for minutes_before in _ALERT_MINUTES:
                 events = _get_important_upcoming(within_minutes=minutes_before + 2)
@@ -221,7 +209,7 @@ def run_loop(client=None, poll_interval: int = 60) -> None:
                     if camera_state == "away":
                         _send_fcm_only(msg)
                     else:
-                        _deliver(msg, client)
+                        deliver_alert(msg, client)
 
         except Exception as exc:
             logger.exception("Proactive alert loop error: %s", exc)
