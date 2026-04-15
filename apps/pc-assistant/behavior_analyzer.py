@@ -97,6 +97,7 @@ class BehaviorAnalyzer:
         away_alert_minutes: float = 60.0,
         sleep_confirm_seconds: float = 30.0,
         wake_confirm_seconds: float = 10.0,
+        posture_confirm_seconds: float = 20.0,
     ):
         if not _MP_AVAILABLE:
             raise ImportError(
@@ -120,6 +121,7 @@ class BehaviorAnalyzer:
         self._away_alert_sec = away_alert_minutes * 60
         self._sleep_confirm_sec = sleep_confirm_seconds
         self._wake_confirm_sec = wake_confirm_seconds
+        self._posture_confirm_sec = posture_confirm_seconds
 
         # 상태 추적
         self._current_state: BehaviorState = BehaviorState.UNKNOWN
@@ -132,6 +134,7 @@ class BehaviorAnalyzer:
         self._last_posture_alert: float = 0.0
         self._last_away_alert: float = 0.0
         self._posture_alert_cooldown: float = 300.0  # 5분마다 최대 1번
+        self._bad_posture_start: Optional[float] = None
 
         # 연속 미감지 카운트 (AWAY 판정용)
         self._no_detect_start: Optional[float] = None
@@ -455,12 +458,23 @@ class BehaviorAnalyzer:
         # 자세 나쁨
         if state in (BehaviorState.SITTING, BehaviorState.STANDING):
             if posture_score < self._posture_threshold:
-                if now - self._last_posture_alert >= self._posture_alert_cooldown:
+                if self._bad_posture_start is None:
+                    self._bad_posture_start = now
+                bad_posture_duration = now - self._bad_posture_start
+                if (
+                    bad_posture_duration >= self._posture_confirm_sec
+                    and now - self._last_posture_alert >= self._posture_alert_cooldown
+                ):
                     self._last_posture_alert = now
+                    self._bad_posture_start = now
                     try:
                         self.on_posture_bad(posture_score)
                     except Exception:
                         logger.exception("on_posture_bad 콜백 오류")
+            else:
+                self._bad_posture_start = None
+        else:
+            self._bad_posture_start = None
 
         # 오래 자리 비움
         if state == BehaviorState.AWAY and duration >= self._away_alert_sec:

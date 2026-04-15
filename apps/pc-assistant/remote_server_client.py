@@ -111,6 +111,9 @@ class RemoteServerClient:
             body = {"tag": tag}
         return self._request("/server/maintenance/backup", method="POST", body=body)
 
+    def diagnostics(self) -> dict[str, Any]:
+        return self._request("/server/maintenance/diagnostics")
+
     def safe_health(self) -> dict[str, Any] | None:
         try:
             return self.health()
@@ -120,5 +123,11 @@ class RemoteServerClient:
     def safe_runtime(self) -> dict[str, Any] | None:
         try:
             return self.runtime()
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+            return None
+
+    def safe_diagnostics(self) -> dict[str, Any] | None:
+        try:
+            return self.diagnostics()
         except (HTTPError, URLError, TimeoutError, OSError, ValueError):
             return None

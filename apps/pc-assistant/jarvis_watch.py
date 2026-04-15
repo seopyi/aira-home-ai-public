@@ -177,6 +177,135 @@ def get_today_brief() -> str:
         return ""
 
 
+def _parse_iso_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value))
+    except Exception:
+        return None
+
+
+def _format_time_for_voice(dt: datetime) -> str:
+    period = "오전" if dt.hour < 12 else "오후"
+    hour = dt.hour % 12 or 12
+    if dt.minute:
+        return f"{period} {hour}시 {dt.minute}분"
+    return f"{period} {hour}시"
+
+
+def get_today_brief() -> str:
+    """오늘 남은 일정과 할 일을 짧게 요약한다."""
+    try:
+        from db.calendar import list_events, list_tasks
+
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
+        events = list_events(
+            start_date=f"{today}T00:00:00",
+            end_date=f"{today}T23:59:59",
+        )
+        tasks = list_tasks(include_completed=False)
+
+        parts = []
+        remaining_events = [
+            event for event in events
+            if (_parse_iso_datetime(event.get("end_at")) or _parse_iso_datetime(event.get("start_at")) or now) >= now
+        ]
+        if remaining_events:
+            first_event = remaining_events[0]
+            start_at = _parse_iso_datetime(first_event.get("start_at"))
+            title = first_event.get("title") or "일정"
+            if start_at:
+                parts.append(f"오늘 남은 일정 중 가장 가까운 건 {_format_time_for_voice(start_at)} '{title}'이에요.")
+            else:
+                parts.append(f"오늘 남은 일정은 {len(remaining_events)}개 있어요.")
+        elif events:
+            parts.append("오늘 남은 일정은 없어요.")
+
+        if tasks:
+            top_titles = ", ".join(
+                f"'{task.get('title') or '할 일'}'"
+                for task in tasks[:2]
+            )
+            if top_titles:
+                parts.append(f"끝나지 않은 할 일은 {len(tasks)}개예요. 우선 {top_titles} 정도가 남아 있어요.")
+            else:
+                parts.append(f"끝나지 않은 할 일은 {len(tasks)}개예요.")
+
+        if not parts:
+            return "오늘은 급한 일정이 없어요."
+        return " ".join(parts)
+    except Exception as e:
+        logger.warning("오늘 요약 조회 실패: %s", e)
+        return ""
+
+
+def build_home_checkin_summary() -> str:
+    """귀가 직후 들려줄 짧은 체크인 멘트."""
+    try:
+        from db.calendar import list_events, list_tasks
+
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
+        events = list_events(
+            start_date=f"{today}T00:00:00",
+            end_date=f"{today}T23:59:59",
+        )
+        tasks = list_tasks(include_completed=False)
+
+        ongoing_event = None
+        upcoming_event = None
+        for event in events:
+            start_at = _parse_iso_datetime(event.get("start_at"))
+            end_at = _parse_iso_datetime(event.get("end_at")) or start_at
+            if not start_at:
+                continue
+            if end_at and start_at <= now <= end_at:
+                ongoing_event = event
+                break
+            if start_at > now:
+                upcoming_event = event
+                break
+
+        parts = []
+        if ongoing_event is not None:
+            title = ongoing_event.get("title") or "일정"
+            parts.append(f"지금은 '{title}' 일정 시간이에요.")
+        elif upcoming_event is not None:
+            start_at = _parse_iso_datetime(upcoming_event.get("start_at"))
+            title = upcoming_event.get("title") or "일정"
+            if start_at:
+                parts.append(f"다음 일정은 {_format_time_for_voice(start_at)} '{title}'이에요.")
+        else:
+            parts.append("지금 남은 일정은 없어요.")
+
+        overdue_tasks = []
+        due_today_tasks = []
+        for task in tasks:
+            due_at = _parse_iso_datetime(task.get("due_at"))
+            if due_at is None:
+                continue
+            if due_at < now:
+                overdue_tasks.append(task)
+            elif due_at.date() == now.date():
+                due_today_tasks.append(task)
+
+        if overdue_tasks:
+            parts.append(f"밀린 할 일은 {len(overdue_tasks)}개 있어요.")
+        elif due_today_tasks:
+            parts.append(f"오늘 안에 챙길 할 일은 {len(due_today_tasks)}개 남아 있어요.")
+        elif tasks:
+            parts.append(f"남은 할 일은 {len(tasks)}개예요.")
+        else:
+            parts.append("급한 할 일은 없어요.")
+
+        return " ".join(parts)
+    except Exception as e:
+        logger.warning("귀가 체크인 생성 실패: %s", e)
+        return "지금 급한 일정은 없어요. 잠깐 쉬셔도 돼요."
+
+
 class HomeAwayMode(enum.Enum):
     HOME = "재택"
     AWAY = "외출"
@@ -417,6 +546,11 @@ class JarvisWatch:
             ]
             import random
             speak(random.choice(messages), self._client, self._use_tts)
+            if _HAS_FCM:
+                try:
+                    _fcm.posture_bad(score)
+                except Exception:
+                    pass
 
         def _on_away_too_long(minutes: float):
             """장시간 자리 비움"""
@@ -448,7 +582,9 @@ class JarvisWatch:
                 greeting = "어서 오세요! 오늘 하루 어떠셨어요?"
             else:
                 greeting = "늦게 들어오셨네요. 피곤하시죠?"
-            speak(greeting, self._client, self._use_tts)
+            checkin = build_home_checkin_summary()
+            message = f"{greeting} {checkin}".strip()
+            speak(message, self._client, self._use_tts)
             logger.info("귀가 감지 → 재택 모드 전환")
             # Tapo 귀가 모드
             if _HAS_TAPO:
