@@ -159,6 +159,15 @@ def build_profile_prompt() -> str:
         for instr in instructions:
             lines.append(f"  - {instr}")
 
+    # 생활 패턴 컨텍스트 (ARIA가 저장한 데이터 기반, 참고용)
+    try:
+        from db.user_patterns import format_habits_context
+        habits = format_habits_context()
+        if habits:
+            lines.append(habits)
+    except Exception:
+        pass
+
     return "\n".join(lines)
 
 

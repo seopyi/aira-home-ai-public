@@ -1518,6 +1518,13 @@ def main():
     except Exception:
         pass
 
+    # ── 자율 트리거 스레드 시작 ───────────────────────────────────────────
+    try:
+        from autonomous_triggers import start_trigger_thread
+        start_trigger_thread(client=client)
+    except Exception:
+        pass
+
     from voice_verifier import VoiceVerifier
     _voice_verifier = VoiceVerifier()
     if _voice_verifier.is_registered:
