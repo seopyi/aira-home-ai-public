@@ -8,6 +8,7 @@ from typing import Any
 from openai import OpenAI
 
 from .agenda_service import build_today_briefing_text
+from .maintenance_service import build_server_diagnostics, build_server_diagnostics_summary
 from .bootstrap import ensure_pc_assistant_on_path
 from .planning_service import (
     build_leave_briefing_text,
@@ -175,6 +176,57 @@ def _handle_server_runtime_status(_: str, user_id: str) -> tuple[str, bool]:
     backup_message = f"백업 엔진은 {backup.get('engine')} 기준이고, 주기는 {int(backup.get('interval_sec') or 0)}초예요."
 
     return " ".join([alarm_message, proactive_message, watchdog_message, bridge_message, backup_message]), False
+
+
+def _handle_server_diagnostics(_: str, user_id: str) -> tuple[str, bool]:
+    diagnostics = build_server_diagnostics()
+    return build_server_diagnostics_summary(diagnostics), False
+
+
+def _server_chat_model() -> str:
+    return (os.getenv("ARIA_SERVER_CHAT_MODEL") or os.getenv("GPT_MODEL") or "gpt-4o-mini").strip() or "gpt-4o-mini"
+
+
+def _build_server_general_prompt(user_id: str) -> str:
+    home_description = describe_current_home_location() or "집 위치는 아직 저장되지 않았어요."
+    now = now_local()
+    return (
+        "너는 ARIA라는 이름의 개인 생활형 AI 비서야. "
+        "한국어로 답하고, 기본적으로 1~3문장 안에서 자연스럽고 분명하게 말해. "
+        "모르는 사실은 지어내지 말고 필요한 확인만 짧게 요청해. "
+        "서버가 알고 있는 시간, 일정, 집 위치 정보와 충돌하지 않게 답해. "
+        f"현재 시각은 {now.strftime('%Y-%m-%d %H:%M:%S')}이고, "
+        f"집 정보는 '{home_description}' 이야."
+    )
+
+
+def _trim_history_for_chat(history: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    trimmed = (history or [])[-12:]
+    messages: list[dict[str, str]] = []
+    for item in trimmed:
+        role = str(item.get("role") or "").strip()
+        content = str(item.get("content") or "").strip()
+        if role in {"user", "assistant"} and content:
+            messages.append({"role": role, "content": content})
+    return messages
+
+
+def _handle_general_chat(text: str, user_id: str, history: list[dict[str, Any]] | None) -> str | None:
+    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    if not api_key:
+        return None
+
+    client = OpenAI(api_key=api_key)
+    messages: list[dict[str, str]] = [{"role": "system", "content": _build_server_general_prompt(user_id)}]
+    messages.extend(_trim_history_for_chat(history))
+    messages.append({"role": "user", "content": text})
+
+    response = client.chat.completions.create(
+        model=_server_chat_model(),
+        messages=messages,
+    )
+    answer = str(response.choices[0].message.content or "").strip()
+    return answer or None
 
 
 def _handle_backup_status(_: str, user_id: str) -> tuple[str, bool]:
@@ -481,8 +533,22 @@ def _handle_day_plan(text: str, user_id: str) -> tuple[str, bool]:
 
 
 def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] | None]:
+    diagnostics_keywords = (
+        "서버 진단",
+        "시스템 진단",
+        "서버 점검",
+        "시스템 점검",
+        "전체 상태",
+        "종합 진단",
+        "맥 미니 진단",
+        "맥 미니 점검",
+    )
+    if any(token in text for token in diagnostics_keywords):
+        return "server_diagnostics", _handle_server_diagnostics(text, user_id)
+
     rules: list[tuple[str, str, Any, tuple[str, ...]]] = [
         ("server_runtime_status", r"(서버|시스템|런타임).*(상태|헬스|health)|알람\s*워커.*상태|watchdog.*상태", _handle_server_runtime_status, ()),
+        ("server_diagnostics", r"서버\s*진단|시스템\s*진단|서버\s*점검|시스템\s*점검|맥\s*미니\s*진단|맥\s*미니\s*점검|전체\s*상태|종합\s*진단", _handle_server_diagnostics, ()), 
         ("backup_now", r"(지금|수동|바로)?\s*백업.*(해줘|실행|만들|저장)|백업\s*(돌려|해)", _handle_backup_now, ()),
         ("backup_status", r"(최근|마지막).*(백업)|백업.*(상태|목록|최근|마지막)", _handle_backup_status, ()),
         ("proactive_sync", r"(프로액티브|신호|알람|브리핑).*(동기화|재생성|다시\s*만들|다시\s*맞춰)|오늘\s*신호\s*다시", _handle_proactive_sync_command, ()),
@@ -563,6 +629,18 @@ def respond_to_user_text(
                     payload["post_sync_error"] = repr(exc)
             return payload
 
+        answer = _handle_general_chat(text, user_id=user_id, history=history)
+        if answer:
+            return {
+                "handled": True,
+                "intent": "server_general_chat",
+                "answer": answer,
+                "mutated": False,
+                "checked_at": now_iso(),
+                "history_used": len(history or []),
+                "session_id": session_id,
+            }
+
         return {
             "handled": False,
             "checked_at": now_iso(),
@@ -575,3 +653,6 @@ def respond_to_user_text(
             "reason": "server_fast_error",
             "error": repr(exc),
         }
+
+
+

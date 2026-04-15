@@ -14,6 +14,7 @@ from .planning_service import (
     build_today_intelligence,
     ensure_proactive_alarms,
 )
+from .maintenance_service import build_server_diagnostics
 from .runtime import runtime_snapshot, start_runtime_services
 from .sqlite_backup import backup_runtime_config, create_backup, list_backups
 
@@ -77,12 +78,14 @@ def capabilities() -> dict[str, object]:
             "today-schedule-snapshot",
             "sqlite-backup-automation",
             "manual-backup-trigger",
+            "maintenance-diagnostics",
             "weather-intelligence",
             "home-location-memory",
             "proactive-planning-signals",
             "departure-and-sleep-briefing",
             "watchdog-recovery",
             "assistant-fast-response",
+            "server-general-chat-fallback",
             "day-plan-orchestration",
         ],
         "client_owned": [
@@ -105,7 +108,7 @@ def topology() -> dict[str, object]:
         },
         "clients": [
             {
-                "type": "pc-assistant",
+                "type": "desktop-voice-client",
                 "responsibility": "wake word, microphone, speaker, local device hooks",
             },
             {
@@ -140,6 +143,11 @@ def server_backup_now(tag: str | None = None) -> dict[str, object]:
     if result.get("ok"):
         result["backups"] = list_backups(limit=10)
     return result
+
+
+@app.get("/server/maintenance/diagnostics")
+def server_diagnostics() -> dict[str, object]:
+    return build_server_diagnostics()
 
 
 @app.post("/server/assistant/respond")
