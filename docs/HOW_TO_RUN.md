@@ -1,0 +1,159 @@
+# ARIA 테스트 실행 가이드
+
+## 모드 2가지
+
+| 모드 | 설명 | 언제 쓰나 |
+|------|------|-----------|
+| **단독 모드** | PC 혼자 다 처리 | 로컬 개발, 서버 없을 때 |
+| **서버 모드** | PC는 마이크/스피커, Mac Mini가 두뇌 | 맥미니 연결 테스트 |
+
+---
+
+## 단독 모드 (지금 기본)
+
+### 필수 환경변수 (.env)
+
+`apps/pc-assistant/.env` 파일:
+
+```
+OPENAI_API_KEY=sk-...
+
+# 날씨 (없으면 날씨 기능만 안 됨)
+KMA_API_KEY=발급키
+KMA_NX=60
+KMA_NY=127
+
+# 집 주소 (이동 시간 계산용)
+HOME_ADDRESS=서울시 강남구 xxx
+```
+
+### 켜야 하는 것
+
+```bash
+# 터미널 1개만 있으면 됨
+cd apps/pc-assistant
+python voice_assistant.py
+```
+
+이것만 켜면 자동으로 같이 돌아가는 것들:
+- 알람 워커 (백그라운드 스레드)
+- 선제적 알림 - proactive_alert (백그라운드 스레드)
+- DB는 `data/calendar.db` SQLite 자동 생성
+
+### 로컬 STT/TTS (기본값, 무료)
+
+`config.py` 기본값이 로컬 모드라 추가 설정 없이 동작:
+```python
+USE_LOCAL_STT = True   # faster-whisper (첫 실행 시 모델 자동 다운로드 ~150MB)
+USE_LOCAL_TTS = True   # edge-tts (인터넷만 있으면 됨, API 키 불필요)
+```
+
+OpenAI API TTS/STT 쓰려면 `config.py`에서 둘 다 `False`로 변경.
+
+---
+
+## 서버 모드 (Mac Mini 연결 시)
+
+### Mac Mini에서 켜야 하는 것
+
+```bash
+# 방법 A: 직접 실행
+cd apps/server
+pip install -r requirements.txt
+python -m uvicorn main:app --host 0.0.0.0 --port 8000
+
+# 방법 B: Docker (권장 - 자동 재시작)
+docker compose up -d --build
+
+# 로그 보기
+docker compose logs -f aria-server
+```
+
+Mac Mini `.env`:
+```
+OPENAI_API_KEY=sk-...
+KMA_API_KEY=발급키
+HOME_ADDRESS=서울시 강남구 xxx
+```
+
+### PC에서 설정 변경
+
+`apps/pc-assistant/.env`:
+```
+USE_REMOTE_SERVER=true
+ARIA_SERVER_URL=http://[Mac Mini IP]:8000
+
+# 같은 와이파이면 LAN IP 사용
+# 예: ARIA_SERVER_URL=http://192.168.0.10:8000
+```
+
+Mac Mini IP 확인:
+```bash
+# Mac에서
+ipconfig getifaddr en0
+```
+
+### 켜야 하는 것 (서버 모드)
+
+| 위치 | 실행 |
+|------|------|
+| Mac Mini | `docker compose up -d` 또는 `uvicorn main:app` |
+| PC | `python voice_assistant.py` |
+
+---
+
+## 기능별 필요한 것
+
+| 기능 | 필요한 것 |
+|------|-----------|
+| 음성 대화 (로컬) | `OPENAI_API_KEY` (GPT용), 마이크 |
+| 음성 대화 (TTS API) | `OPENAI_API_KEY`, `USE_LOCAL_TTS=False` |
+| 일정/할일 관리 | 없음 (SQLite 자동) |
+| 날씨 | `KMA_API_KEY` |
+| 이동 시간 계산 | `HOME_ADDRESS` 설정 |
+| 카메라 행동 감지 | 웹캠, `pip install mediapipe opencv-python` |
+| FCM 푸시 알림 | `firebase-admin` 설치 + 서비스 계정 키 |
+| TTS 브릿지 (Mac Mini 스피커) | `ARIA_TTS_BRIDGE_URL` 설정 |
+
+---
+
+## 자주 쓰는 명령
+
+```bash
+# 오디오 장치 확인 (마이크 인덱스 확인)
+cd apps/pc-assistant
+python list_audio_devices.py
+
+# DB 초기화 (처음 한 번만)
+python init_db.py
+
+# TTS 테스트
+python test_tts.py
+
+# 캘린더 DB 테스트
+python test_calendar.py
+
+# 서버 헬스체크
+curl http://localhost:8000/health
+```
+
+---
+
+## 문제 해결
+
+**마이크가 안 잡힐 때**
+```bash
+python list_audio_devices.py
+# 출력된 인덱스를 config.py의 INPUT_DEVICE에 설정
+INPUT_DEVICE = 1  # 예시
+```
+
+**faster-whisper 첫 실행 느릴 때**
+- 모델 다운로드 중 (base 기준 ~150MB), 한 번만 받으면 캐시됨
+
+**로그 위치**
+```
+apps/pc-assistant/logs/assistant.log   # 일반 로그
+apps/pc-assistant/logs/error.log       # 에러 로그
+apps/pc-assistant/logs/alarms.log      # 알람 워커 로그
+```

@@ -1,4 +1,4 @@
-﻿# Aria_home_ai - ARIA 스타일 AI 비서
+# Aria_home_ai - ARIA 스타일 AI 비서
 
 마이크 음성 → Whisper API (STT) → GPT-4o-mini → 텍스트 출력
 

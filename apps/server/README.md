@@ -1,79 +1,28 @@
 # ARIA Server
 
-???깆? Mac mini?먯꽌 24?쒓컙 ?뚯븘媛?ARIA 以묒븰 ?쒕쾭?낅땲??
+ARIA Server는 Mac mini에서 24시간 돌아가는 중앙 두뇌입니다.
+데스크톱 음성 클라이언트는 듣고 말하는 역할을 맡고,
+이 서버는 일정 판단, 계획 재조정, 알람 생성, 백업, 상태 진단을 담당합니다.
 
 ## Role
 
-- ?쇱젙, ???? ?뚮엺, ?섎㈃, ?쇱씠?꾨줈洹몃? ?쒓납?먯꽌 愿由ы븯??以묒븰 ?먮뇤
-- PC ?뚯꽦 ?대씪?댁뼵?몄? 紐⑤컮???깆씠 ?④퍡 遺숇뒗 怨듯넻 API
-- ??ъ뼇 湲곌린?먯꽌???숈씪???쒕퉬??寃쏀뿕??留뚮뱾湲??꾪븳 ?쒕쾭 以묒떖 援ъ“
-- proactive ?뚮옒?? 異쒕컻/痍⑥묠 釉뚮━?? ?먮룞 由щ쭏?몃뜑瑜??쒕쾭媛 梨낆엫吏??援ъ“
+- 일정, 할 일, 알람, 라이프로그 같은 핵심 데이터 관리
+- 날씨, 집 위치, 출발 준비, 취침 브리핑 같은 생활형 판단
+- proactive scheduler와 watchdog 기반 24시간 운영
+- 데스크톱 음성 클라이언트와 모바일 앱이 붙는 중앙 API 제공
+- 수동 백업, 자동 백업, 운영 진단 같은 maintenance 기능 제공
+- 일반 대화 fallback까지 서버가 맡을 수 있도록 remote-first 구조 지원
 
-## Current Phase
+## Current Direction
 
-?꾩옱??`apps/pc-assistant`???덈뜕 ?먮떒 濡쒖쭅???쒕쾭 以묒떖?쇰줈 ??린??2李??④퀎?낅땲??
-?대? ?쒕쾭媛 留↔린 ?쒖옉???곸뿭? ?꾨옒? 媛숈뒿?덈떎.
+현재 방향은 `Mac mini server + desktop voice client + mobile companion app` 구조입니다.
 
-- ?ㅻ뒛 ?쇱젙 ?ㅻ깄?룰낵 釉뚮━??- ?좎뵪/吏??꾩튂 湲곕컲 ?쇱젙 而⑦뀓?ㅽ듃
-- ?쇱젙 異⑸룎 媛먯?? ?ъ“???쒖븞
-- overdue ?????щ같移??쒖븞
-- ?ㅼ쓬 ?쇱젙 異쒕컻 以鍮?釉뚮━??- ?댁씪 泥??쇱젙 湲곗? 痍⑥묠 釉뚮━??- proactive ?뚮엺 ?앹꽦
-- ?쒕쾭 ?곗꽑 fast response ?먮떒 ?붿쭊
-- ?섎（ 怨꾪쉷 ?앹꽦怨??ㅼ?以?諛섏쁺
-- watchdog 湲곕컲 24?쒓컙 ?고???蹂듦뎄
+- `apps/server`: 중앙 두뇌
+- `apps/pc-assistant`: 공용 desktop voice client
+- `apps/mobile`: 일정/알람/브리핑 확인용 companion app
 
-## Local Run
-
-媛쒕컻??
-
-```bash
-python -m uvicorn apps.server.main:app --reload
-```
-
-24?쒓컙 ?댁쁺??
-
-```bash
-python apps/server/run_24h.py
-```
-
-## Docker Run
-
-?꾩옱 湲곕낯 Docker 援ъ꽦? SQLite ?좎??뺤엯?덈떎.
-Mac mini?먯꽌 諛붾줈 ?щ┫ ?뚮뒗 猷⑦듃?먯꽌 ?꾨옒泥섎읆 ?ㅽ뻾?섎㈃ ?⑸땲??
-
-```bash
-docker compose up -d --build
-```
-
-?대┫ ??
-
-```bash
-docker compose down
-```
-
-濡쒓렇 ?뺤씤:
-
-```bash
-docker compose logs -f aria-server
-```
-
-?몄쓽 ?ㅽ겕由쏀듃??媛숈씠 ?ㅼ뼱 ?덉뒿?덈떎.
-
-```bash
-./run-docker-server.sh
-./stop-docker-server.sh
-```
-
-Windows?먯꽌??`.bat` ?ㅽ겕由쏀듃瑜??곕㈃ ?⑸땲??
-
-## Important Notes
-
-- ?꾩옱 `compose.yaml`? SQLite volume???ъ슜?⑸땲??
-- SQLite ?뚯씪? 而⑦뀒?대꼫 ?대? `/app/apps/pc-assistant/data/calendar.db` ???볦씠怨? volume?쇰줈 ?곸냽?붾맗?덈떎.
-- PostgreSQL濡?諛붽? ?뚮뒗 `compose.postgres.example.yaml`??李멸퀬?섎㈃ ?⑸땲??
-- Docker 湲곕낯 ?ㅼ젙?먯꽌??`ARIA_SERVER_RUN_ALARM_WORKER=false` ?낅땲??
-  ?댁쑀: 吏湲?alarm worker???ㅻ뵒??異쒕젰/TTS? ??뿬 ?덉뼱?? Mac mini?먯꽌 而⑦뀒?대꼫 ?대? ?ㅻ뵒?ㅺ퉴吏 諛붾줈 ?덉젙?곸쑝濡?泥섎━?섎룄濡?留뚮뱾吏??딆븯湲??뚮Ц?낅땲??
-- 洹몃옒???꾩옱 Docker ?쒕쾭??API, planning, proactive scheduler 以묒떖?쇰줈 ?뚭퀬, ?ㅻ뵒???ъ깮???뚮엺? ?ㅼ쓬 ?④퀎?먯꽌 蹂꾨룄 ?뺣━?섎뒗 寃??덉쟾?⑸땲??
+즉 GPT 판단과 데이터/운영 책임은 서버로 더 몰아주고,
+클라이언트에는 wake word, microphone, speaker, local device glue만 남기는 방향입니다.
 
 ## Key Endpoints
 
@@ -91,17 +40,69 @@ Windows?먯꽌??`.bat` ?ㅽ겕由쏀듃瑜??곕㈃ ?⑸땲??
 - `/server/briefing/sleep`
 - `/server/proactive/signals`
 - `/server/proactive/sync`
-- `/api/*` via existing shared API router
+- `/server/maintenance/backups`
+- `/server/maintenance/backup`
+- `/server/maintenance/diagnostics`
+- `/api/*` via shared API router
 
-## Runtime Notes
+## Runtime Features
 
-`run_24h.py`? Docker ?고??꾩? 湲곕낯?쇰줈 ?꾨옒 諛깃렇?쇱슫??猷⑦떞??耳?땲??
-
+- background alarm worker
 - proactive scheduler
 - watchdog restart loop
+- SQLite backup helper during the current phase
+- Mac mini host TTS bridge support
+- server diagnostics summary for 24/7 readiness checks
 
-利?Mac mini???щ━硫??쒕쾭媛 ?ㅼ뒪濡??쇱젙 ?좏샇? planning ?곹깭瑜?怨꾩냽 梨숆린??諛⑺뼢?쇰줈 ?ㅺ퀎???덉뒿?덈떎.
+## Local Run
 
-## Mac mini operations
+```bash
+python -m uvicorn apps.server.main:app --reload
+```
 
-For the current Docker + SQLite operating flow, host TTS bridge setup, and backup policy, see `docs/MAC_MINI_OPERATIONS.md`.
+24시간 운영 루프만 따로 보고 싶다면:
+
+```bash
+python apps/server/run_24h.py
+```
+
+## Docker Run
+
+```bash
+docker compose up -d --build
+```
+
+중지:
+
+```bash
+docker compose down
+```
+
+로그 확인:
+
+```bash
+docker compose logs -f aria-server
+```
+
+루트 래퍼 스크립트도 같이 있습니다.
+
+```bash
+./run-docker-server.sh
+./stop-docker-server.sh
+```
+
+Windows에서는 같은 이름의 `.bat` 파일을 쓰면 됩니다.
+
+## Notes
+
+- 지금은 SQLite 단계라 `/app/apps/pc-assistant/data/calendar.db` 기준으로 동작합니다.
+- PostgreSQL 전환 예시는 `compose.postgres.example.yaml`에 정리돼 있습니다.
+- Docker 안에서 알람 재생까지 직접 처리하지 않고, Mac mini host TTS bridge를 통해 스피커 출력까지 연결할 수 있습니다.
+- 원격 클라이언트가 `USE_REMOTE_SERVER=true` 로 붙으면, 서버의 fast rule + general chat fallback을 우선 사용합니다.
+
+## Related Docs
+
+- `docs/ARCHITECTURE.md`
+- `docs/SERVER_SPLIT.md`
+- `docs/MAC_MINI_OPERATIONS.md`
+- `docs/DESKTOP_VOICE_CLIENT_STRATEGY.md`
