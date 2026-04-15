@@ -259,6 +259,18 @@ def run_loop(poll_interval: int = 10):
                         logger.warning("FCM send failed: %s", exc)
 
                 if atype == "wake_up":
+                    # 카메라 감지 + 모닝 브리핑 연결
+                    try:
+                        from smart_alarm import handle_wake_up_alarm
+                        wake_result = handle_wake_up_alarm(alarm, client=client)
+                        logger.info("smart_alarm result: %s", wake_result)
+                        # 일어난 게 확인되면 에스컬레이션 불필요
+                        if wake_result == "briefing_started":
+                            mark_alarm_triggered(alarm["id"])
+                            continue
+                    except Exception as exc:
+                        logger.warning("smart_alarm unavailable, using default flow: %s", exc)
+
                     escalation_count = int(alarm.get("escalation_count") or 0)
                     done = mark_alarm_escalation(alarm["id"], current_iso, max_escalations=3)
                     if not done:

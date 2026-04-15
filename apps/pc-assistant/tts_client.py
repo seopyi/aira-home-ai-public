@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 
 from openai import OpenAI
 
@@ -18,9 +19,20 @@ from config import (
 logger = logging.getLogger("tts_client")
 
 
+def _strip_for_voice(text: str) -> str:
+    """TTS 전 마크다운 기호 제거 — 읽으면 어색한 것들만."""
+    text = re.sub(r"\*{1,3}(.+?)\*{1,3}", r"\1", text)   # **굵게**, *기울임*
+    text = re.sub(r"`{1,3}[^`]*`{1,3}", "", text)         # `코드`
+    text = re.sub(r"^[-*•]\s+", "", text, flags=re.MULTILINE)  # - 목록
+    text = re.sub(r"^#+\s+", "", text, flags=re.MULTILINE)     # ## 제목
+    text = re.sub(r"\[(.+?)\]\(.+?\)", r"\1", text)        # [링크](url)
+    return text.strip()
+
+
 def speak_tts(client: OpenAI | None, text: str, session_id: str | None = None) -> None:
     if not text:
         return
+    text = _strip_for_voice(text)
 
     if USE_LOCAL_TTS:
         import local_tts
