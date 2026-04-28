@@ -20,9 +20,11 @@ import logging
 from pathlib import Path
 from typing import Optional
 
+from app_runtime import data_dir
+
 logger = logging.getLogger("user_profile")
 
-PROFILE_PATH = Path(__file__).parent / "data" / "user_profile.json"
+PROFILE_PATH = data_dir() / "user_profile.json"
 
 # ── 기본값 ──────────────────────────────────────────────────────────────────
 _DEFAULTS: dict = {

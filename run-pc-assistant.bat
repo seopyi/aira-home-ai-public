@@ -1,4 +1,4 @@
-@echo off
+﻿@echo off
 setlocal
 cd /d "%~dp0apps\pc-assistant"
-python voice_assistant.py
+python voice_assistant_entry.py

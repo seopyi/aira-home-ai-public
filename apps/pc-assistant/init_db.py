@@ -7,6 +7,7 @@ DB 초기화 - schema.sql 실행 + 기본 사용자 생성
 import os
 from pathlib import Path
 
+from app_runtime import resource_path
 from config import DB_PATH
 
 
@@ -14,8 +15,8 @@ def init_db():
     from db.connection import is_postgres, get_conn, Q
 
     base = Path(__file__).parent # 프로젝트 구조가 명확해야 할 때는 오히려 애매해진다. 이뉴는 나중에 팀원이 보면 도대체 schema.sql 공식 위치가 어딘지 애매해진다.
-    # 유연성은 좋지만 명확성보다 유연성이 항상 우선은 아니다. 
-    schema_path = base / "db" / "schema.sql"
+    # 유연성은 좋지만 명확성보다 유연성이 항상 우선은 아니다.
+    schema_path = resource_path("db", "schema.sql")
     if not schema_path.exists():
         schema_path = base / "schema.sql"
 
@@ -30,7 +31,7 @@ def init_db():
         statements = [s.strip() for s in schema_sql.split(";") if s.strip()] # 세미클론 기준 분리는 완전한 SQL 파서가 아니다. 복잡한 sql은 안된다 이것만 알고있어도 될듯
         for stmt in statements: # 하나 실패했다고 전체를 무조건 죽이지 않으려는 의도 try / except 좋은 이유는 초기화 스크립트는 재실행 가능성이 있어서 조금 관대하게 처리하는게 맞을때가 있다.
             # 운영환경 migration에서 이러면 위험할 수 있다. 중간 하나 실패했는데 뒤에 것들은 진행됨 db 상태가 애매해질 수 있음 즉 이런 방식은 개발용 init , 로컬 셋업 , 테스트 환경
-            # 위험한 상황 운영 DB migration / 중요한 데이터 구조 변경 / 정확한 실패 감지가 필요한 작업 결국 초반 개발용이다라고만 알고 있으면 될듯 
+            # 위험한 상황 운영 DB migration / 중요한 데이터 구조 변경 / 정확한 실패 감지가 필요한 작업 결국 초반 개발용이다라고만 알고 있으면 될듯
             try:
                 cur.execute(stmt)
             except Exception as e:
@@ -126,7 +127,7 @@ schema.sql 쪼개기 단순 split(";")는 복잡한 SQL에서 위험
 DB dialect 차이가 더 늘어나면 if is_postgres() 분기가 많아짐
 실무 규모 커지면 전용 migration tool 필요
 
-1. 이 코드는 무엇이 바뀔 가능성이 있는지 고려해서 분리했다.” 
+1. 이 코드는 무엇이 바뀔 가능성이 있는지 고려해서 분리했다.”
 2 “이 코드는 한 번만 실행되는지, 여러 번 실행될 수 있는지 기준으로 안전성을 다르게 잡았다.”
 3 “범용성을 얻는 대신 복잡도가 올라간다는 걸 알고 선택했다.”
 4 “초기 생성과 기존 구조 변경은 다르기 때문에 구분해서 봤다.”

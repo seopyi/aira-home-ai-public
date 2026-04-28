@@ -28,13 +28,14 @@ except Exception:  # pragma: no cover - optional dependency fallback
         return False
 
 from config import HOME_ADDRESS, KMA_NX, KMA_NY
+from app_runtime import data_dir, env_paths
 
-load_dotenv()
+for _env_path in env_paths():
+    load_dotenv(_env_path)
 
 KAKAO_REST_API_KEY = os.getenv("KAKAO_REST_API_KEY", "")
 
-DATA_DIR = Path(__file__).parent / "data"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+DATA_DIR = data_dir()
 HOME_FILE = DATA_DIR / "home_location.json"
 
 

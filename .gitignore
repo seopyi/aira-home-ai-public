@@ -23,13 +23,22 @@ data/
 # Runtime artifacts
 logs/*.log
 *.wav
+build/
+dist/
+.build-tmp/
 
 # App-local runtime data
 apps/pc-assistant/data/
 apps/pc-assistant/logs/*.log
+apps/pc-assistant/build/
+apps/pc-assistant/dist/
 .pydeps/
 .tmp-py/
 
 # Generated SQLite backups
 backups/sqlite/*
 !backups/sqlite/.gitkeep
+
+# Generated PostgreSQL backups
+backups/postgres/*
+!backups/postgres/.gitkeep

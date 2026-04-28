@@ -1,4 +1,4 @@
-services:
+﻿services:
   aria-postgres:
     image: postgres:17-bookworm
     container_name: aria-postgres
@@ -9,16 +9,69 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-aria}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
     ports:
-      - "${POSTGRES_HOST_PORT:-5432}:5432"
+      - "${POSTGRES_HOST_BIND:-127.0.0.1}:${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - aria_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aria} -d ${POSTGRES_DB:-aria_home_ai}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
 
   aria-server:
     depends_on:
-      - aria-postgres
+      aria-postgres:
+        condition: service_healthy
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-aria}:${POSTGRES_PASSWORD:-change-me}@aria-postgres:5432/${POSTGRES_DB:-aria_home_ai}
       DB_PATH: /app/apps/pc-assistant/data/calendar.db
+
+  aria-backup:
+    profiles:
+      - sqlite-only
+    restart: "no"
+
+  aria-postgres-backup:
+    image: postgres:17-bookworm
+    container_name: aria-postgres-backup
+    restart: unless-stopped
+    depends_on:
+      aria-postgres:
+        condition: service_healthy
+    environment:
+      TZ: ${TZ:-Asia/Seoul}
+      PGHOST: aria-postgres
+      PGPORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-aria_home_ai}
+      POSTGRES_USER: ${POSTGRES_USER:-aria}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_BACKUP_INTERVAL_SEC: ${POSTGRES_BACKUP_INTERVAL_SEC:-21600}
+      POSTGRES_BACKUP_KEEP_DAYS: ${POSTGRES_BACKUP_KEEP_DAYS:-14}
+    volumes:
+      - ${ARIA_POSTGRES_BACKUP_PATH:-./backups/postgres}:/backups
+    command:
+      - bash
+      - -lc
+      - |
+        set -euo pipefail
+        mkdir -p /backups
+        echo "[aria-postgres-backup] loop started interval=$${POSTGRES_BACKUP_INTERVAL_SEC}s keep=$${POSTGRES_BACKUP_KEEP_DAYS}d"
+        while true; do
+          ts="$$(date +%Y%m%d-%H%M%S)"
+          target="/backups/aria-postgres-$${ts}.sql.gz"
+          tmp="$${target}.tmp"
+          echo "[aria-postgres-backup] writing $${target}"
+          if pg_dump -U "$${POSTGRES_USER}" "$${POSTGRES_DB}" | gzip > "$${tmp}"; then
+            mv "$${tmp}" "$${target}"
+            find /backups -type f -name 'aria-postgres-*.sql.gz' -mtime +"$${POSTGRES_BACKUP_KEEP_DAYS}" -delete
+            echo "[aria-postgres-backup] backup complete"
+          else
+            rm -f "$${tmp}"
+            echo "[aria-postgres-backup] backup failed" >&2
+          fi
+          sleep "$${POSTGRES_BACKUP_INTERVAL_SEC}"
+        done
 
 volumes:
   aria_postgres_data:
