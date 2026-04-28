@@ -6,6 +6,7 @@ from fastapi import Body, FastAPI
 
 from .agenda_service import build_today_briefing_text, build_today_schedule_snapshot
 from .assistant_service import respond_to_user_text
+from .nlp import parse as nlp_parse
 from .bootstrap import ensure_pc_assistant_on_path
 from .planning_service import (
     build_leave_briefing_text,
@@ -257,4 +258,49 @@ def server_proactive_sync(user_id: str = "default") -> dict[str, object]:
     return {
         **result,
         "runtime": runtime_snapshot(),
+    }
+
+
+@app.post("/server/capture")
+def server_capture(payload: dict[str, object] = Body(...)) -> dict[str, object]:
+    """
+    모바일/외부에서 던진 텍스트를 받아 즉시 처리한다.
+    - NLP로 의도 파악 → 높은 신뢰도면 직접 저장
+    - 낮은 신뢰도면 [메모]로 저장하고 ARIA가 나중에 처리
+    - 항상 뭔가 저장되고, 저장된 내용을 응답으로 반환
+    """
+    text = str(payload.get("text") or "").strip()
+    user_id = str(payload.get("user_id") or "default")
+    source = str(payload.get("source") or "mobile")
+
+    if not text:
+        return {"ok": False, "reason": "empty_text"}
+
+    nlp = nlp_parse(text)
+
+    if not nlp.needs_gpt:
+        result = respond_to_user_text(text, user_id=user_id)
+        return {
+            "ok": True,
+            "source": source,
+            "text": text,
+            "intent": result.get("intent"),
+            "answer": result.get("answer"),
+            "mutated": result.get("mutated", False),
+            "confidence": nlp.confidence,
+            "parsed": nlp.to_dict(),
+        }
+
+    # 신뢰도 낮으면 메모로 저장 (나중에 ARIA가 처리)
+    from db.calendar import add_task  # noqa: E402
+    add_task(user_id=user_id, title=f"[캡처] {text[:80]}")
+    return {
+        "ok": True,
+        "source": source,
+        "text": text,
+        "intent": "captured_memo",
+        "answer": f"일단 캡처해 뒀어요. 나중에 정리할게요: {text[:40]}{'...' if len(text) > 40 else ''}",
+        "mutated": True,
+        "confidence": nlp.confidence,
+        "parsed": nlp.to_dict(),
     }

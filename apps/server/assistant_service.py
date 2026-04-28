@@ -10,6 +10,8 @@ from openai import OpenAI
 from .agenda_service import build_today_briefing_text
 from .maintenance_service import build_server_diagnostics, build_server_diagnostics_summary
 from .bootstrap import ensure_pc_assistant_on_path
+from .nlp import parse as nlp_parse, ParseResult, parse_date_range
+from .nlp.intent_classifier import Intent as NlpIntent
 from .planning_service import (
     build_leave_briefing_text,
     build_replan_summary_text,
@@ -28,7 +30,10 @@ from route_calculator import calculate_departure_time, get_route_times, parse_tr
 from time_utils import now_iso, now_local  # noqa: E402
 from wake_planner import generate_wake_message, recommend_wake_time  # noqa: E402
 from weather_client import get_weather_report  # noqa: E402
-from db.calendar import add_alarm, list_events  # noqa: E402
+from db.calendar import (  # noqa: E402
+    add_alarm, add_event, add_task, complete_task,
+    delete_event, delete_task, list_events, list_tasks, update_event,
+)
 
 
 def _safe_parse_iso(value: str | None) -> datetime | None:
@@ -58,6 +63,41 @@ def _format_alarm_datetime(dt: datetime, base: datetime | None = None) -> str:
     if day_diff == 2:
         return f"모레 {_format_korean_time(dt)}"
     return f"{dt.month}월 {dt.day}일 {_format_korean_time(dt)}"
+
+
+def _format_short_date(dt: datetime) -> str:
+    return f"{dt.month}/{dt.day}"
+
+
+def _format_event_choice(event: dict[str, Any]) -> str:
+    title = str(event.get("title") or "일정")
+    start_dt = _safe_parse_iso(str(event.get("start_at") or ""))
+    if not start_dt:
+        return title
+    if event.get("is_all_day"):
+        return f"{_format_short_date(start_dt)} 종일 {title}"
+    return f"{_format_short_date(start_dt)} {_format_korean_time(start_dt)} {title}"
+
+
+def _format_task_choice(task: dict[str, Any]) -> str:
+    title = str(task.get("title") or "할일")
+    due_dt = _safe_parse_iso(str(task.get("due_at") or ""))
+    if due_dt:
+        return f"{title} - 기한 {_format_alarm_datetime(due_dt)}"
+    return title
+
+
+def _choice_lines(items: list[dict[str, Any]], formatter: Any, limit: int = 4) -> str:
+    lines = [f"• {formatter(item)}" for item in items[:limit]]
+    if len(items) > limit:
+        lines.append(f"• 외 {len(items) - limit}개")
+    return "\n".join(lines)
+
+
+def _title_matches(items: list[dict[str, Any]], title_hint: str | None) -> list[dict[str, Any]]:
+    if not title_hint:
+        return []
+    return [item for item in items if title_hint in str(item.get("title") or "")]
 
 
 def _hours_until_target(target_dt: datetime) -> int:
@@ -534,6 +574,240 @@ def _handle_day_plan(text: str, user_id: str) -> tuple[str, bool]:
     return plan_from_text(client, text, base_date=base_date), True
 
 
+def _handle_nlp_event_add(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    title = result.title or "새 일정"
+    if not result.datetime_:
+        return f"'{title}' 일정을 언제로 넣을까요? 날짜나 시간을 같이 말씀해 주세요.", False
+
+    start_dt = result.datetime_
+    duration = result.duration_minutes or 60
+    end_dt = start_dt + timedelta(minutes=duration)
+
+    add_event(
+        user_id=user_id,
+        title=title,
+        start_at=start_dt.isoformat(timespec="seconds"),
+        end_at=end_dt.isoformat(timespec="seconds"),
+        location=result.location,
+        is_all_day=0,
+    )
+
+    time_str = _format_alarm_datetime(start_dt)
+    return f"'{title}' 일정을 {time_str}에 추가했어요.", True
+
+
+def _handle_nlp_task_add(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    title = result.title or "새 할일"
+    due_at = result.datetime_.isoformat(timespec="seconds") if result.datetime_ else None
+    add_task(user_id=user_id, title=title, due_at=due_at)
+
+    if due_at and result.datetime_:
+        due_str = _format_alarm_datetime(result.datetime_)
+        return f"'{title}' 할일을 추가했어요. 기한: {due_str}", True
+    return f"'{title}' 할일을 추가했어요.", True
+
+
+def _handle_nlp_reminder_set(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    if not result.datetime_:
+        return "언제 알려드릴지 시간을 말씀해 주세요.", False
+    title = result.title or "알림"
+    add_alarm(
+        user_id=user_id,
+        trigger_at=result.datetime_.isoformat(timespec="seconds"),
+        title=title,
+        alarm_type="reminder",
+    )
+    time_str = _format_alarm_datetime(result.datetime_)
+    return f"{time_str}에 알려드릴게요.", True
+
+
+def _handle_nlp_event_query(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    now = now_local()
+
+    date_range = parse_date_range(result.raw_text)
+    if date_range:
+        start_d, end_d = date_range
+        start = f"{start_d}T00:00:00"
+        end = f"{end_d}T23:59:59"
+        events = list_events(user_id=user_id, start_date=start, end_date=end)
+        label = f"{start_d.month}월 {start_d.day}일~{end_d.month}월 {end_d.day}일"
+        if not events:
+            return f"{label} 일정이 없어요.", False
+        lines = []
+        for ev in events[:10]:
+            t = _safe_parse_iso(ev.get("start_at"))
+            date_str = _format_short_date(t) if t else ""
+            time_str = _format_korean_time(t) if t and not ev.get("is_all_day") else ""
+            prefix = f"{date_str} {time_str}".strip()
+            lines.append(f"• {prefix} {ev.get('title', '')}".strip())
+        return f"{label} 일정:\n" + "\n".join(lines), False
+
+    target_date = result.datetime_.date() if result.datetime_ else now.date()
+    start = f"{target_date}T00:00:00"
+    end = f"{target_date}T23:59:59"
+    events = list_events(user_id=user_id, start_date=start, end_date=end)
+
+    date_label = "오늘" if target_date == now.date() else f"{target_date.month}월 {target_date.day}일"
+    if not events:
+        return f"{date_label}은 일정이 없어요.", False
+
+    lines = []
+    for ev in events[:5]:
+        t = _safe_parse_iso(ev.get("start_at"))
+        time_str = _format_korean_time(t) + " " if t and not ev.get("is_all_day") else ""
+        lines.append(f"• {time_str}{ev.get('title', '')}")
+    return f"{date_label} 일정:\n" + "\n".join(lines), False
+
+
+def _handle_nlp_task_done(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    title_hint = result.title
+    tasks = list_tasks(user_id=user_id, include_completed=False)
+    if not tasks:
+        return "완료할 할일이 없어요.", False
+
+    if title_hint:
+        matches = _title_matches(tasks, title_hint)
+        if not matches:
+            return f"'{title_hint}'와 맞는 할일을 찾지 못했어요. 남은 할일은:\n{_choice_lines(tasks, _format_task_choice)}", False
+        if len(matches) > 1:
+            return "비슷한 할일이 여러 개예요. 어떤 걸 완료할까요?\n" + _choice_lines(matches, _format_task_choice), False
+        matched = matches[0]
+    elif len(tasks) == 1:
+        matched = tasks[0]
+    else:
+        return "어떤 할일을 완료할까요?\n" + _choice_lines(tasks, _format_task_choice), False
+
+    complete_task(matched["id"])
+    return f"'{matched.get('title', '할일')}'을 완료 처리했어요.", True
+
+
+def _handle_nlp_event_delete(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    now = now_local()
+    title_hint = result.title
+    start = now.isoformat(timespec="seconds")
+    end = (now + timedelta(days=14)).isoformat(timespec="seconds")
+    events = list_events(user_id=user_id, start_date=start, end_date=end)
+    if not events:
+        return "취소할 일정이 없어요.", False
+
+    matches = events
+    if title_hint:
+        matches = _title_matches(matches, title_hint)
+    if result.datetime_:
+        target_date = result.datetime_.date()
+        matches = [
+            ev for ev in matches
+            if (ev_dt := _safe_parse_iso(ev.get("start_at"))) and ev_dt.date() == target_date
+        ]
+
+    if not title_hint and not result.datetime_:
+        return "어떤 일정을 취소할지 더 구체적으로 말씀해 주세요.", False
+    if not matches:
+        return "조건에 맞는 일정을 찾지 못했어요.", False
+    if len(matches) > 1:
+        return "비슷한 일정이 여러 개예요. 어떤 걸 취소할까요?\n" + _choice_lines(matches, _format_event_choice), False
+
+    matched = matches[0]
+    delete_event(matched["id"])
+    return f"'{matched.get('title', '일정')}'을 취소했어요.", True
+
+
+def _handle_nlp_task_delete(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    title_hint = result.title
+    tasks = list_tasks(user_id=user_id, include_completed=False)
+    if not tasks:
+        return "삭제할 할일이 없어요.", False
+
+    if title_hint:
+        matches = _title_matches(tasks, title_hint)
+        if not matches:
+            return f"'{title_hint}'와 맞는 할일을 찾지 못했어요.", False
+        if len(matches) > 1:
+            return "비슷한 할일이 여러 개예요. 어떤 걸 삭제할까요?\n" + _choice_lines(matches, _format_task_choice), False
+        matched = matches[0]
+    elif len(tasks) == 1:
+        matched = tasks[0]
+    else:
+        return "어떤 할일을 삭제할까요?\n" + _choice_lines(tasks, _format_task_choice), False
+
+    delete_task(matched["id"])
+    return f"'{matched.get('title', '할일')}'을 삭제했어요.", True
+
+
+def _handle_nlp_task_query(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    tasks = list_tasks(user_id=user_id, include_completed=False)
+    if not tasks:
+        return "남은 할일이 없어요. 다 했네요!", False
+    lines = [f"• {t.get('title', '')}" for t in tasks[:10]]
+    return f"할일 {len(tasks)}개:\n" + "\n".join(lines), False
+
+
+def _handle_nlp_event_update(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    title_hint = result.title
+    now = now_local()
+    start = now.isoformat(timespec="seconds")
+    end = (now + timedelta(days=14)).isoformat(timespec="seconds")
+    events = list_events(user_id=user_id, start_date=start, end_date=end)
+    if not events:
+        return "수정할 일정이 없어요.", False
+
+    if not result.datetime_:
+        return "몇 시로 바꿀지 말씀해 주세요.", False
+
+    if not title_hint:
+        return "어떤 일정을 바꿀지 일정 이름도 같이 말씀해 주세요.", False
+
+    matches = _title_matches(events, title_hint)
+    if not matches:
+        return f"'{title_hint}'와 맞는 일정을 찾지 못했어요.", False
+    if len(matches) > 1:
+        return "비슷한 일정이 여러 개예요. 어떤 걸 바꿀까요?\n" + _choice_lines(matches, _format_event_choice), False
+
+    matched = matches[0]
+    new_start = result.datetime_
+    duration = result.duration_minutes or 60
+    new_end = new_start + timedelta(minutes=duration)
+
+    update_event(
+        matched["id"],
+        start_at=new_start.isoformat(timespec="seconds"),
+        end_at=new_end.isoformat(timespec="seconds"),
+    )
+    time_str = _format_alarm_datetime(new_start)
+    return f"'{matched.get('title', '일정')}'을 {time_str}으로 변경했어요.", True
+
+
+def _handle_nlp_memo_save(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    title = result.title or result.raw_text
+    add_task(user_id=user_id, title=f"[메모] {title}")
+    return f"'{title}' 메모를 저장했어요.", True
+
+
+def _dispatch_nlp_intent(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    intent = result.intent
+    if intent == NlpIntent.EVENT_ADD:
+        return _handle_nlp_event_add(result, user_id)
+    if intent == NlpIntent.EVENT_DELETE:
+        return _handle_nlp_event_delete(result, user_id)
+    if intent == NlpIntent.EVENT_QUERY:
+        return _handle_nlp_event_query(result, user_id)
+    if intent == NlpIntent.EVENT_UPDATE:
+        return _handle_nlp_event_update(result, user_id)
+    if intent == NlpIntent.TASK_ADD:
+        return _handle_nlp_task_add(result, user_id)
+    if intent == NlpIntent.TASK_DONE:
+        return _handle_nlp_task_done(result, user_id)
+    if intent == NlpIntent.TASK_DELETE:
+        return _handle_nlp_task_delete(result, user_id)
+    if intent == NlpIntent.TASK_QUERY:
+        return _handle_nlp_task_query(result, user_id)
+    if intent == NlpIntent.REMINDER_SET:
+        return _handle_nlp_reminder_set(result, user_id)
+    if intent == NlpIntent.MEMO_SAVE:
+        return _handle_nlp_memo_save(result, user_id)
+    return "", False
+
+
 def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] | None]:
     diagnostics_keywords = (
         "서버 진단",
@@ -631,8 +905,35 @@ def respond_to_user_text(
                     payload["post_sync_error"] = repr(exc)
             return payload
 
+        nlp_result = nlp_parse(text)
+        if not nlp_result.needs_gpt:
+            nlp_answer, nlp_mutated = _dispatch_nlp_intent(nlp_result, user_id)
+            if nlp_answer:
+                payload = {
+                    "handled": True,
+                    "intent": f"nlp_{nlp_result.intent}",
+                    "answer": nlp_answer,
+                    "mutated": nlp_mutated,
+                    "confidence": round(nlp_result.confidence, 3),
+                    "checked_at": now_iso(),
+                    "history_used": len(history or []),
+                    "session_id": session_id,
+                }
+                if nlp_mutated:
+                    try:
+                        payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
+                    except Exception as exc:
+                        payload["post_sync_error"] = repr(exc)
+                return payload
+
         answer = _handle_general_chat(text, user_id=user_id, history=history)
         if answer:
+            try:
+                if nlp_result.intent != NlpIntent.UNKNOWN and nlp_result.confidence > 0.3:
+                    from .nlp.model_trainer import add_sample
+                    add_sample(text, nlp_result.intent)
+            except Exception:
+                pass
             return {
                 "handled": True,
                 "intent": "server_general_chat",
