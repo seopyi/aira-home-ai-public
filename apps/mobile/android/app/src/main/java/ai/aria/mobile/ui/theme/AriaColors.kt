@@ -37,6 +37,7 @@ internal val AriaDarkColorScheme = darkColorScheme(
     onSecondary = Color(0xFF07101F),
     tertiary = AriaPalette.Coral,
     onTertiary = Color.White,
+    surfaceTint = AriaPalette.Mint,
 
     background = AriaPalette.Navy0,
     onBackground = Color(0xFFEAF0FF),
@@ -55,6 +56,7 @@ internal val AriaLightColorScheme = lightColorScheme(
     onSecondary = Color(0xFF00201C),
     tertiary = AriaPalette.Coral,
     onTertiary = Color.White,
+    surfaceTint = Color(0xFF0B5CFF),
 
     background = AriaPalette.Sand,
     onBackground = AriaPalette.Ink,

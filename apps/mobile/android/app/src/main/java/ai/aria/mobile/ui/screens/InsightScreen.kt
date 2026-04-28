@@ -43,11 +43,11 @@ fun InsightScreen(
     ) {
         AriaScreenHeader(
             title = "인사이트",
-            subtitle = "숫자 나열보다 ‘패턴 해석’ 카드 중심으로 가요.",
+            subtitle = "숫자 나열보다 패턴과 해석이 먼저 보이도록 정리했어요.",
         )
 
         when (val s = state) {
-            UiState.Idle, UiState.Loading -> Text("불러오는 중…", modifier = Modifier.padding(top = 12.dp))
+            UiState.Idle, UiState.Loading -> Text("불러오는 중이에요...", modifier = Modifier.padding(top = 12.dp))
             is UiState.Error -> Text(s.message, modifier = Modifier.padding(top = 12.dp))
             is UiState.Success -> {
                 val conditionLabel = (s.data["condition_label"] as? String).orEmpty()
@@ -58,7 +58,7 @@ fun InsightScreen(
                 val headline = buildString {
                     if (conditionTotal != null) append("오늘 컨디션 ${conditionTotal}점")
                     if (conditionLabel.isNotBlank()) append(" · $conditionLabel")
-                }.ifBlank { "이번 주 리듬을 확인해요" }
+                }.ifBlank { "이번 주 리듬을 확인해보세요." }
 
                 Text(
                     text = headline,
@@ -68,9 +68,9 @@ fun InsightScreen(
 
                 AriaCard(modifier = Modifier.padding(top = 12.dp)) {
                     Row(modifier = Modifier.fillMaxWidth()) {
-                        MiniMetric(label = "평균 수면", value = if (avgSleep.isBlank()) "—" else avgSleep)
+                        MiniMetric(label = "평균 수면", value = if (avgSleep.isBlank()) "-" else avgSleep)
                         Spacer(Modifier.weight(1f))
-                        MiniMetric(label = "오늘 물", value = "${water}잔")
+                        MiniMetric(label = "오늘 물", value = "${water}컵")
                     }
                     Spacer(Modifier.padding(6.dp))
                     SoftBars(
@@ -136,4 +136,3 @@ private fun SoftBars(values: List<Float>, modifier: Modifier = Modifier) {
         bar(y2, safe.getOrElse(1) { 0f }, 0.55f)
     }
 }
-
