@@ -1,0 +1,145 @@
+import Foundation
+
+enum AriaError: LocalizedError {
+    case invalidURL
+    case invalidResponse
+    case httpError(Int)
+    case serverError(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL: return "잘못된 서버 주소예요."
+        case .invalidResponse: return "서버 응답을 이해할 수 없어요."
+        case .httpError(let code): return "서버 오류: HTTP \(code)"
+        case .serverError(let msg): return msg
+        }
+    }
+}
+
+struct HealthResponse: Decodable {
+    let ok: Bool
+    let service: String?
+    let checked_at: String?
+}
+
+struct AriaAPI {
+    let baseUrl: String
+
+    init(baseUrl: String) {
+        self.baseUrl = baseUrl.hasSuffix("/") ? baseUrl : baseUrl + "/"
+    }
+
+    func health() async throws -> HealthResponse {
+        let data = try await fetch("health")
+        return try JSONDecoder().decode(HealthResponse.self, from: data)
+    }
+
+    func today(userId: String = "default") async throws -> [String: Any] {
+        try await getDict("api/today", params: ["user_id": userId])
+    }
+
+    func listEvents(userId: String = "default", days: Int = 7) async throws -> [[String: Any]] {
+        try await getList("api/events", params: ["user_id": userId, "days": "\(days)"])
+    }
+
+    func listTasks(userId: String = "default") async throws -> [[String: Any]] {
+        try await getList("api/tasks", params: ["user_id": userId, "include_completed": "false"])
+    }
+
+    func completeTask(_ taskId: String) async throws -> [String: Any] {
+        try await request(method: "PATCH", path: "api/tasks/\(taskId)/done", body: [:])
+    }
+
+    func deleteTask(_ taskId: String) async throws -> [String: Any] {
+        try await request(method: "DELETE", path: "api/tasks/\(taskId)", body: nil)
+    }
+
+    func createTask(_ body: [String: Any]) async throws -> [String: Any] {
+        try await request(method: "POST", path: "api/tasks", body: body)
+    }
+
+    func listAlarms(userId: String = "default") async throws -> [[String: Any]] {
+        try await getList("api/alarms", params: ["user_id": userId])
+    }
+
+    func deleteAlarm(_ alarmId: String) async throws -> [String: Any] {
+        try await request(method: "DELETE", path: "api/alarms/\(alarmId)", body: nil)
+    }
+
+    func conditionToday(userId: String = "default") async throws -> [String: Any] {
+        try await getDict("api/condition/today", params: ["user_id": userId])
+    }
+
+    func sleepStats(userId: String = "default", days: Int = 7) async throws -> [String: Any] {
+        try await getDict("api/sleep/stats", params: ["user_id": userId, "days": "\(days)"])
+    }
+
+    func addWater(userId: String = "default") async throws -> [String: Any] {
+        try await request(method: "POST", path: "api/health/water?user_id=\(userId)", body: [:])
+    }
+
+    func assistantRespond(text: String, userId: String = "default") async throws -> [String: Any] {
+        try await request(method: "POST", path: "server/assistant/respond", body: [
+            "user_text": text,
+            "user_id": userId,
+        ])
+    }
+
+    func briefingToday(userId: String = "default") async throws -> [String: Any] {
+        try await getDict("server/briefing/today", params: ["user_id": userId])
+    }
+
+    // MARK: - Helpers
+
+    private func buildURL(_ path: String, params: [String: String] = [:]) throws -> URL {
+        var components = URLComponents(string: baseUrl + path)
+        if !params.isEmpty {
+            components?.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
+        }
+        guard let url = components?.url else { throw AriaError.invalidURL }
+        return url
+    }
+
+    private func fetch(_ path: String, params: [String: String] = [:]) async throws -> Data {
+        let url = try buildURL(path, params: params)
+        let (data, resp) = try await URLSession.shared.data(from: url)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw AriaError.httpError(http.statusCode)
+        }
+        return data
+    }
+
+    private func getDict(_ path: String, params: [String: String] = [:]) async throws -> [String: Any] {
+        let data = try await fetch(path, params: params)
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw AriaError.invalidResponse
+        }
+        return json
+    }
+
+    private func getList(_ path: String, params: [String: String] = [:]) async throws -> [[String: Any]] {
+        let data = try await fetch(path, params: params)
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            throw AriaError.invalidResponse
+        }
+        return json
+    }
+
+    private func request(method: String, path: String, body: [String: Any]?) async throws -> [String: Any] {
+        guard let url = URL(string: baseUrl + path) else { throw AriaError.invalidURL }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw AriaError.httpError(http.statusCode)
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw AriaError.invalidResponse
+        }
+        return json
+    }
+}
