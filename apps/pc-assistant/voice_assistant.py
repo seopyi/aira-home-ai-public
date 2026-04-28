@@ -10,6 +10,8 @@ Aria_home_ai - ARIA 음성 비서
  - 소스 코드 배포 → 이식 시 pip install + config 수정만 하면 됨
 """
 
+import builtins
+import concurrent.futures
 import json
 import logging
 import os
@@ -26,8 +28,10 @@ import io
 import numpy as np
 import webrtcvad
 from dotenv import load_dotenv
+from app_runtime import env_paths, logs_dir
 
-load_dotenv()
+for _env_path in env_paths():
+    load_dotenv(_env_path)
 import sounddevice as sd
 import soundfile as sf
 from openai import OpenAI
@@ -102,6 +106,19 @@ from intent_handlers import (
     RULES,
 )
 
+STT_INITIAL_PROMPT = (
+    "아리아 개인 AI 비서와의 한국어 음성 대화입니다. "
+    "자주 나오는 말: 아리아, 일정, 할 일, 알람, 깨워줘, 브리핑, 날씨, "
+    "출발, 집, 오늘, 내일, 모레, 오전, 오후."
+)
+
+COMMON_FALSE_TRANSCRIPTS = {
+    "시청해주셔서 감사합니다",
+    "시청해 주셔서 감사합니다",
+    "감사합니다",
+    "고맙습니다",
+}
+
 # FCM 푸시 (선택적 - firebase-admin 미설치 시 자동 비활성화)
 try:
     from fcm_sender import FCMSender as _FCMSender
@@ -118,8 +135,7 @@ error_logger = logging.getLogger("assistant_error") # 에러 로그
 if not logger.handlers: # 로그 핸들러가 없으면 생성
     logger.setLevel(logging.INFO) # 일반 로그 레벨
     error_logger.setLevel(logging.ERROR) # 에러 로그 레벨
-    _log_dir = Path(__file__).parent / "logs" # 로그 디렉토리
-    _log_dir.mkdir(parents=True, exist_ok=True) # 로그 디렉토리 생성
+    _log_dir = logs_dir() # 로그 디렉토리
     _fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s") # 로그 포맷
     # logging 라이브러리가 약속해놓은 예약 키워드들이다.
     fh = logging.FileHandler(_log_dir / "assistant.log", encoding="utf-8") # 일반 로그 파일
@@ -278,6 +294,7 @@ def _normalize_domain_text(text: str) -> str:
 
     normalized = normalized.replace('"', "").replace("'", "")
     normalized = re.sub(r"\s+", " ", normalized).strip()
+    normalized = re.sub(r"^(아리아|aria)[,.\s]*(야|아|야아)?\s*", "", normalized, flags=re.IGNORECASE).strip()
 
     normalized = re.sub(
         r"\b(새벽)\s*(\d{1,2})시",
@@ -310,6 +327,11 @@ def _normalize_domain_text(text: str) -> str:
         normalized = re.sub(r"맞처\s*줘", "맞춰줘", normalized)
         normalized = re.sub(r"맛춰\s*줘", "맞춰줘", normalized)
         normalized = re.sub(r"알람\s*좀", "알람", normalized)
+
+    if re.search(r"(일정|할\s*일|메모|기록|브리핑)", normalized):
+        normalized = re.sub(r"해 조", "해줘", normalized)
+        normalized = re.sub(r"알려 조", "알려줘", normalized)
+        normalized = re.sub(r"정리 해", "정리해", normalized)
 
     normalized = re.sub(r"\s+", " ", normalized).strip()
     return normalized
@@ -353,20 +375,28 @@ def record_audio_vad(
     start_time = time.time()
     speech_seen = False
     consecutive_speech = 0
-    min_speech_frames = 3
+    min_speech_frames = 5
+    noise_floor = 0.003
 
     frame_duration = 0.02  # 20ms (webrtcvad 권장)
     frame_size = int(SAMPLE_RATE * frame_duration)  # 샘플 개수
     block_duration = frame_duration
 
     def callback(indata, frames, time_info, status):
-        nonlocal audio_frames, silence_start, speech_seen, consecutive_speech
+        nonlocal audio_frames, silence_start, speech_seen, consecutive_speech, noise_floor
         if status:
             print(status, file=sys.stderr)
         # int16 PCM으로 변환 후 VAD 적용
-        pcm16 = (indata * 32767).astype(np.int16).tobytes()
+        frame = np.asarray(indata, dtype=np.float32)
+        if frame.ndim > 1:
+            frame = frame[:, 0]
+        rms = float(np.sqrt(np.mean(frame ** 2))) if frame.size else 0.0
+        observed = min(rms, noise_floor * 2.0 if noise_floor > 0 else rms)
+        noise_floor = (noise_floor * 0.985) + (observed * 0.015)
+        speech_gate = max(0.006, noise_floor * 2.1)
+        pcm16 = (np.clip(frame, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
         # webrtcvad는 정확히 10/20/30ms 프레임을 기대하므로, 잘 맞는 blocksize 사용
-        is_speech = vad.is_speech(pcm16, SAMPLE_RATE)
+        is_speech = vad.is_speech(pcm16, SAMPLE_RATE) and rms >= speech_gate
         audio_frames.append(pcm16)
         now = time.time()
         if is_speech:
@@ -470,12 +500,29 @@ def transcribe_with_whisper(client: OpenAI | None, audio_path: Path, session_id:
             model=WHISPER_MODEL,
             file=f,
             response_format="text",
+            language="ko",
+            prompt=STT_INITIAL_PROMPT,
         )
-    return transcript.text if hasattr(transcript, "text") else str(transcript)
+    text = transcript.text if hasattr(transcript, "text") else str(transcript)
+    if text.replace(".", "").strip() in COMMON_FALSE_TRANSCRIPTS:
+        logger.info("Whisper API 흔한 무음 환각 필터링: %r", text)
+        return ""
+    return text
 
 
 from user_profile import update_preference, build_profile_prompt, profile_summary
 from db.chat_history import save_turn, load_history, clear_history as clear_chat_history
+
+
+def _console_safe(value) -> str:
+    text = str(value)
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    return text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+
+
+def print(*args, **kwargs):  # type: ignore[override]
+    safe_args = tuple(_console_safe(arg) for arg in args)
+    return builtins.print(*safe_args, **kwargs)
 
 # ── 프로필 커스텀 도구 ────────────────────────────────────────────────────────
 PROFILE_TOOL = {
@@ -1566,6 +1613,9 @@ def main():
     except Exception:
         history = []
 
+    # 연속 노이즈 카운터 — 첫 번째는 조용히 무시, 두 번째부터 짧은 안내
+    _noise_count = 0
+
     def _stop_tts_playback() -> None:
         try:
             import local_tts
@@ -1663,22 +1713,22 @@ def main():
         nonlocal history
 
         if not transcribed or not transcribed.strip():
-            print("   ???뚯꽦??媛먯??섏? ?딆븯?듬땲??")
+            print("   음성이 감지되지 않았습니다.")
             return
 
         normalized_text = _normalize_domain_text(transcribed)
-        print(f"\n   ?뱷 ?몄떇??留? {normalized_text}")
+        print(f"\n   📝 인식된 말: {normalized_text}")
         logger.info("STT recognized text: raw=%r normalized=%r", transcribed, normalized_text)
 
         if not _is_valid_user_text(normalized_text):
             msg = _get_guard_response("noise")
             logger.info("User text filtered as noise. text=%r", normalized_text)
-            print(f"\n   ?쨼 AI ?묐떟:\n   {msg}\n")
+            print(f"\n   🤖 AI 응답:\n   {msg}\n")
             if TTS_ENABLED:
                 try:
                     _speak_tts_interruptible(msg, session_id=session_id)
                 except Exception as tts_err:
-                    print(f"   ??TTS ?ъ깮 ?ㅽ뙣: {tts_err}")
+                    print(f"   ⚠ TTS 재생 실패: {tts_err}")
                     error_logger.exception("TTS error (noise response)")
             return
 
@@ -1711,7 +1761,7 @@ def main():
             pass
 
         if _interrupted[0]:
-            print('   목소리를 끊으셨군요. 말쓰하시면 바로 들을게요.')
+            print('   목소리를 끊으셨군요. 말씀하시면 바로 들을게요.')
             _process_command()
 
     def _process_command(
@@ -1734,79 +1784,67 @@ def main():
         if prefilled_text and prefilled_text.strip():
             carry_over_text = prefilled_text.strip()
             carry_over_score = float((wake_payload or {}).get("match_score") or 0.0)
-            if _should_use_wake_carry_over(carry_over_text, match_score=carry_over_score):
+            if _voice_verifier.is_registered:
+                logger.info(
+                    "Wake carry-over ignored because speaker verification is active. text=%r",
+                    carry_over_text,
+                )
+            elif _should_use_wake_carry_over(carry_over_text, match_score=carry_over_score):
                 logger.info("Using wake carry-over command text: %r", carry_over_text)
                 _handle_transcribed_text(carry_over_text, session_id=session_id)
                 return
-            logger.info(
-                "Wake carry-over rejected. Falling back to live capture. text=%r score=%.3f",
-                carry_over_text,
-                carry_over_score,
-            )
+            else:
+                logger.info(
+                    "Wake carry-over rejected. Falling back to live capture. text=%r score=%.3f",
+                    carry_over_text,
+                    carry_over_score,
+                )
             _acknowledge_wake()
             time.sleep(0.18)
 
         audio_path = record_audio_vad(max_duration=12, silence_duration=1.1, vad_aggressiveness=2)
 
-        # 화자 인증
+        transcribed = ""
+
+        # 화자 인증이 켜져 있으면 인증과 STT를 병렬로 시작해 등록자 응답 지연을 줄인다.
         if _voice_verifier.is_registered:
             try:
                 audio_data, sr = sf.read(str(audio_path), dtype="float32")
                 if audio_data.ndim > 1:
                     audio_data = audio_data[:, 0]
-                v_result = _voice_verifier.verify(audio_data, sr)
-                if not v_result.is_me:
-                    print(
-                        f"   🔒 등록된 목소리가 아닙니다. "
-                        f"(유사도: {v_result.similarity:.0%} / 기준: {v_result.threshold:.0%})"
-                    )
-                    audio_path.unlink(missing_ok=True)
-                    return
-            except Exception:
-                pass
 
-        try:
-            transcribed = transcribe_with_whisper(client, audio_path, session_id=session_id)
-        finally:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                    verify_future = executor.submit(_voice_verifier.verify_target_speaker, audio_data, sr)
+                    stt_future = executor.submit(transcribe_with_whisper, client, audio_path, session_id)
+
+                    v_result = verify_future.result()
+                    if not v_result.is_me:
+                        stt_future.cancel()
+                        print(
+                            f"   🔒 등록된 목소리가 아닙니다. "
+                            f"(유사도: {v_result.similarity:.0%}, 등록자 비율: {v_result.owner_ratio:.0%} / 기준: {v_result.threshold:.0%})"
+                        )
+                        audio_path.unlink(missing_ok=True)
+                        return
+
+                    transcribed = stt_future.result()
+            except Exception:
+                error_logger.exception("Speaker verification path failed")
+                if _voice_verifier.is_registered:
+                    audio_path.unlink(missing_ok=True)
+                    print("   🔒 화자 인증 중 오류가 있어 이번 명령은 처리하지 않았어요.")
+                    return
+        else:
+            try:
+                transcribed = transcribe_with_whisper(client, audio_path, session_id=session_id)
+            finally:
+                audio_path.unlink(missing_ok=True)
+
+        if audio_path.exists():
             audio_path.unlink(missing_ok=True)
 
         _handle_transcribed_text(transcribed, session_id=session_id)
         return
-
-        if not transcribed or not transcribed.strip():
-            print("   ⚠ 음성이 감지되지 않았습니다.")
-            return
-
-        print(f"\n   📝 인식된 말: {transcribed}")
-        logger.info("STT recognized text: %r", transcribed)
-
-        if not _is_valid_user_text(transcribed):
-            msg = _get_guard_response("noise")
-            logger.info("User text filtered as noise. text=%r", transcribed)
-            print(f"\n   🤖 AI 응답:\n   {msg}\n")
-            if TTS_ENABLED:
-                try:
-                    _speak_tts_interruptible(msg, session_id=session_id)
-                except Exception as tts_err:
-                    print(f"   ⚠ TTS 재생 실패: {tts_err}")
-                    error_logger.exception("TTS error (noise response)")
-            return
-
-        answer, history = get_gpt_response(client, history, transcribed, session_id=session_id)
-        print(f"\n   🤖 AI 응답:\n   {answer}\n")
-
-        # 대화 DB 저장 (재시작 후 맥락 유지)
-        try:
-            save_turn(transcribed, answer)
-        except Exception:
-            pass
-
-        if TTS_ENABLED:
-            try:
-                speak_tts(client, answer, session_id=session_id)
-            except Exception as tts_err:
-                print(f"   ⚠ TTS 재생 실패: {tts_err}")
-                error_logger.exception("TTS error")
 
     try:
         if _wake_mode:

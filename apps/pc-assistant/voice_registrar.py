@@ -1,7 +1,7 @@
 """
 음성 등록 도구 - 주인 목소리 프로필 생성
 
-등록한 임베딩 평균값을 data/voice_profile.pkl 에 저장.
+등록한 샘플별 임베딩과 평균값을 data/voice_profile.pkl 에 저장.
 
 사용법:
     python voice_registrar.py               # 기본 5샘플 등록
@@ -26,11 +26,12 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
+from app_runtime import data_dir
 
 # ── config ──────────────────────────────────────────────────────────────────
 from config import SAMPLE_RATE, CHANNELS, INPUT_DEVICE
 
-PROFILE_PATH = Path(__file__).parent / "data" / "voice_profile.pkl"
+PROFILE_PATH = data_dir() / "voice_profile.pkl"
 
 # 등록 시 사용할 샘플 문장 (다양성 확보용)
 SAMPLE_PROMPTS = [
@@ -124,6 +125,7 @@ def register(name: str, num_samples: int = 5) -> None:
     mean_emb = np.mean(embeddings, axis=0)
     data = {
         "name": name,
+        "embeddings": [emb.tolist() for emb in embeddings],
         "mean_embedding": mean_emb.tolist(),
         "num_samples": len(embeddings),
     }
@@ -157,7 +159,13 @@ def verify_test(num_tests: int = 3) -> None:
 
     with open(PROFILE_PATH, "rb") as f:
         data = pickle.load(f)
-    mean_emb = np.array(data["mean_embedding"])
+    embeddings = data.get("embeddings")
+    if embeddings:
+        profile_embs = np.asarray(embeddings, dtype=np.float32)
+        mean_emb = np.mean(profile_embs, axis=0)
+    else:
+        mean_emb = np.asarray(data["mean_embedding"], dtype=np.float32)
+        profile_embs = np.asarray([mean_emb], dtype=np.float32)
     name = data.get("name", "주인")
 
     print(f"\n🔍 화자 인증 테스트 (등록자: {name})")
@@ -174,10 +182,13 @@ def verify_test(num_tests: int = 3) -> None:
             from resemblyzer import preprocess_wav
             wav = preprocess_wav(audio, source_sr=SAMPLE_RATE)
             emb = encoder.embed_utterance(wav)
-            sim = float(
+            mean_sim = float(
                 np.dot(emb, mean_emb)
                 / (np.linalg.norm(emb) * np.linalg.norm(mean_emb) + 1e-9)
             )
+            sample_norms = np.linalg.norm(profile_embs, axis=1) + 1e-9
+            sample_sims = np.dot(profile_embs, emb) / (sample_norms * (np.linalg.norm(emb) + 1e-9))
+            sim = max(mean_sim, float(np.max(sample_sims)))
             scores.append(sim)
             status = "✅ 본인" if sim >= DEFAULT_THRESHOLD else "❌ 타인"
             print(f"   유사도: {sim:.3f}  {status}  (기준: {DEFAULT_THRESHOLD})\n")

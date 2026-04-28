@@ -25,6 +25,17 @@ logger = logging.getLogger("local_stt")
 _MODEL = None
 _MODEL_LOCK = threading.Lock()
 _MODEL_SIZE = "base"
+_INITIAL_PROMPT = (
+    "아리아 개인 AI 비서와의 한국어 음성 대화입니다. "
+    "자주 나오는 말: 아리아, 일정, 할 일, 알람, 깨워줘, 브리핑, 날씨, "
+    "출발, 집, 오늘, 내일, 모레, 오전, 오후."
+)
+_COMMON_FALSE_TRANSCRIPTS = {
+    "시청해주셔서 감사합니다",
+    "시청해 주셔서 감사합니다",
+    "감사합니다",
+    "고맙습니다",
+}
 
 
 def _prepare_audio(audio_data: np.ndarray) -> np.ndarray:
@@ -118,8 +129,16 @@ def transcribe(audio_path: Path, language: str = "ko") -> str:
             beam_size=5,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 500},
+            initial_prompt=_INITIAL_PROMPT,
+            condition_on_previous_text=False,
+            no_speech_threshold=0.65,
+            compression_ratio_threshold=2.4,
+            log_prob_threshold=-1.0,
         )
         text = " ".join(seg.text.strip() for seg in segments).strip()
+        if text.replace(".", "").strip() in _COMMON_FALSE_TRANSCRIPTS:
+            logger.info("로컬 STT 흔한 무음 환각 필터링: %r", text)
+            return ""
 
         logger.info(
             "로컬 STT: %r (언어=%s, 신뢰도=%.2f)",
