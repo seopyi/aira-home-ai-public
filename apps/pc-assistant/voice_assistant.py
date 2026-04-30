@@ -37,6 +37,7 @@ import soundfile as sf
 from openai import OpenAI
 from time_utils import now_local
 
+from audio_input import VAD_COMPATIBLE_SAMPLE_RATES, choose_input_stream_config, resample_audio
 from config import (
     CHANNELS,
     GPT_MODEL,
@@ -47,6 +48,8 @@ from config import (
     SYSTEM_PROMPT,
     VOICE_SYSTEM_PROMPT,
     TTS_ENABLED,
+    ENABLE_AUTONOMOUS_TRIGGERS,
+    ENABLE_PROACTIVE_ALERTS,
     TEMP_FILENAME,
     TTS_MODEL,
     TTS_VOICE,
@@ -340,19 +343,25 @@ def _normalize_domain_text(text: str) -> str:
 def record_audio(duration_sec: int = RECORD_SECONDS) -> Path:
     """마이크로부터 오디오를 녹음하고 WAV 파일로 저장 (고정 길이)"""
     print(f"\n🎤 {duration_sec}초 동안 말씀해 주세요... (녹음 중)")
-    audio_data = sd.rec(
-        int(duration_sec * SAMPLE_RATE),
-        samplerate=SAMPLE_RATE,
+    stream_config = choose_input_stream_config(
+        INPUT_DEVICE,
+        requested_samplerate=SAMPLE_RATE,
         channels=CHANNELS,
+        candidate_samplerates=VAD_COMPATIBLE_SAMPLE_RATES,
+    )
+    audio_data = sd.rec(
+        int(duration_sec * stream_config.samplerate),
+        samplerate=stream_config.samplerate,
+        channels=stream_config.channels,
         dtype=np.float32,
-        device=INPUT_DEVICE,  # config에서 지정 (None=기본 장치)
+        device=stream_config.device,
     )
     sd.wait()
     print("   ✓ 녹음 완료. 처리 중...")
 
     audio_data = _prepare_audio_for_stt(audio_data)
     tmp_file = Path(tempfile.gettempdir()) / TEMP_FILENAME
-    sf.write(tmp_file, audio_data, SAMPLE_RATE)
+    sf.write(tmp_file, audio_data, stream_config.samplerate)
     return tmp_file
 
 
@@ -378,8 +387,15 @@ def record_audio_vad(
     min_speech_frames = 5
     noise_floor = 0.003
 
+    stream_config = choose_input_stream_config(
+        INPUT_DEVICE,
+        requested_samplerate=SAMPLE_RATE,
+        channels=CHANNELS,
+        candidate_samplerates=VAD_COMPATIBLE_SAMPLE_RATES,
+    )
+    actual_sample_rate = stream_config.samplerate
     frame_duration = 0.02  # 20ms (webrtcvad 권장)
-    frame_size = int(SAMPLE_RATE * frame_duration)  # 샘플 개수
+    frame_size = int(actual_sample_rate * frame_duration)  # 샘플 개수
     block_duration = frame_duration
 
     def callback(indata, frames, time_info, status):
@@ -396,7 +412,7 @@ def record_audio_vad(
         speech_gate = max(0.006, noise_floor * 2.1)
         pcm16 = (np.clip(frame, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
         # webrtcvad는 정확히 10/20/30ms 프레임을 기대하므로, 잘 맞는 blocksize 사용
-        is_speech = vad.is_speech(pcm16, SAMPLE_RATE) and rms >= speech_gate
+        is_speech = vad.is_speech(pcm16, actual_sample_rate) and rms >= speech_gate
         audio_frames.append(pcm16)
         now = time.time()
         if is_speech:
@@ -411,10 +427,10 @@ def record_audio_vad(
 
     try:
         with sd.InputStream(
-            samplerate=SAMPLE_RATE,
-            channels=CHANNELS,
+            samplerate=actual_sample_rate,
+            channels=stream_config.channels,
             dtype="float32",  # we convert to int16 ourselves
-            device=INPUT_DEVICE,
+            device=stream_config.device,
             blocksize=frame_size,
             callback=callback,
         ):
@@ -443,6 +459,8 @@ def record_audio_vad(
     # 다시 float32 numpy 배열로 변환해 Whisper에 넘긴다.
     pcm_bytes = b"".join(audio_frames)
     audio_data = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32767.0
+    if actual_sample_rate != SAMPLE_RATE:
+        audio_data = resample_audio(audio_data, actual_sample_rate, SAMPLE_RATE)
     audio_data = _prepare_audio_for_stt(audio_data)
     print("   ✓ 녹음 종료. 처리 중...")
 
@@ -929,11 +947,11 @@ def _should_use_wake_carry_over(text: str, match_score: float = 0.0) -> bool:
     return match_score >= 0.94 and len(normalized.replace(" ", "")) >= 5
 
 
-def _analyze_audio_signal(audio: np.ndarray) -> dict[str, float]:
+def _analyze_audio_signal(audio: np.ndarray, sample_rate: int = SAMPLE_RATE) -> dict[str, float]:
     arr = np.asarray(audio, dtype=np.float32)
     if arr.size == 0:
         return {"duration": 0.0, "rms": 0.0, "zcr": 1.0, "flatness": 1.0, "crest": 99.0, "activity": 0.0}
-    duration = arr.size / float(SAMPLE_RATE)
+    duration = arr.size / float(sample_rate)
     rms = float(np.sqrt(np.mean(arr ** 2)))
     peak = float(np.max(np.abs(arr)))
     crest = peak / (rms + 1e-6)
@@ -946,8 +964,8 @@ def _analyze_audio_signal(audio: np.ndarray) -> dict[str, float]:
     return {"duration": duration, "rms": rms, "zcr": zcr, "flatness": flatness, "crest": crest, "activity": activity}
 
 
-def _looks_like_barge_in_speech(audio: np.ndarray) -> bool:
-    stats = _analyze_audio_signal(audio)
+def _looks_like_barge_in_speech(audio: np.ndarray, sample_rate: int = SAMPLE_RATE) -> bool:
+    stats = _analyze_audio_signal(audio, sample_rate=sample_rate)
     if stats["duration"] < 0.24:
         return False
     if stats["rms"] < 0.006 and stats["activity"] < 0.14:
@@ -1559,18 +1577,20 @@ def main():
     _print_startup_banner(remote_server)
 
     # ── 선제적 알림 스레드 시작 ──────────────────────────────────────────
-    try:
-        from proactive_alert import start_alert_thread
-        start_alert_thread(client=client)
-    except Exception:
-        pass
+    if ENABLE_PROACTIVE_ALERTS:
+        try:
+            from proactive_alert import start_alert_thread
+            start_alert_thread(client=client)
+        except Exception:
+            pass
 
     # ── 자율 트리거 스레드 시작 ───────────────────────────────────────────
-    try:
-        from autonomous_triggers import start_trigger_thread
-        start_trigger_thread(client=client)
-    except Exception:
-        pass
+    if ENABLE_AUTONOMOUS_TRIGGERS:
+        try:
+            from autonomous_triggers import start_trigger_thread
+            start_trigger_thread(client=client)
+        except Exception:
+            pass
 
     from voice_verifier import VoiceVerifier
     _voice_verifier = VoiceVerifier()
@@ -1630,7 +1650,14 @@ def main():
     def _watch_for_barge_in(tts_thread) -> bool:
         vad = webrtcvad.Vad(2)
         frame_duration = 0.02
-        frame_size = int(SAMPLE_RATE * frame_duration)
+        stream_config = choose_input_stream_config(
+            INPUT_DEVICE,
+            requested_samplerate=SAMPLE_RATE,
+            channels=CHANNELS,
+            candidate_samplerates=VAD_COMPATIBLE_SAMPLE_RATES,
+        )
+        actual_sample_rate = stream_config.samplerate
+        frame_size = int(actual_sample_rate * frame_duration)
         consecutive_speech = 0
         noise_floor = 0.003
         recent_frames: deque[np.ndarray] = deque(maxlen=18)
@@ -1638,10 +1665,10 @@ def main():
 
         try:
             with sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                channels=CHANNELS,
+                samplerate=actual_sample_rate,
+                channels=stream_config.channels,
                 dtype="float32",
-                device=INPUT_DEVICE,
+                device=stream_config.device,
                 blocksize=frame_size,
             ) as stream:
                 while tts_thread.is_alive():
@@ -1658,7 +1685,7 @@ def main():
                     noise_floor = (noise_floor * 0.985) + (observed * 0.015)
                     speech_gate = max(0.007, noise_floor * 1.8)
                     pcm16 = (np.clip(frame, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
-                    is_speech = vad.is_speech(pcm16, SAMPLE_RATE) and rms >= speech_gate
+                    is_speech = vad.is_speech(pcm16, actual_sample_rate) and rms >= speech_gate
 
                     if is_speech:
                         if (time.time() - started_at) < 0.45:
@@ -1669,7 +1696,7 @@ def main():
 
                     if consecutive_speech >= 12:
                         candidate = np.concatenate(list(recent_frames)) if recent_frames else frame
-                        if _looks_like_barge_in_speech(candidate):
+                        if _looks_like_barge_in_speech(candidate, sample_rate=actual_sample_rate):
                             logger.info("Barge-in detected during TTS")
                             return True
                         consecutive_speech = max(0, consecutive_speech - 4)
@@ -1920,6 +1947,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-

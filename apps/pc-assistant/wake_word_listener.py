@@ -22,7 +22,12 @@ import numpy as np
 import sounddevice as sd
 import webrtcvad
 
-from config import CHANNELS, INPUT_DEVICE, SAMPLE_RATE
+from audio_input import (
+    VAD_COMPATIBLE_SAMPLE_RATES,
+    choose_input_stream_config,
+    resample_audio,
+)
+from config import CHANNELS, INPUT_DEVICE, SAMPLE_RATE, WAKE_DEBUG_TRANSCRIPTS
 
 logger = logging.getLogger("wake_word")
 
@@ -56,11 +61,11 @@ _SPEECH_THRESHOLD = 2
 _SILENCE_THRESHOLD = 10
 _MAX_CAPTURE_FRAMES = 180
 _OVERLAP_FRAMES = 32
-_RMS_THRESHOLD = 0.0035
+_RMS_THRESHOLD = 0.0024
 _LEAD_IN_FRAMES = 10
-_MIN_SPEECH_SECONDS = 0.22
-_FUZZY_MATCH_THRESHOLD = 0.78
-_WAKE_ONLY_MATCH_THRESHOLD = 0.72
+_MIN_SPEECH_SECONDS = 0.16
+_FUZZY_MATCH_THRESHOLD = 0.74
+_WAKE_ONLY_MATCH_THRESHOLD = 0.68
 _SHORT_COMMANDS = {
     "네",
     "응",
@@ -305,7 +310,7 @@ class WakeWordListener:
 
         return np.clip(arr, -1.0, 1.0)
 
-    def _analyze_signal(self, audio: np.ndarray) -> dict[str, float]:
+    def _analyze_signal(self, audio: np.ndarray, sample_rate: int) -> dict[str, float]:
         arr = np.asarray(audio, dtype=np.float32)
         if arr.size == 0:
             return {
@@ -317,7 +322,7 @@ class WakeWordListener:
                 "activity": 0.0,
             }
 
-        duration = arr.size / float(SAMPLE_RATE)
+        duration = arr.size / float(sample_rate)
         rms = float(np.sqrt(np.mean(arr ** 2))) if arr.size else 0.0
         peak = float(np.max(np.abs(arr))) if arr.size else 0.0
         crest = peak / (rms + 1e-6)
@@ -338,17 +343,17 @@ class WakeWordListener:
             "activity": activity,
         }
 
-    def _looks_like_speech(self, audio: np.ndarray) -> bool:
-        stats = self._analyze_signal(audio)
+    def _looks_like_speech(self, audio: np.ndarray, sample_rate: int) -> bool:
+        stats = self._analyze_signal(audio, sample_rate)
         if stats["duration"] < _MIN_SPEECH_SECONDS:
             return False
-        if stats["rms"] < 0.006 and stats["activity"] < 0.16:
+        if stats["rms"] < 0.0045 and stats["activity"] < 0.12:
             return False
-        if stats["activity"] < 0.10:
+        if stats["activity"] < 0.08:
             return False
-        if stats["zcr"] > 0.24 and stats["flatness"] > 0.62:
+        if stats["zcr"] > 0.27 and stats["flatness"] > 0.70:
             return False
-        if stats["crest"] > 6.8 and stats["duration"] < 0.55:
+        if stats["crest"] > 7.5 and stats["duration"] < 0.35:
             return False
         return True
 
@@ -358,8 +363,20 @@ class WakeWordListener:
             logger.error("WakeWordListener stopped because model did not load")
             return
 
+        try:
+            stream_config = choose_input_stream_config(
+                INPUT_DEVICE,
+                requested_samplerate=SAMPLE_RATE,
+                channels=CHANNELS,
+                candidate_samplerates=VAD_COMPATIBLE_SAMPLE_RATES,
+            )
+        except Exception:
+            logger.exception("WakeWordListener stopped because input stream config did not resolve")
+            return
+
+        actual_sample_rate = int(stream_config.samplerate)
         vad = webrtcvad.Vad(self._vad_aggressiveness)
-        frame_size = int(SAMPLE_RATE * _FRAME_MS / 1000)
+        frame_size = int(actual_sample_rate * _FRAME_MS / 1000)
 
         speech_frames: list[bytes] = []
         overlap_buffer: list[bytes] = []
@@ -377,14 +394,19 @@ class WakeWordListener:
 
         try:
             with sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                channels=CHANNELS,
+                samplerate=actual_sample_rate,
+                channels=stream_config.channels,
                 dtype="float32",
-                device=INPUT_DEVICE,
+                device=stream_config.device,
                 blocksize=frame_size,
                 callback=audio_callback,
             ):
-                logger.info("Wake-word microphone stream started")
+                logger.info(
+                    "Wake-word microphone stream started. device=%s samplerate=%s channels=%s",
+                    stream_config.device_name,
+                    actual_sample_rate,
+                    stream_config.channels,
+                )
                 while self._running:
                     try:
                         pcm16 = self._audio_queue.get(timeout=0.1)
@@ -401,7 +423,7 @@ class WakeWordListener:
 
                     speech_gate = max(_RMS_THRESHOLD, noise_floor * 1.35)
                     keepalive_gate = max(_RMS_THRESHOLD * 0.7, noise_floor * 1.1)
-                    vad_speech = vad.is_speech(pcm16, SAMPLE_RATE)
+                    vad_speech = vad.is_speech(pcm16, actual_sample_rate)
                     is_speech = (vad_speech and frame_rms >= speech_gate) or (
                         in_speech and frame_rms >= keepalive_gate
                     )
@@ -426,7 +448,7 @@ class WakeWordListener:
                         or len(speech_frames) >= _MAX_CAPTURE_FRAMES
                     ):
                         combined = overlap_buffer + speech_frames
-                        self._process_speech(model, combined)
+                        self._process_speech(model, combined, sample_rate=actual_sample_rate)
                         overlap_buffer = speech_frames[-_OVERLAP_FRAMES:]
                         speech_frames = []
                         in_speech = False
@@ -435,7 +457,7 @@ class WakeWordListener:
         except Exception:
             logger.exception("Wake-word microphone stream error")
 
-    def _process_speech(self, model, frames: list[bytes]) -> None:
+    def _process_speech(self, model, frames: list[bytes], *, sample_rate: int) -> None:
         if time.time() - self._last_triggered_at < self._cooldown:
             return
 
@@ -445,8 +467,10 @@ class WakeWordListener:
         try:
             pcm_bytes = b"".join(frames)
             audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32767.0
+            if sample_rate != SAMPLE_RATE:
+                audio = resample_audio(audio, sample_rate, SAMPLE_RATE)
             audio = self._prepare_audio(audio)
-            if not self._looks_like_speech(audio):
+            if not self._looks_like_speech(audio, SAMPLE_RATE):
                 logger.debug("Wake segment rejected as non-speech")
                 return
 
@@ -463,6 +487,8 @@ class WakeWordListener:
                 return
 
             normalized = self._normalize_text(text)
+            if WAKE_DEBUG_TRANSCRIPTS:
+                print(f"  [wake stt] {normalized!r}", flush=True)
             logger.debug("Wake-word candidate: %r", normalized)
 
             matched_kw, match_score = self._match_keyword(normalized)
