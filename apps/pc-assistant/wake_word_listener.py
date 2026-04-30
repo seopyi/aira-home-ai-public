@@ -27,7 +27,14 @@ from audio_input import (
     choose_input_stream_config,
     resample_audio,
 )
-from config import CHANNELS, INPUT_DEVICE, SAMPLE_RATE, WAKE_DEBUG_TRANSCRIPTS
+from config import (
+    CHANNELS,
+    INPUT_DEVICE,
+    SAMPLE_RATE,
+    WAKE_DEBUG_TRANSCRIPTS,
+    WAKE_STT_BEAM_SIZE,
+    WAKE_STT_MODEL,
+)
 
 logger = logging.getLogger("wake_word")
 
@@ -279,9 +286,9 @@ class WakeWordListener:
                 try:
                     from faster_whisper import WhisperModel
 
-                    logger.info("Loading faster-whisper tiny for wake word...")
+                    logger.info("Loading faster-whisper %s for wake word...", WAKE_STT_MODEL)
                     self._model = WhisperModel(
-                        "tiny",
+                        WAKE_STT_MODEL,
                         device="cpu",
                         compute_type="int8",
                     )
@@ -477,9 +484,10 @@ class WakeWordListener:
             segments, _ = model.transcribe(
                 audio,
                 language="ko",
-                beam_size=1,
+                beam_size=max(1, WAKE_STT_BEAM_SIZE),
                 vad_filter=False,
                 condition_on_previous_text=False,
+                temperature=0.0,
                 initial_prompt="아리아, 야 아리아, hey aria",
             )
             text = " ".join(seg.text.strip() for seg in segments).strip()
