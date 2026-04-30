@@ -182,8 +182,13 @@ private struct TodayRow: View {
                 Text(value)
                     .font(AriaTheme.body())
                     .foregroundColor(AriaTheme.textPrimary)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

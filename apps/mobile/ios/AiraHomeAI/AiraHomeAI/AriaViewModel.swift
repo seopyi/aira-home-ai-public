@@ -96,30 +96,13 @@ class AriaViewModel: ObservableObject {
         let tasks  = today["tasks"]  as? [[String: Any]] ?? []
         let alarms = today["alarms"] as? [[String: Any]] ?? []
 
-        func titles(_ list: [[String: Any]], keys: [String] = ["title"]) -> [String] {
-            list.compactMap { item in
-                keys.lazy.compactMap { item[$0] as? String }.first?.trimmingCharacters(in: .whitespaces)
-            }.filter { !$0.isEmpty }
-        }
-
-        let eventTitles = Array(titles(events).prefix(3))
-        let taskTitles  = Array(titles(tasks).prefix(2))
-        let alarmTitles = Array(titles(alarms, keys: ["title", "label"]).prefix(3))
-
-        let scheduleLine = eventTitles.isEmpty ? "오늘 잡힌 일정이 없어요." : eventTitles.joined(separator: " · ")
-        let remindersLine: String
-        if !alarmTitles.isEmpty { remindersLine = alarmTitles.joined(separator: " · ") }
-        else if !alarms.isEmpty { remindersLine = "알림 \(alarms.count)개가 있어요." }
-        else { remindersLine = "대기 중인 알림이 없어요." }
-        let notesLine = taskTitles.isEmpty ? "지금 적어두면 ARIA가 이어서 챙겨줄게요." : taskTitles.joined(separator: " · ")
-
         return TodayHomeSnapshot(
             eventCount: events.count,
             taskCount: tasks.count,
             alarmCount: alarms.count,
-            scheduleLine: scheduleLine,
-            remindersLine: remindersLine,
-            notesLine: notesLine
+            scheduleLine: summarizeEvents(events),
+            remindersLine: summarizeAlarms(alarms),
+            notesLine: summarizeTasks(tasks)
         )
     }
 
@@ -150,6 +133,101 @@ class AriaViewModel: ObservableObject {
         if s.alarmCount > 0 && s.eventCount == 0 && s.taskCount == 0 { return "알림이 \(s.alarmCount)개 조용히 기다리고 있어요." }
         if s.taskCount == 0 && s.eventCount == 0 && s.alarmCount == 0 { return "오늘은 비교적 여유로운 하루예요." }
         return "AI가 오늘 상태를 정리하고 있어요."
+    }
+
+    private func summarizeEvents(_ events: [[String: Any]]) -> String {
+        guard !events.isEmpty else { return "오늘 잡힌 일정이 없어요." }
+
+        let first = events[0]
+        let firstTime = shortTime(from: first["start_at"] as? String)
+        let firstTitle = compactDisplayTitle(from: first, keys: ["title"])
+
+        if events.count == 1 {
+            if let firstTime, let firstTitle {
+                return "\(firstTime) \(firstTitle)"
+            }
+            if let firstTime {
+                return "\(firstTime)에 일정이 하나 있어요."
+            }
+            if let firstTitle {
+                return firstTitle
+            }
+            return "오늘 일정이 하나 있어요."
+        }
+
+        if let firstTime {
+            return "오늘 일정 \(events.count)개가 있어요. 첫 일정은 \(firstTime)예요."
+        }
+        return "오늘 일정 \(events.count)개가 있어요."
+    }
+
+    private func summarizeAlarms(_ alarms: [[String: Any]]) -> String {
+        guard !alarms.isEmpty else { return "대기 중인 알림이 없어요." }
+
+        let first = alarms[0]
+        let firstTime = shortTime(from: first["trigger_at"] as? String)
+        let firstTitle = compactDisplayTitle(from: first, keys: ["title", "label"])
+
+        if alarms.count == 1 {
+            if let firstTime, let firstTitle {
+                return "\(firstTime) \(firstTitle)"
+            }
+            if let firstTime {
+                return "\(firstTime)에 울릴 알림이 있어요."
+            }
+            if let firstTitle {
+                return firstTitle
+            }
+            return "대기 중인 알림이 하나 있어요."
+        }
+
+        if let firstTime {
+            return "알림 \(alarms.count)개가 있어요. 가장 가까운 건 \(firstTime)예요."
+        }
+        return "알림 \(alarms.count)개가 있어요."
+    }
+
+    private func summarizeTasks(_ tasks: [[String: Any]]) -> String {
+        guard !tasks.isEmpty else { return "지금 적어두면 ARIA가 이어서 챙겨줄게요." }
+
+        let first = tasks[0]
+        if tasks.count == 1, let firstTitle = compactDisplayTitle(from: first, keys: ["title"]) {
+            return firstTitle
+        }
+
+        if let firstTitle = compactDisplayTitle(from: first, keys: ["title"]) {
+            return "할 일 \(tasks.count)개가 있어요. 먼저 \(firstTitle)"
+        }
+        return "할 일 \(tasks.count)개가 남아 있어요."
+    }
+
+    private func compactDisplayTitle(from item: [String: Any], keys: [String]) -> String? {
+        guard let raw = keys.lazy.compactMap({ item[$0] as? String }).first else { return nil }
+        let normalized = raw
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !normalized.isEmpty else { return nil }
+        guard normalized.count <= 22 else { return nil }
+        guard normalized.split(separator: " ").count <= 4 else { return nil }
+
+        let sentencePunctuation = CharacterSet(charactersIn: ".?!,:;\"'…")
+        guard normalized.rangeOfCharacter(from: sentencePunctuation) == nil else { return nil }
+        return normalized
+    }
+
+    private func shortTime(from iso: String?) -> String? {
+        guard let iso else { return nil }
+
+        if iso.count >= 16 {
+            let index = iso.index(iso.startIndex, offsetBy: 11)
+            let end = iso.index(index, offsetBy: 5, limitedBy: iso.endIndex) ?? iso.endIndex
+            let candidate = String(iso[index..<end])
+            if candidate.count == 5 {
+                return candidate
+            }
+        }
+        return nil
     }
 }
 
