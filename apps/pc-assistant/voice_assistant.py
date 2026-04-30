@@ -40,6 +40,9 @@ from time_utils import now_local
 from audio_input import VAD_COMPATIBLE_SAMPLE_RATES, choose_input_stream_config, resample_audio
 from config import (
     CHANNELS,
+    COMMAND_END_SILENCE_SEC,
+    COMMAND_MAX_RECORD_SEC,
+    COMMAND_MIN_SPEECH_SEC,
     GPT_MODEL,
     INPUT_DEVICE,
     MAX_HISTORY_PAIRS,
@@ -381,10 +384,12 @@ def record_audio_vad(
     vad = webrtcvad.Vad(vad_aggressiveness)
     audio_frames: list[bytes] = []
     silence_start: float | None = None
+    last_speech_at: float | None = None
     start_time = time.time()
     speech_seen = False
     consecutive_speech = 0
     min_speech_frames = 5
+    speech_frame_count = 0
     noise_floor = 0.003
 
     stream_config = choose_input_stream_config(
@@ -397,9 +402,10 @@ def record_audio_vad(
     frame_duration = 0.02  # 20ms (webrtcvad 권장)
     frame_size = int(actual_sample_rate * frame_duration)  # 샘플 개수
     block_duration = frame_duration
+    min_speech_seconds = max(COMMAND_MIN_SPEECH_SEC, min_speech_frames * frame_duration)
 
     def callback(indata, frames, time_info, status):
-        nonlocal audio_frames, silence_start, speech_seen, consecutive_speech, noise_floor
+        nonlocal audio_frames, silence_start, speech_seen, consecutive_speech, noise_floor, last_speech_at, speech_frame_count
         if status:
             print(status, file=sys.stderr)
         # int16 PCM으로 변환 후 VAD 적용
@@ -409,7 +415,7 @@ def record_audio_vad(
         rms = float(np.sqrt(np.mean(frame ** 2))) if frame.size else 0.0
         observed = min(rms, noise_floor * 2.0 if noise_floor > 0 else rms)
         noise_floor = (noise_floor * 0.985) + (observed * 0.015)
-        speech_gate = max(0.006, noise_floor * 2.1)
+        speech_gate = max(0.005, noise_floor * 1.6)
         pcm16 = (np.clip(frame, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
         # webrtcvad는 정확히 10/20/30ms 프레임을 기대하므로, 잘 맞는 blocksize 사용
         is_speech = vad.is_speech(pcm16, actual_sample_rate) and rms >= speech_gate
@@ -417,8 +423,10 @@ def record_audio_vad(
         now = time.time()
         if is_speech:
             consecutive_speech += 1
+            speech_frame_count += 1
             if consecutive_speech >= min_speech_frames:
                 speech_seen = True
+                last_speech_at = now
             silence_start = None
         else:
             consecutive_speech = 0
@@ -437,12 +445,21 @@ def record_audio_vad(
             while True:
                 sd.sleep(int(block_duration * 1000))
                 now = time.time()
+                spoken_duration = speech_frame_count * frame_duration
+                adaptive_silence = silence_duration
+                if spoken_duration < 1.5:
+                    adaptive_silence = max(adaptive_silence, silence_duration + 0.55)
+                elif spoken_duration < 3.0:
+                    adaptive_silence = max(adaptive_silence, silence_duration + 0.25)
                 # 최소 1초 이상은 들어보고 판단 (너무 빨리 끊기지 않도록)
                 if (
                     speech_seen
                     and silence_start is not None
-                    and (now - silence_start) >= silence_duration
-                    and (now - start_time) > 1.0
+                    and last_speech_at is not None
+                    and spoken_duration >= min_speech_seconds
+                    and (now - silence_start) >= adaptive_silence
+                    and (now - last_speech_at) >= adaptive_silence
+                    and (now - start_time) > 1.1
                 ):
                     break
                 if (now - start_time) >= max_duration:
@@ -1829,7 +1846,11 @@ def main():
             _acknowledge_wake()
             time.sleep(0.18)
 
-        audio_path = record_audio_vad(max_duration=12, silence_duration=1.1, vad_aggressiveness=2)
+        audio_path = record_audio_vad(
+            max_duration=COMMAND_MAX_RECORD_SEC,
+            silence_duration=COMMAND_END_SILENCE_SEC,
+            vad_aggressiveness=2,
+        )
 
         transcribed = ""
 
