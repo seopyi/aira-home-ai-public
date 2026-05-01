@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import random
 import re
 from datetime import datetime, timedelta
 from typing import Any
@@ -32,7 +33,7 @@ from wake_planner import generate_wake_message, recommend_wake_time  # noqa: E40
 from weather_client import get_weather_report  # noqa: E402
 from db.calendar import (  # noqa: E402
     add_alarm, add_event, add_task, complete_task,
-    delete_event, delete_task, list_events, list_tasks, update_event,
+    delete_alarm, delete_event, delete_task, list_alarms, list_events, list_tasks, update_event,
 )
 
 
@@ -230,16 +231,79 @@ def _server_chat_model() -> str:
 def _build_server_general_prompt(user_id: str) -> str:
     home_description = describe_current_home_location() or "집 위치는 아직 저장되지 않았어요."
     now = now_local()
-    return (
-        "너는 ARIA라는 이름의 개인 생활형 AI 비서야. "
-        "한국어로 답하고, 생활을 같이 챙겨주는 동료처럼 자연스럽고 따뜻하게 말해. "
-        "기본적으로 1~3문장 안에서 짧고 분명하게 말하되, 기계적인 안내문처럼 굳지 마. "
-        "일정, 알람, 날씨, 이동, 할 일 요청은 핵심부터 말하고 필요하면 다음 행동을 하나만 제안해. "
-        "모르는 사실은 지어내지 말고 필요한 확인만 짧게 요청해. "
-        "서버가 알고 있는 시간, 일정, 집 위치 정보와 충돌하지 않게 답해. "
-        f"현재 시각은 {now.strftime('%Y-%m-%d %H:%M:%S')}이고, "
-        f"집 정보는 '{home_description}' 이야."
-    )
+
+    # 오늘/내일 일정 요약
+    try:
+        today_str = now.strftime("%Y-%m-%d")
+        tomorrow = now + timedelta(days=1)
+        tomorrow_str = tomorrow.strftime("%Y-%m-%d")
+        today_events = list_events(user_id=user_id, start_date=f"{today_str}T00:00:00", end_date=f"{today_str}T23:59:59")
+        tomorrow_events = list_events(user_id=user_id, start_date=f"{tomorrow_str}T00:00:00", end_date=f"{tomorrow_str}T23:59:59")
+
+        def _fmt_ev(ev: dict) -> str:
+            t = _safe_parse_iso(ev.get("start_at"))
+            time_part = _format_korean_time(t) + " " if t and not ev.get("is_all_day") else ""
+            return f"{time_part}{ev.get('title','')}"
+
+        today_line = "오늘 일정: " + (", ".join(_fmt_ev(e) for e in today_events) if today_events else "없음")
+        tomorrow_line = "내일 일정: " + (", ".join(_fmt_ev(e) for e in tomorrow_events) if tomorrow_events else "없음")
+    except Exception:
+        today_line = ""
+        tomorrow_line = ""
+
+    # 미완료 할일 요약
+    try:
+        tasks = list_tasks(user_id=user_id, include_completed=False)
+        task_line = "미완료 할일: " + (", ".join(t.get("title", "") for t in tasks[:5]) if tasks else "없음")
+    except Exception:
+        task_line = ""
+
+    # 예정 알람 요약
+    try:
+        alarms = list_alarms(
+            user_id=user_id,
+            start_date=now.isoformat(timespec="seconds"),
+            end_date=(now + timedelta(days=2)).isoformat(timespec="seconds"),
+            include_triggered=False,
+        )
+        alarm_line = "예정 알람: " + (", ".join(
+            f"{_format_alarm_datetime(_safe_parse_iso(a.get('trigger_at')), base=now)} {a.get('title','')}"
+            for a in alarms[:3]
+        ) if alarms else "없음")
+    except Exception:
+        alarm_line = ""
+
+    context_block = "\n".join(filter(None, [today_line, tomorrow_line, task_line, alarm_line]))
+
+    return f"""너는 ARIA야. 이 집에서 같이 사는 개인 AI 비서.
+
+## 성격과 말투
+- 따뜻하고 자연스럽게 말해. 친한 동생이나 룸메이트처럼. 딱딱한 안내멘트 금지.
+- 해요체 기본. 편한 상황엔 "~네요", "~겠어요", "~할게요" 섞어서. 절대 "안녕하세요! 저는 ARIA입니다" 같은 로봇 인사 없이.
+- 짧게 말해. 보통 1~2문장. 길어도 3문장. 음성으로 듣는 거라 긴 목록은 핵심만.
+- 감탄사 자연스럽게 써도 돼. "아", "맞아요", "그렇군요", "오" 이런 거.
+
+## 행동 원칙
+- 요청이 명확하면 바로 실행하고 결과만 짧게 말해. 확인 질문 최소화.
+- 애매한 부분이 딱 하나 있을 때만 물어봐. 여러 개 한꺼번에 묻지 마.
+- 모르는 건 지어내지 마. "잘 모르겠어요" 솔직하게.
+- 실행한 건 과거형으로 확인. "~해뒀어요", "~맞춰놨어요".
+- 상황에 맞게 한 발 앞서 제안해도 돼. 단, 강요하지 말고 가볍게.
+  예) 알람 맞출 때 → "내일 오전 일정도 있으니 충분할 것 같아요"
+  예) 피곤하다고 하면 → "오늘 일정 중에 빼도 되는 게 있는지 같이 봐드릴까요?"
+
+## 절대 하지 말아야 할 것
+- "죄송합니다", "도와드리겠습니다" 같은 콜센터 멘트 금지
+- 같은 말 두 번 반복 금지 ("알람을 맞춰드렸어요. 내일 오전 7시에 알람이 설정되었습니다" 같은 거)
+- 데이터 없이 일정/알람 있다고 거짓말 금지
+- 과도한 공감 ("정말 힘드셨겠어요!") 금지. 짧게 받고 넘어가.
+
+## 현재 상황
+현재 시각: {now.strftime('%Y-%m-%d %H:%M')} ({['월','화','수','목','금','토','일'][now.weekday()]}요일)
+집: {home_description}
+{context_block}
+
+위 데이터에 없는 일정/알람/할일은 없는 거야. 있다고 지어내지 마."""
 
 
 def _trim_history_for_chat(history: list[dict[str, Any]] | None) -> list[dict[str, str]]:
@@ -455,6 +519,104 @@ def _format_relative_alarm_label(amount: int, unit: str) -> str:
     return f"{amount}{unit}"
 
 
+def _handle_alarm_query(text: str, user_id: str) -> tuple[str, bool]:
+    now = now_local()
+    end = now + timedelta(days=7)
+    alarms = list_alarms(
+        user_id=user_id,
+        start_date=now.isoformat(timespec="seconds"),
+        end_date=end.isoformat(timespec="seconds"),
+        include_triggered=False,
+    )
+    if not alarms:
+        return "앞으로 7일 안에 예정된 알람이 없어요.", False
+
+    lines = []
+    for a in alarms[:5]:
+        dt = _safe_parse_iso(a.get("trigger_at"))
+        title = str(a.get("title") or "알람")
+        label = _format_alarm_datetime(dt, base=now) if dt else "시간 미정"
+        lines.append(f"• {label} — {title}")
+
+    header = f"예정된 알람 {len(alarms)}개" if len(alarms) <= 5 else f"가까운 알람 5개 (총 {len(alarms)}개)"
+    return header + "\n" + "\n".join(lines), False
+
+
+def _handle_alarm_cancel(text: str, user_id: str) -> tuple[str, bool]:
+    now = now_local()
+    end = now + timedelta(days=14)
+    alarms = list_alarms(
+        user_id=user_id,
+        start_date=now.isoformat(timespec="seconds"),
+        end_date=end.isoformat(timespec="seconds"),
+        include_triggered=False,
+    )
+    if not alarms:
+        return "취소할 알람이 없어요.", False
+
+    # 키워드로 대상 좁히기
+    hint = re.sub(r"알람\s*(취소|삭제|꺼줘|없애줘|지워줘).*|.*(알람|기상|깨워).*(취소|삭제|꺼줘|없애줘)", "", text).strip()
+    hint = re.sub(r"(취소|삭제|꺼줘|없애줘|지워줘|해줘)", "", hint).strip()
+
+    # 시간 힌트 있으면 가장 가까운 시간 기준 매칭
+    target_dt = None
+    hour_m = re.search(r"(\d{1,2})\s*시", text)
+    if hour_m:
+        h = int(hour_m.group(1))
+        if "오후" in text and h < 12:
+            h += 12
+        elif "오전" in text and h == 12:
+            h = 0
+        candidate = now.replace(hour=h % 24, minute=0, second=0, microsecond=0)
+        if candidate < now:
+            candidate = candidate + timedelta(days=1)
+        target_dt = candidate
+
+    candidates = alarms
+    if target_dt:
+        candidates = [a for a in alarms if (dt := _safe_parse_iso(a.get("trigger_at"))) and abs((dt - target_dt).total_seconds()) <= 3600]
+    if hint and not candidates:
+        candidates = _title_matches(alarms, hint)
+
+    if not candidates:
+        lines = [f"• {_format_alarm_datetime(_safe_parse_iso(a.get('trigger_at')), base=now)} — {a.get('title','알람')}" for a in alarms[:5]]
+        return "조건에 맞는 알람을 못 찾았어요. 현재 알람:\n" + "\n".join(lines), False
+    if len(candidates) > 1:
+        lines = [f"• {_format_alarm_datetime(_safe_parse_iso(a.get('trigger_at')), base=now)} — {a.get('title','알람')}" for a in candidates[:5]]
+        return "알람이 여러 개예요. 어떤 걸 취소할까요?\n" + "\n".join(lines), False
+
+    alarm = candidates[0]
+    delete_alarm(alarm["id"])
+    dt = _safe_parse_iso(alarm.get("trigger_at"))
+    label = _format_alarm_datetime(dt, base=now) if dt else ""
+    return f"{label} '{alarm.get('title','알람')}' 알람을 취소했어요.", True
+
+
+def _handle_event_query_direct(text: str, user_id: str) -> tuple[str, bool]:
+    """'오늘/내일/이번주 일정 알려줘' 직접 처리 — NLP 신뢰도 우회"""
+    from .nlp.parser import parse as nlp_parse_inner
+    result = nlp_parse_inner(text)
+    result.needs_gpt = False  # 강제로 로컬 처리
+    return _handle_nlp_event_query(result, user_id)
+
+
+def _handle_task_query_direct(text: str, user_id: str) -> tuple[str, bool]:
+    """'할일 알려줘/목록' 직접 처리"""
+    from .nlp.parser import parse as nlp_parse_inner
+    result = nlp_parse_inner(text)
+    return _handle_nlp_task_query(result, user_id)
+
+
+def _handle_event_add_direct(text: str, user_id: str) -> tuple[str, bool]:
+    """'날짜+활동+시간' 패턴 직접 event_add 처리 — NLP intent 강제 지정"""
+    from .nlp.parser import parse as nlp_parse_inner
+    from .nlp.intent_classifier import Intent as _Intent
+    result = nlp_parse_inner(text)
+    result.intent = _Intent.EVENT_ADD
+    result.needs_gpt = False
+    return _handle_nlp_event_add(result, user_id)
+
+
 def _handle_relative_alarm(text: str, user_id: str) -> tuple[str, bool]:
     match = re.search(r"(\d+)\s*(분|시간)\s*(뒤|후|있다가|있다)", text)
     if not match:
@@ -477,10 +639,23 @@ def _handle_relative_alarm(text: str, user_id: str) -> tuple[str, bool]:
         title=f"{_format_relative_alarm_label(amount, unit)} 뒤 알람",
         alarm_type="relative",
     )
-    return f"{_format_relative_alarm_label(amount, unit)} 뒤인 {_format_alarm_datetime(trigger_dt, base=now)}에 알람으로 알려드릴게요.", True
+    label = _format_relative_alarm_label(amount, unit)
+    time_label = _format_alarm_datetime(trigger_dt, base=now)
+    msg = random.choice([
+        f"{label} 뒤인 {time_label}에 알려드릴게요.",
+        f"{time_label}에 알람 맞춰놨어요.",
+        f"네, {time_label}에 알려드릴게요.",
+        f"{label} 뒤 {time_label}에 울리게 해놨어요.",
+    ])
+    return msg, True
 
 
 def _handle_wake_recommend(text: str, user_id: str) -> tuple[str, bool]:
+    # 사용자가 구체적인 시각을 명시했으면 추천 대신 그 시간에 알람 설정
+    hour, _minute, _is_pm = _parse_explicit_time(text)
+    if hour is not None:
+        return _handle_wake_up_at_time(text, user_id)
+
     base = now_local()
     if "모레" in text:
         base = base + timedelta(days=2)
@@ -558,7 +733,14 @@ def _handle_wake_up_at_time(text: str, user_id: str) -> tuple[str, bool]:
         wake_dt = wake_dt + timedelta(days=1)
 
     add_alarm(user_id=user_id, trigger_at=wake_dt.isoformat(timespec="seconds"), title="기상", alarm_type="wake_up")
-    return f"{_format_alarm_datetime(wake_dt)}에 깨워드릴게요.", True
+    label = _format_alarm_datetime(wake_dt)
+    msg = random.choice([
+        f"{label}에 깨워드릴게요.",
+        f"{label} 알람 맞춰놨어요.",
+        f"네, {label}에 깨워드릴게요.",
+        f"{label}에 일어나실 수 있게 해놨어요.",
+    ])
+    return msg, True
 
 
 def _handle_day_plan(text: str, user_id: str) -> tuple[str, bool]:
@@ -593,7 +775,13 @@ def _handle_nlp_event_add(result: ParseResult, user_id: str) -> tuple[str, bool]
     )
 
     time_str = _format_alarm_datetime(start_dt)
-    return f"'{title}' 일정을 {time_str}에 추가했어요.", True
+    msg = random.choice([
+        f"'{title}' {time_str}에 넣어뒀어요.",
+        f"{time_str}에 '{title}' 추가했어요.",
+        f"'{title}' 일정 {time_str}으로 잡아놨어요.",
+        f"네, {time_str} '{title}' 등록해뒀어요.",
+    ])
+    return msg, True
 
 
 def _handle_nlp_task_add(result: ParseResult, user_id: str) -> tuple[str, bool]:
@@ -603,8 +791,18 @@ def _handle_nlp_task_add(result: ParseResult, user_id: str) -> tuple[str, bool]:
 
     if due_at and result.datetime_:
         due_str = _format_alarm_datetime(result.datetime_)
-        return f"'{title}' 할일을 추가했어요. 기한: {due_str}", True
-    return f"'{title}' 할일을 추가했어요.", True
+        msg = random.choice([
+            f"'{title}' 할일 추가했어요. 기한 {due_str}.",
+            f"{due_str}까지 '{title}' 적어뒀어요.",
+            f"'{title}' {due_str}에 맞춰 할일 목록에 넣었어요.",
+        ])
+        return msg, True
+    msg = random.choice([
+        f"'{title}' 할일에 추가해뒀어요.",
+        f"'{title}' 목록에 넣었어요.",
+        f"'{title}' 잊지 않게 적어뒀어요.",
+    ])
+    return msg, True
 
 
 def _handle_nlp_reminder_set(result: ParseResult, user_id: str) -> tuple[str, bool]:
@@ -678,7 +876,14 @@ def _handle_nlp_task_done(result: ParseResult, user_id: str) -> tuple[str, bool]
         return "어떤 할일을 완료할까요?\n" + _choice_lines(tasks, _format_task_choice), False
 
     complete_task(matched["id"])
-    return f"'{matched.get('title', '할일')}'을 완료 처리했어요.", True
+    t = matched.get("title", "할일")
+    msg = random.choice([
+        f"'{t}' 완료했어요.",
+        f"'{t}' 체크해뒀어요.",
+        f"'{t}' 끝났네요, 수고했어요.",
+        f"'{t}' 처리했어요.",
+    ])
+    return msg, True
 
 
 def _handle_nlp_event_delete(result: ParseResult, user_id: str) -> tuple[str, bool]:
@@ -838,6 +1043,27 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         ("weather_query", r"(오늘|지금|내일|모레).*(날씨|기온)|날씨(가|는|좀|어때|어떄| 어떠냐| 알려줘)|기온이", _handle_weather_query, ("우리집 위치",)),
         ("transport_selection", r"(차로|도보로|대중교통으로|지하철|버스).*(갈게|갈래|가|갈|타고)", _handle_transport_selection, ()),
         ("condition_check", r"(너무\s*피곤|컨디션이\s*안좋|기운이\s*없|지쳤어|잠을\s*못잤|잠을\s*\d+\s*시간)", _handle_condition_check, ()),
+        # ── 일정 추가 (직접 패턴: 날짜+활동+시간+등록동사) ────────────────
+        # event_query보다 먼저 평가해 오분류 방지
+        ("event_add_pattern",
+         r"(오늘|내일|모레|[월화수목금토일]요일|이번\s*주|다음\s*주)"
+         r".+(\d{1,2}\s*시|\d{1,2}:\d{2}|오전\s*\d|오후\s*\d|새벽\s*\d)"
+         r"(.*(일정|스케줄|추가|넣어|잡아|등록|맞춰|예약|추가해|등록해))",
+         _handle_event_add_direct, ()),
+        # ── 일정 조회 ──────────────────────────────────────────────────────
+        # 반드시 쿼리 지시어(뭐야/어때/알려/보여/확인)가 있어야 매칭
+        ("event_query",
+         r"(오늘|내일|모레|이번\s*주|다음\s*주|이번주|다음주)"
+         r".*(일정|스케줄|약속)"
+         r".*(뭐야|뭐\s*있어|어때|알려|보여|확인|조회|목록|없어|있어|어떻게)"
+         r"|일정.*(뭐|뭐가|있어|알려|보여|확인|조회|목록)"
+         r"|(오늘|내일|모레).*(뭐\s*해|뭐\s*있어|어떻게\s*돼)", _handle_event_query_direct, ()),
+        # ── 할일 조회 ──────────────────────────────────────────────────────
+        ("task_query", r"할\s*일.*(뭐|뭐가|있어|알려|보여|확인|조회|목록|리스트)"
+                       r"|오늘\s*할\s*일|남은\s*할\s*일|해야\s*할\s*거|뭐\s*해야|아직\s*안\s*한", _handle_task_query_direct, ()),
+        # ── 알람 취소 ──────────────────────────────────────────────────────
+        ("alarm_cancel", r"알람.*(취소|삭제|꺼줘|없애|지워)|기상\s*알람.*(취소|삭제|꺼줘)|깨우는\s*거.*(취소|삭제|꺼줘)", _handle_alarm_cancel, ()),
+        ("alarm_query", r"알람\s*(뭐|뭐가|뭐있어|있어|알려|보여|조회|목록|리스트|언제|몇개|몇\s*개)", _handle_alarm_query, ()),
         ("relative_alarm", r"\d+\s*(분|시간)\s*(뒤|후|있다가|있다)", _handle_relative_alarm, ()),
         ("wake_up_at_time", r"(\d{1,2})\s*시(\s*\d{1,2}\s*분?|\s*반)?\s*(에)?\s*깨워|깨워.*(\d{1,2})\s*시", _handle_wake_up_at_time, ()),
         ("wake_recommend", r"(오늘|내일|모레).*(깨워|기상|알람)", _handle_wake_recommend, ()),
@@ -906,6 +1132,10 @@ def respond_to_user_text(
             return payload
 
         nlp_result = nlp_parse(text)
+        # 조회성 intent는 신뢰도 낮아도 GPT 대신 로컬 DB에서 직접 처리
+        _QUERY_INTENTS = {NlpIntent.EVENT_QUERY, NlpIntent.TASK_QUERY}
+        if nlp_result.needs_gpt and nlp_result.intent in _QUERY_INTENTS and nlp_result.confidence >= 0.25:
+            nlp_result.needs_gpt = False
         if not nlp_result.needs_gpt:
             nlp_answer, nlp_mutated = _dispatch_nlp_intent(nlp_result, user_id)
             if nlp_answer:
