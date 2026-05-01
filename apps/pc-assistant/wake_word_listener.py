@@ -54,8 +54,6 @@ WAKE_ALIASES = [
     "야 아리아",
     "헤이 아리아",
     "하이 아리아",
-    "아리야",
-    "아리어",
     "aria",
     "hey aria",
     "hi aria",
@@ -71,8 +69,8 @@ _OVERLAP_FRAMES = 32
 _RMS_THRESHOLD = 0.0024
 _LEAD_IN_FRAMES = 10
 _MIN_SPEECH_SECONDS = 0.16
-_FUZZY_MATCH_THRESHOLD = 0.74
-_WAKE_ONLY_MATCH_THRESHOLD = 0.68
+_FUZZY_MATCH_THRESHOLD = 0.82
+_WAKE_ONLY_MATCH_THRESHOLD = 0.78
 _SHORT_COMMANDS = {
     "네",
     "응",
@@ -278,7 +276,8 @@ class WakeWordListener:
         if len(tokens) > 3:
             return False
         compact = normalized.replace(" ", "")
-        return len(compact) <= 8
+        # 아리아(3) ~ 헤이아리아(5) 범위만 허용. 2자 이하는 노이즈, 8자 이상은 명령문
+        return 3 <= len(compact) <= 7
 
     def _get_model(self):
         with self._model_lock:
@@ -488,7 +487,6 @@ class WakeWordListener:
                 vad_filter=False,
                 condition_on_previous_text=False,
                 temperature=0.0,
-                initial_prompt="아리아, 야 아리아, hey aria",
             )
             text = " ".join(seg.text.strip() for seg in segments).strip()
             if not text:
