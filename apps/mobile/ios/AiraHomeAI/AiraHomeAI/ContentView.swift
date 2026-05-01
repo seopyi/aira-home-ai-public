@@ -55,19 +55,22 @@ private struct AriaTabBar: View {
 
             // Center capture button
             Button(action: onCapture) {
-                VStack(spacing: 4) {
-                    ZStack {
+                Image(systemName: "plus")
+                    .font(.system(size: 22, weight: .light))
+                    .foregroundColor(AriaTheme.bg)
+                    .frame(width: 46, height: 46)
+                    .background(
                         Circle()
-                            .fill(AriaTheme.mint)
-                            .frame(width: 46, height: 46)
-                        Image(systemName: "plus")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundColor(.black)
-                    }
-                    Text("캡처")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(AriaTheme.textDim)
-                }
+                            .fill(
+                                LinearGradient(
+                                    colors: [AriaTheme.mint.opacity(0.95), Color(red: 0.0, green: 0.62, blue: 0.55).opacity(0.95)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .shadow(color: AriaTheme.mint.opacity(0.30), radius: 16, x: 0, y: 4)
+                    )
+                    .offset(y: -8)
             }
             .buttonStyle(.plain)
             .frame(maxWidth: .infinity)
@@ -76,15 +79,15 @@ private struct AriaTabBar: View {
             TabBarItem(icon: "gearshape",  label: "설정",     tag: 3, selected: $selected)
         }
         .padding(.horizontal, 8)
-        .padding(.top, 12)
-        .padding(.bottom, 24)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
         .background(
             Rectangle()
-                .fill(Color(red: 0.08, green: 0.08, blue: 0.08))
+                .fill(AriaTheme.bg.opacity(0.95))
                 .ignoresSafeArea(edges: .bottom)
                 .overlay(
                     Rectangle()
-                        .fill(Color.white.opacity(0.06))
+                        .fill(AriaTheme.hairline)
                         .frame(height: 1),
                     alignment: .top
                 )
@@ -107,15 +110,24 @@ private struct TabBarItem: View {
                     .font(.system(size: 20))
                     .foregroundColor(isSelected ? AriaTheme.mint : AriaTheme.textDim)
                 Text(label)
-                    .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
+                    .font(.system(size: 9.5, weight: .medium))
                     .foregroundColor(isSelected ? AriaTheme.mint : AriaTheme.textDim)
+                    .tracking(0.4)
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isSelected ? AriaTheme.mint.opacity(0.08) : .clear)
+            )
         }
         .buttonStyle(.plain)
         .frame(maxWidth: .infinity)
     }
 }
 
-#Preview {
-    ContentView()
+struct ContentView_Previews: PreviewProvider {
+    static var previews: some View {
+        ContentView()
+    }
 }

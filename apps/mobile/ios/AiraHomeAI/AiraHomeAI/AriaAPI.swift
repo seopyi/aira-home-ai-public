@@ -78,6 +78,14 @@ struct AriaAPI {
         try await request(method: "POST", path: "api/health/water?user_id=\(userId)", body: [:])
     }
 
+    func capture(text: String, userId: String = "default", source: String = "ios") async throws -> [String: Any] {
+        try await request(method: "POST", path: "server/capture", body: [
+            "text": text,
+            "user_id": userId,
+            "source": source,
+        ])
+    }
+
     func assistantRespond(text: String, userId: String = "default") async throws -> [String: Any] {
         try await request(method: "POST", path: "server/assistant/respond", body: [
             "user_text": text,

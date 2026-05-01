@@ -16,20 +16,13 @@ struct ScheduleView: View {
             AriaTheme.bg.ignoresSafeArea()
 
             VStack(spacing: 0) {
-                // Header
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("스케줄")
-                        .font(AriaTheme.title())
-                        .foregroundColor(AriaTheme.textPrimary)
-
-                    Text(Date(), format: .dateTime.year().month().day().weekday())
-                        .font(AriaTheme.caption())
-                        .foregroundColor(AriaTheme.textSecondary)
+                AriaTopBar()
+                AriaScreenTitle(title: "스케줄")
+                WeekDateStrip(selectedDate: $vm.selectedDate) { date in
+                    vm.selectDate(date)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 22)
-                .padding(.top, 20)
-                .padding(.bottom, 16)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 14)
 
                 // Segmented tab
                 HStack(spacing: 0) {
@@ -53,18 +46,19 @@ struct ScheduleView: View {
                 .background(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .fill(AriaTheme.surface)
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
                 )
-                .padding(.horizontal, 22)
+                .padding(.horizontal, 20)
                 .padding(.bottom, 16)
 
                 // Content
                 ScrollView(showsIndicators: false) {
                     if tab == .timeline {
                         TimelineSection(state: vm.dayState)
-                            .padding(.horizontal, 22)
+                            .padding(.horizontal, 20)
                     } else {
                         TasksSection(vm: vm, onAddTask: { showAddTask = true })
-                            .padding(.horizontal, 22)
+                            .padding(.horizontal, 20)
                     }
                     Spacer().frame(height: 100)
                 }
@@ -85,14 +79,71 @@ struct ScheduleView: View {
         }
         .sheet(isPresented: $showAddTask) {
             AddTaskSheet(text: $newTaskText, onSave: { text in
-                Task { try? await AriaAPI(baseUrl: AppSettings.shared.serverUrl).createTask(["title": text, "user_id": "default"]) }
-                newTaskText = ""
-                showAddTask = false
-                vm.loadDay(vm.selectedDate)
+                Task {
+                    _ = try? await AriaAPI(baseUrl: AppSettings.shared.serverUrl).createTask(["title": text, "user_id": "default"])
+                    await MainActor.run {
+                        newTaskText = ""
+                        showAddTask = false
+                        vm.loadDay(vm.selectedDate)
+                    }
+                }
             })
             .presentationDetents([.height(260)])
         }
         .onAppear { vm.loadDay(vm.selectedDate) }
+    }
+}
+
+private struct WeekDateStrip: View {
+    @Binding var selectedDate: Date
+    let onSelect: (Date) -> Void
+
+    private var dates: [Date] {
+        let cal = Calendar.current
+        return (-3...3).compactMap { cal.date(byAdding: .day, value: $0, to: Date()) }
+    }
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(dates, id: \.self) { date in
+                    let selected = Calendar.current.isDate(date, inSameDayAs: selectedDate)
+                    Button(action: { onSelect(date) }) {
+                        VStack(spacing: 2) {
+                            Text(weekdayLabel(date))
+                                .font(.system(size: 10, weight: .medium))
+                                .tracking(0.6)
+                                .foregroundColor(selected ? AriaTheme.mint.opacity(0.75) : AriaTheme.textDim)
+                            Text(dayLabel(date))
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(selected ? AriaTheme.mint : AriaTheme.textSecondary)
+                        }
+                        .frame(minWidth: 48)
+                        .padding(.vertical, 10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(selected ? AriaTheme.mint.opacity(0.15) : AriaTheme.surface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(selected ? AriaTheme.mint.opacity(0.30) : AriaTheme.hairline, lineWidth: 1)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.bottom, 4)
+        }
+    }
+
+    private func weekdayLabel(_ date: Date) -> String {
+        let symbols = ["일", "월", "화", "수", "목", "금", "토"]
+        let idx = Calendar.current.component(.weekday, from: date) - 1
+        return symbols[max(0, min(idx, symbols.count - 1))]
+    }
+
+    private func dayLabel(_ date: Date) -> String {
+        "\(Calendar.current.component(.day, from: date))"
     }
 }
 
@@ -134,44 +185,57 @@ private struct TimelineEventRow: View {
     var timeLabel: String { (event["start_at"] as? String).map { String($0.dropFirst(11).prefix(5)) } ?? "" }
     var startAt:   String { (event["start_at"] as? String).map { String($0.prefix(16)) } ?? "" }
     var endAt:     String { (event["end_at"]   as? String).map { String($0.prefix(16)) } ?? "" }
+    var dotColor: Color {
+        let colors = [AriaTheme.mint, AriaTheme.purple, AriaTheme.amber]
+        return colors[abs(title.hashValue) % colors.count]
+    }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 0) {
+        HStack(alignment: .top, spacing: 14) {
             // Time
             Text(timeLabel)
-                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                .foregroundColor(AriaTheme.textSecondary)
-                .frame(width: 44, alignment: .trailing)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundColor(AriaTheme.textDim)
+                .frame(width: 40, alignment: .trailing)
+                .padding(.top, 14)
 
             // Line + dot
             VStack(spacing: 0) {
                 Circle()
-                    .fill(AriaTheme.mint)
+                    .fill(dotColor)
+                    .shadow(color: dotColor.opacity(0.65), radius: 6)
                     .frame(width: 8, height: 8)
-                    .padding(.top, 5)
+                    .padding(.top, 16)
                 if !isLast {
                     Rectangle()
-                        .fill(Color.white.opacity(0.1))
+                        .fill(AriaTheme.hairline)
                         .frame(width: 1)
-                        .frame(maxHeight: .infinity)
+                        .frame(minHeight: 32)
+                        .padding(.top, 4)
                 }
             }
-            .frame(width: 28)
 
             // Card
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
-                    .font(AriaTheme.heading())
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundColor(AriaTheme.textPrimary)
                 if !startAt.isEmpty {
                     Text("\(startAt) ~ \(endAt)")
-                        .font(AriaTheme.caption())
-                        .foregroundColor(AriaTheme.textSecondary)
+                        .font(.system(size: 11))
+                        .foregroundColor(AriaTheme.textDim)
                 }
             }
-            .padding(.leading, 8)
-            .padding(.bottom, 28)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(AriaTheme.surface)
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
+            )
         }
+        .padding(.bottom, 14)
     }
 }
 
@@ -201,7 +265,10 @@ private struct TasksSection: View {
                 ForEach(Array(tasks.enumerated()), id: \.offset) { _, task in
                     TaskRow(task: task, onComplete: {
                         if let id = task["id"] as? String {
-                            Task { try? await AriaAPI(baseUrl: AppSettings.shared.serverUrl).completeTask(id) }
+                            Task {
+                                _ = try? await AriaAPI(baseUrl: AppSettings.shared.serverUrl).completeTask(id)
+                                await MainActor.run { vm.loadDay(vm.selectedDate) }
+                            }
                         }
                     })
                 }
@@ -239,8 +306,9 @@ private struct TaskRow: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(AriaTheme.surface)
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
         )
     }
 }
@@ -265,6 +333,7 @@ private struct AddTaskSheet: View {
                 .background(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .fill(AriaTheme.surface)
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
                 )
                 .focused($focused)
 

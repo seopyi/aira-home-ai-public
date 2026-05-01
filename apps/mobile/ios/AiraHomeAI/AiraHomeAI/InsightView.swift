@@ -4,33 +4,31 @@ struct InsightView: View {
     @StateObject private var vm = InsightViewModel()
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                Text("인사이트")
-                    .font(.title2.bold())
-                Text("숫자 나열보다 패턴과 해석이 먼저 보이도록 정리했어요.")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .padding(.top, 6)
+        ZStack {
+            AriaTheme.bg.ignoresSafeArea()
 
-                switch vm.state {
-                case .idle, .loading:
-                    Text("불러오는 중이에요...")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .padding(.top, 12)
+            VStack(spacing: 0) {
+                AriaTopBar()
+                AriaScreenTitle(title: "인사이트")
 
-                case .error(let msg):
-                    Text(msg)
-                        .font(.subheadline)
-                        .foregroundColor(.red)
-                        .padding(.top, 12)
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        switch vm.state {
+                        case .idle, .loading:
+                            LoadingRow()
 
-                case .success(let data):
-                    InsightContent(data: data)
+                        case .error(let msg):
+                            ErrorRow(message: msg)
+
+                        case .success(let data):
+                            InsightContent(data: data)
+                        }
+
+                        Spacer().frame(height: 100)
+                    }
+                    .padding(.horizontal, 20)
                 }
             }
-            .padding(16)
         }
         .onAppear {
             if case .idle = vm.state { vm.refresh() }
@@ -41,10 +39,11 @@ struct InsightView: View {
 private struct InsightContent: View {
     let data: [String: Any]
 
-    var conditionLabel: String { data["condition_label"] as? String ?? "" }
-    var conditionTotal: Int?   { data["condition_total"] as? Int }
+    var conditionLabel: String { data["label"] as? String ?? "" }
+    var conditionTotal: Int?   { data["total"] as? Int }
     var avgSleep: String       { data["avg_sleep"] as? String ?? "-" }
     var waterCups: Int         { data["water_cups"] as? Int ?? 0 }
+    var advice: String         { data["advice"] as? String ?? "" }
 
     var headline: String {
         var parts: [String] = []
@@ -56,11 +55,19 @@ private struct InsightContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(headline)
-                .font(.headline)
+                .font(AriaTheme.heading())
+                .foregroundColor(AriaTheme.textPrimary)
                 .padding(.top, 14)
 
-            RoundedRectangle(cornerRadius: 20)
-                .fill(Color(.secondarySystemBackground))
+            if !advice.isEmpty {
+                Text(advice)
+                    .font(AriaTheme.body())
+                    .foregroundColor(AriaTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            RoundedRectangle(cornerRadius: 16)
+                .fill(Color(white: 0.12))
                 .overlay(
                     VStack(alignment: .leading, spacing: 16) {
                         HStack {
@@ -76,6 +83,7 @@ private struct InsightContent: View {
                     }
                     .padding(20)
                 )
+                .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(AriaTheme.hairline, lineWidth: 1))
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -88,10 +96,11 @@ private struct MiniMetric: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(label)
-                .font(.caption)
-                .foregroundColor(.secondary)
+                .font(AriaTheme.caption())
+                .foregroundColor(AriaTheme.textDim)
             Text(value)
-                .font(.headline)
+                .font(AriaTheme.heading())
+                .foregroundColor(AriaTheme.textPrimary)
         }
     }
 }

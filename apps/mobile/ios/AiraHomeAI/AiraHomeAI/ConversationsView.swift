@@ -46,7 +46,7 @@ private struct ReceiptCardView: View {
 
     var body: some View {
         RoundedRectangle(cornerRadius: 20)
-            .fill(Color(.secondarySystemBackground).opacity(0.65))
+            .fill(Color(white: 0.12).opacity(0.85))
             .overlay(
                 VStack(alignment: .leading, spacing: 8) {
                     Text(card.title)

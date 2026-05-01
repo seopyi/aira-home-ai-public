@@ -52,8 +52,11 @@ class AriaViewModel: ObservableObject {
         }
     }
 
-    func addPendingCapture(_ text: String) {
-        pendingCaptures.insert(CaptureItem(text: text, createdAt: Date()), at: 0)
+    @discardableResult
+    func addPendingCapture(_ text: String) -> CaptureItem {
+        let item = CaptureItem(text: text, createdAt: Date())
+        pendingCaptures.insert(item, at: 0)
+        return item
     }
 
     func removeCapture(_ item: CaptureItem) {
@@ -85,6 +88,25 @@ class AriaViewModel: ObservableObject {
             } catch {
                 let card = ReceiptCard(title: "오류", subtitle: error.localizedDescription)
                 receipts.insert(card, at: 0)
+            }
+        }
+    }
+
+    func sendCapture(_ item: CaptureItem) {
+        isSending = true
+        Task {
+            defer { isSending = false }
+            do {
+                let result = try await api.capture(text: item.text)
+                let intent = result["intent"] as? String ?? "capture"
+                let answer = result["answer"] as? String ?? "캡처를 저장했어요."
+                let title = intent == "captured_memo" ? "캡처됨" : "처리됨: \(intent)"
+
+                receipts.insert(ReceiptCard(title: title, subtitle: answer), at: 0)
+                pendingCaptures.removeAll { $0.id == item.id }
+                refreshTodayLine()
+            } catch {
+                receipts.insert(ReceiptCard(title: "캡처 실패", subtitle: error.localizedDescription), at: 0)
             }
         }
     }

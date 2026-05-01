@@ -61,6 +61,7 @@ struct CaptureView: View {
                     .background(
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .fill(AriaTheme.surface)
+                            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
                     )
 
                     // Send button
@@ -135,6 +136,7 @@ struct CaptureView: View {
                                 .background(
                                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                                         .fill(AriaTheme.surface)
+                                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
                                 )
                                 .padding(.horizontal, 22)
                             }
@@ -152,8 +154,8 @@ struct CaptureView: View {
     private func send() {
         let text = inputText.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return }
-        vm.addPendingCapture(text)
-        vm.send(text)
+        let item = vm.addPendingCapture(text)
+        vm.sendCapture(item)
         inputText = ""
         focused = false
     }

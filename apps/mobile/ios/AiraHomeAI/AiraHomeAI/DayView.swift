@@ -93,7 +93,7 @@ private struct MonthNavigator: View {
 
     var body: some View {
         RoundedRectangle(cornerRadius: 16)
-            .fill(Color(.secondarySystemBackground).opacity(0.5))
+            .fill(Color(white: 0.12).opacity(0.5))
             .frame(height: 48)
             .overlay(
                 HStack {
@@ -127,7 +127,7 @@ private struct CalendarGrid: View {
         let daysInMonth = cal.range(of: .day, in: .month, for: firstDay)!.count
 
         RoundedRectangle(cornerRadius: 20)
-            .fill(Color(.secondarySystemBackground))
+            .fill(Color(white: 0.12))
             .overlay(
                 VStack(spacing: 4) {
                     HStack {
@@ -263,7 +263,7 @@ private struct TimelineRow: View {
             }
 
             RoundedRectangle(cornerRadius: 16)
-                .fill(Color(.secondarySystemBackground))
+                .fill(Color(white: 0.12))
                 .overlay(
                     VStack(alignment: .leading, spacing: 4) {
                         Text(title).font(.body)
@@ -283,7 +283,7 @@ private struct TimelineRow: View {
 private struct EmptyTimelineCard: View {
     var body: some View {
         RoundedRectangle(cornerRadius: 20)
-            .fill(Color(.secondarySystemBackground).opacity(0.4))
+            .fill(Color(white: 0.12).opacity(0.4))
             .overlay(
                 VStack(spacing: 12) {
                     Image(systemName: "calendar.badge.checkmark")

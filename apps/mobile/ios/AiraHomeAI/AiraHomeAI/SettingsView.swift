@@ -5,77 +5,96 @@ struct SettingsView: View {
     @State private var urlInput = ""
     @State private var statusMessage = ""
     @State private var isTesting = false
+    @State private var sleepBriefing = true
+    @State private var hapticResponse = false
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                Text("설정")
-                    .font(.title2.bold())
+        ZStack {
+            AriaTheme.bg.ignoresSafeArea()
 
-                Text("모바일 앱이 연결할 FastAPI 주소를 직접 바꿀 수 있어요. 저장하면 앱이 새 주소로 다시 연결됩니다.")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .padding(.top, 8)
+            VStack(spacing: 0) {
+                AriaTopBar()
+                AriaScreenTitle(title: "설정")
 
-                Text("서버 주소")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.secondary)
-                    .padding(.top, 24)
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 12) {
+                        ServerStatusCard(
+                            isTesting: isTesting,
+                            statusMessage: statusMessage,
+                            serverUrl: settings.serverUrl,
+                            onTest: testConnection
+                        )
 
-                TextField("http://192.168.0.10:8000/", text: $urlInput)
-                    .textFieldStyle(.roundedBorder)
-                    .keyboardType(.URL)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .padding(.top, 6)
-
-                HStack(spacing: 12) {
-                    Button(action: testConnection) {
-                        if isTesting {
-                            ProgressView().scaleEffect(0.8)
-                        } else {
-                            Text("연결 테스트")
+                        SettingsGroup {
+                            SettingsInfoRow(icon: "mic", tint: AriaTheme.mint, label: "웨이크워드", value: "ARIA")
+                            SettingsInfoRow(icon: "waveform", tint: AriaTheme.purple, label: "노이즈 필터", value: "중간")
+                            SettingsInfoRow(icon: "timer", tint: AriaTheme.amber, label: "침묵 타임아웃", value: "2.5초")
                         }
+
+                        SettingsGroup {
+                            SettingsToggleRow(icon: "moon", tint: Color(red: 0.39, green: 0.39, blue: 1.0), label: "취침 브리핑", isOn: $sleepBriefing)
+                            SettingsToggleRow(icon: "iphone.radiowaves.left.and.right", tint: AriaTheme.textSecondary, label: "진동 응답", isOn: $hapticResponse)
+                        }
+
+                        SettingsGroup {
+                            SettingsInfoRow(icon: "brain.head.profile", tint: AriaTheme.mint, label: "AI 모델", value: "GPT-4o + 로컬 NLP")
+                            SettingsInfoRow(icon: "shippingbox", tint: AriaTheme.amber, label: "STT 엔진", value: "faster-whisper")
+                            SettingsInfoRow(icon: "speaker.wave.2", tint: AriaTheme.purple, label: "TTS 엔진", value: "edge-tts")
+                        }
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            AriaSectionHeader(title: "서버 주소")
+                            TextField("http://192.168.0.10:8000/", text: $urlInput)
+                                .autocorrectionDisabled()
+                                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                .foregroundColor(AriaTheme.textPrimary)
+                                .padding(14)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(AriaTheme.surface)
+                                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
+                                )
+                                #if os(iOS)
+                                .keyboardType(.URL)
+                                .textInputAutocapitalization(.never)
+                                #endif
+
+                            HStack(spacing: 10) {
+                                Button(action: testConnection) {
+                                    if isTesting {
+                                        ProgressView().tint(AriaTheme.bg).scaleEffect(0.8)
+                                    } else {
+                                        Text("테스트")
+                                    }
+                                }
+                                .buttonStyle(PrimarySmallButtonStyle())
+                                .disabled(isTesting)
+
+                                Button("저장", action: save)
+                                    .buttonStyle(PrimarySmallButtonStyle())
+
+                                Button("초기화") {
+                                    settings.resetToDefault()
+                                    urlInput = settings.serverUrl
+                                    statusMessage = "기본값으로 복원됐어요."
+                                }
+                                .buttonStyle(SecondarySmallButtonStyle())
+                            }
+                        }
+                        .padding(.top, 4)
+
+                        Text("같은 Wi-Fi에서는 Mac mini IP를, 시뮬레이터에서는 localhost를 사용하세요.")
+                            .font(AriaTheme.caption())
+                            .foregroundColor(AriaTheme.textDim)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 4)
+
+                        Spacer().frame(height: 100)
                     }
-                    .frame(maxWidth: .infinity)
-                    .buttonStyle(.bordered)
-                    .disabled(isTesting)
-
-                    Button("저장", action: save)
-                        .frame(maxWidth: .infinity)
-                        .buttonStyle(.borderedProminent)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 24)
                 }
-                .padding(.top, 12)
-
-                Button("기본값 복원") {
-                    settings.resetToDefault()
-                    urlInput = settings.serverUrl
-                    statusMessage = "기본값으로 복원됐어요: \(settings.serverUrl)"
-                }
-                .buttonStyle(.plain)
-                .foregroundColor(.secondary)
-                .padding(.top, 8)
-
-                if !statusMessage.isEmpty {
-                    Text(statusMessage)
-                        .font(.caption)
-                        .foregroundColor(statusMessage.contains("실패") ? .red : .secondary)
-                        .padding(.top, 12)
-                }
-
-                Divider().padding(.top, 28)
-
-                Text("현재 서버: \(settings.serverUrl)")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .padding(.top, 8)
-
-                Text("같은 Wi-Fi에서는 Mac mini IP(예: http://192.168.0.10:8000/)를, 시뮬레이터에서는 http://localhost:8000/을 사용하세요.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .padding(.top, 16)
             }
-            .padding(16)
         }
         .onAppear { urlInput = settings.serverUrl }
     }
@@ -97,5 +116,163 @@ struct SettingsView: View {
     private func save() {
         settings.updateServerUrl(urlInput)
         statusMessage = "저장 완료: \(settings.serverUrl)"
+    }
+}
+
+private struct ServerStatusCard: View {
+    let isTesting: Bool
+    let statusMessage: String
+    let serverUrl: String
+    let onTest: () -> Void
+
+    var connected: Bool {
+        statusMessage.contains("성공") || (statusMessage.isEmpty && !serverUrl.isEmpty)
+    }
+
+    var body: some View {
+        Button(action: onTest) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(connected ? AriaTheme.mint : AriaTheme.amber)
+                    .frame(width: 6, height: 6)
+                    .shadow(color: (connected ? AriaTheme.mint : AriaTheme.amber).opacity(0.7), radius: 6)
+
+                Text(isTesting ? "확인 중" : connected ? "서버 연결됨" : "서버 확인 필요")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .tracking(0.6)
+                    .foregroundColor((connected ? AriaTheme.mint : AriaTheme.amber).opacity(0.75))
+
+                Spacer()
+
+                Text(shortServer(serverUrl))
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundColor(AriaTheme.textDim)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill((connected ? AriaTheme.mint : AriaTheme.amber).opacity(0.06))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder((connected ? AriaTheme.mint : AriaTheme.amber).opacity(0.12), lineWidth: 1)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func shortServer(_ url: String) -> String {
+        url.replacingOccurrences(of: "http://", with: "")
+            .replacingOccurrences(of: "https://", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+}
+
+private struct SettingsGroup<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            content()
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(AriaTheme.surface)
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
+        )
+    }
+}
+
+private struct SettingsInfoRow: View {
+    let icon: String
+    let tint: Color
+    let label: String
+    let value: String
+
+    var body: some View {
+        SettingsRowShell(icon: icon, tint: tint, label: label) {
+            Text(value)
+                .font(.system(size: 12))
+                .foregroundColor(AriaTheme.textDim)
+                .lineLimit(1)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(AriaTheme.textDim.opacity(0.7))
+        }
+    }
+}
+
+private struct SettingsToggleRow: View {
+    let icon: String
+    let tint: Color
+    let label: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        SettingsRowShell(icon: icon, tint: tint, label: label) {
+            Toggle("", isOn: $isOn)
+                .labelsHidden()
+                .tint(AriaTheme.mint)
+        }
+    }
+}
+
+private struct SettingsRowShell<Trailing: View>: View {
+    let icon: String
+    let tint: Color
+    let label: String
+    @ViewBuilder let trailing: () -> Trailing
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundColor(tint)
+                .frame(width: 30, height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(tint.opacity(0.15))
+                )
+
+            Text(label)
+                .font(.system(size: 14))
+                .foregroundColor(AriaTheme.textPrimary.opacity(0.86))
+
+            Spacer()
+            trailing()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .overlay(
+            Rectangle()
+                .fill(AriaTheme.hairline.opacity(0.7))
+                .frame(height: 1),
+            alignment: .bottom
+        )
+    }
+}
+
+private struct PrimarySmallButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundColor(AriaTheme.bg)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .background(Capsule().fill(AriaTheme.mint.opacity(configuration.isPressed ? 0.75 : 0.95)))
+    }
+}
+
+private struct SecondarySmallButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundColor(AriaTheme.textSecondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .background(Capsule().fill(AriaTheme.surface2.opacity(configuration.isPressed ? 0.7 : 1.0)))
+            .overlay(Capsule().strokeBorder(AriaTheme.hairline, lineWidth: 1))
     }
 }
