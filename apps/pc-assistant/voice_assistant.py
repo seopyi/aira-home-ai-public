@@ -372,14 +372,19 @@ def record_audio_vad(
     max_duration: int = 20,
     silence_duration: float = 2.0,
     vad_aggressiveness: int = 2,
-) -> Path:
+    start_speech_timeout: float | None = None,
+) -> Path | None:
     """
     VAD 기반 녹음: 사용자가 말하는 동안 계속 듣다가
     일정 시간(기본 2초) 이상 조용하면 자동으로 종료.
     webrtcvad를 사용해 사람 말 위주의 구간만 인식.
     짧은 생각 시간(1초 이내 정적)은 허용.
+
+    start_speech_timeout: 이 초 안에 말이 시작되지 않으면 None 반환 (팔로업 대기용)
     """
-    print("\n🎤 말씀하시면 됩니다. (잠깐 생각하는 정도의 침묵은 괜찮아요)")
+    is_followup = start_speech_timeout is not None
+    if not is_followup:
+        print("\n🎤 말씀하시면 됩니다. (잠깐 생각하는 정도의 침묵은 괜찮아요)")
 
     vad = webrtcvad.Vad(vad_aggressiveness)
     audio_frames: list[bytes] = []
@@ -446,6 +451,10 @@ def record_audio_vad(
                 sd.sleep(int(block_duration * 1000))
                 now = time.time()
                 spoken_duration = speech_frame_count * frame_duration
+                # 팔로업 대기: 말이 시작되지 않으면 타임아웃
+                if start_speech_timeout is not None and not speech_seen:
+                    if (now - start_time) >= start_speech_timeout:
+                        return None
                 adaptive_silence = silence_duration
                 if spoken_duration < 1.5:
                     adaptive_silence = max(adaptive_silence, silence_duration + 0.55)
@@ -465,10 +474,14 @@ def record_audio_vad(
                 if (now - start_time) >= max_duration:
                     break
     except Exception as e:
+        if start_speech_timeout is not None:
+            return None
         print(f"   ⚠ VAD 녹음 중 오류: {e} (고정 {RECORD_SECONDS}초 녹음으로 대체)")
         return record_audio(RECORD_SECONDS)
 
     if not audio_frames:
+        if start_speech_timeout is not None:
+            return None
         print("   ⚠ 녹음된 내용이 없습니다. (고정 녹음으로 재시도)")
         return record_audio(RECORD_SECONDS)
 
@@ -1764,6 +1777,17 @@ def main():
         print(f"\n   📝 인식된 말: {normalized_text}")
         logger.info("STT recognized text: raw=%r normalized=%r", transcribed, normalized_text)
 
+        _CANCEL_PHRASES = {
+            "아니야", "아니", "아냐", "됐어", "됐다", "취소", "취소해", "취소해줘",
+            "그냥", "그냥 됐어", "대기", "대기모드", "대기 모드", "잠깐", "잠깐만",
+            "괜찮아", "괜찮아요", "아무것도 아니야", "아무것도아니야",
+        }
+        _compact = re.sub(r"\s+", "", normalized_text.strip().rstrip(".!?"))
+        if _compact in {re.sub(r"\s+", "", p) for p in _CANCEL_PHRASES}:
+            logger.info("Cancel phrase detected, returning to standby: %r", normalized_text)
+            print("   ↩ 대기 모드로 돌아갑니다.")
+            return
+
         if not _is_valid_user_text(normalized_text):
             msg = _get_guard_response("noise")
             logger.info("User text filtered as noise. text=%r", normalized_text)
@@ -1892,6 +1916,46 @@ def main():
             audio_path.unlink(missing_ok=True)
 
         _handle_transcribed_text(transcribed, session_id=session_id)
+
+        # ── 팔로업 대화 루프 ──────────────────────────────────────────────
+        # 응답 후 짧은 시간 내에 말이 들리면 "아리아" 없이 바로 이어서 대화
+        _FOLLOWUP_SPEECH_TIMEOUT = 4.0   # 이 초 안에 말 없으면 대기모드 복귀
+        _MAX_FOLLOWUP_TURNS = 6
+        _FOLLOWUP_CANCEL = {
+            "아니야", "아니", "아냐", "됐어", "됐다", "취소", "취소해",
+            "그냥", "대기", "대기모드", "대기 모드", "잠깐", "잠깐만",
+            "괜찮아", "괜찮아요", "아무것도 아니야",
+        }
+
+        for _ in range(_MAX_FOLLOWUP_TURNS):
+            if _wake_listener:
+                _wake_listener.pause(duration=_FOLLOWUP_SPEECH_TIMEOUT + 6.0)
+
+            followup_path = record_audio_vad(
+                max_duration=COMMAND_MAX_RECORD_SEC,
+                silence_duration=COMMAND_END_SILENCE_SEC,
+                vad_aggressiveness=2,
+                start_speech_timeout=_FOLLOWUP_SPEECH_TIMEOUT,
+            )
+            if followup_path is None:
+                logger.info("Follow-up timeout: no speech detected, returning to standby.")
+                break
+
+            try:
+                followup_text = transcribe_with_whisper(client, followup_path, session_id=session_id)
+            finally:
+                followup_path.unlink(missing_ok=True)
+
+            if not followup_text or not followup_text.strip():
+                break
+
+            _compact = re.sub(r"\s+", "", followup_text.strip().rstrip(".!?"))
+            if _compact in {re.sub(r"\s+", "", p) for p in _FOLLOWUP_CANCEL}:
+                logger.info("Follow-up cancel phrase: %r", followup_text)
+                break
+
+            _handle_transcribed_text(followup_text, session_id=session_id)
+
         return
 
     try:

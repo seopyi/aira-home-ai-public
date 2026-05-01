@@ -284,6 +284,15 @@ def list_pending_alarms(
     return out
 
 
+def delete_alarm(alarm_id: str):
+    """알람 삭제"""
+    conn = _get_conn()
+    cur = conn.cursor()
+    cur.execute(Q("DELETE FROM alarms WHERE id = ?"), (alarm_id,))
+    conn.commit()
+    conn.close()
+
+
 def mark_alarm_triggered(alarm_id: str):
     """알람을 울린 상태로 표시"""
     conn = _get_conn()
