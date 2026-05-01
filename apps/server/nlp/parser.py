@@ -71,7 +71,22 @@ class ParseResult:
 # GPT 필요 신뢰도 임계값
 # ─────────────────────────────────────────────────────────
 
-_GPT_THRESHOLD = 0.55  # 이 미만이면 GPT로 넘김
+# intent별로 threshold 다르게 적용
+# - 조회/완료처럼 DB 직접 처리 가능한 건 낮게 → GPT 폴백 최소화
+# - 추가/수정은 잘못 처리하면 안 되니 조금 높게 유지
+_GPT_THRESHOLD = 0.55
+_GPT_THRESHOLD_BY_INTENT: dict[str, float] = {
+    Intent.EVENT_QUERY:  0.25,
+    Intent.TASK_QUERY:   0.25,
+    Intent.TASK_DONE:    0.30,
+    Intent.TASK_DELETE:  0.35,
+    Intent.EVENT_DELETE: 0.35,
+    Intent.MEMO_SAVE:    0.30,
+    Intent.REMINDER_SET: 0.40,
+    Intent.EVENT_ADD:    0.45,
+    Intent.TASK_ADD:     0.40,
+    Intent.EVENT_UPDATE: 0.50,
+}
 
 
 def parse(text: str, now: Optional[datetime] = None) -> ParseResult:
@@ -115,7 +130,8 @@ def parse(text: str, now: Optional[datetime] = None) -> ParseResult:
         text=text,
     )
 
-    needs_gpt = confidence < _GPT_THRESHOLD or intent == Intent.UNKNOWN
+    threshold = _GPT_THRESHOLD_BY_INTENT.get(intent, _GPT_THRESHOLD)
+    needs_gpt = confidence < threshold or intent == Intent.UNKNOWN
 
     return ParseResult(
         raw_text=text,
