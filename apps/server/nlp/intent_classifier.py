@@ -21,6 +21,7 @@ class Intent:
     TASK_QUERY   = "task_query"     # 할일 조회
     REMINDER_SET = "reminder_set"   # 알림 설정
     MEMO_SAVE    = "memo_save"      # 메모 저장
+    CONTEXT_SAVE = "context_save"   # 직전 대화 내용 저장 ("그거 메모해")
     QUERY        = "query"          # 일반 조회
     UNKNOWN      = "unknown"        # 분류 불가
 
@@ -50,12 +51,14 @@ _RULES: dict[str, list[str]] = {
         "해야해", "해야됨", "해야함", "해야겠어",
         "사야해", "사야됨", "사야함",
         "해야할", "할일", "할 일", "체크", "목록에",
-        "잊지말고", "챙겨야", "챙겨야해",
+        "잊지말고", "잊지마", "챙겨야", "챙겨야해",
         "제출", "보내야", "신청",
     ],
     Intent.TASK_DONE: [
         "완료", "했어", "했음", "끝냈어", "끝남", "처리했어",
         "다했어", "완성", "됐어", "체크해줘", "완료처리",
+        "샀어", "샀음", "갔어", "갔다왔어", "다녀왔어",
+        "보냈어", "보냈음", "냈어", "냈음", "찾아왔어",
     ],
     Intent.TASK_DELETE: [
         "할일삭제", "할일지워", "지워줘", "없애줘",
@@ -64,7 +67,7 @@ _RULES: dict[str, list[str]] = {
     Intent.TASK_QUERY: [
         "할일목록", "할일뭐있어", "할일보여줘", "할일알려줘",
         "할일확인", "오늘할일", "해야할일", "할일리스트",
-        "뭐해야해", "뭐해야됨", "남은할일", "아직안한거",
+        "남은할일", "아직안한거", "할일뭐야", "해야하는거",
     ],
     Intent.EVENT_UPDATE: [
         "바꿔줘", "수정해줘", "변경해줘", "옮겨줘",
@@ -88,6 +91,48 @@ _RULES: dict[str, list[str]] = {
 
 
 # ─────────────────────────────────────────────────────────
+# 액션 한정 키워드 (이 단어가 있으면 해당 인텐트로 즉시 확정)
+# ─────────────────────────────────────────────────────────
+
+_ACTION_OVERRIDES: dict[str, list[str]] = {
+    Intent.EVENT_UPDATE: [
+        "바꿔줘", "바꿔", "수정해줘", "수정해", "변경해줘", "변경해",
+        "옮겨줘", "옮겨", "미뤄줘", "미뤄", "앞당겨줘", "앞당겨",
+        "조정해줘", "조정해", "고쳐줘", "고쳐",
+    ],
+    Intent.EVENT_DELETE: [
+        "취소해줘", "취소해", "취소할게", "없애줘", "없애",
+        "삭제해줘", "삭제해",
+    ],
+    Intent.TASK_DONE: [
+        "완료처리", "완료했어", "다했어", "끝냈어", "처리했어",
+    ],
+    Intent.TASK_DELETE: [
+        "할일지워", "할일삭제", "안해도돼", "안 해도 돼",
+    ],
+    Intent.TASK_QUERY: [
+        "할일목록", "할일보여줘", "할일알려줘", "할일뭐있어",
+        "해야할일", "남은할일", "뭐해야해", "뭐해야됨",
+    ],
+    Intent.CONTEXT_SAVE: [
+        "그거메모해", "그거저장해", "그거적어줘", "이거메모해",
+        "방금거메모", "아까거저장", "그거기억해줘", "그거남겨줘",
+        "그거할일로", "그리고메모해", "그거저장해줘", "이거저장해줘",
+    ],
+    Intent.EVENT_QUERY: [
+        "일정보여줘", "일정알려줘", "일정확인해줘",
+        "이번주일정", "다음주일정", "이번달일정", "오늘일정", "내일일정",
+        "스케줄알려줘", "스케줄보여줘",
+    ],
+    Intent.CONTEXT_SAVE: [
+        "그거메모해", "그거저장해", "그거적어줘", "이거메모해",
+        "방금거메모", "그거기억해줘", "그거남겨줘", "그거할일로",
+        "그리고메모해", "그거저장해줘", "이거저장해줘",
+    ],
+}
+
+
+# ─────────────────────────────────────────────────────────
 # Rule 분류기
 # ─────────────────────────────────────────────────────────
 
@@ -96,13 +141,22 @@ def classify_rule(text: str) -> tuple[str, float]:
     Rule 기반 의도 분류.
     반환: (intent, confidence 0.0~1.0)
     """
-    text_clean = re.sub(r"\s+", "", text)  # 공백 제거 후 매칭
-    scores: dict[str, int] = {k: 0 for k in _RULES}
+    text_clean = re.sub(r"\s+", "", text)
 
+    # 1. 액션 한정 키워드 우선 체크 — 이게 있으면 의도 확정
+    for intent, overrides in _ACTION_OVERRIDES.items():
+        for kw in overrides:
+            if re.sub(r"\s+", "", kw) in text_clean:
+                return intent, 0.88
+
+    # 2. 일반 키워드 점수 합산 (인텐트별 중복 제거)
+    scores: dict[str, int] = {k: 0 for k in _RULES}
     for intent, keywords in _RULES.items():
+        seen_clean: set[str] = set()
         for kw in keywords:
             kw_clean = re.sub(r"\s+", "", kw)
-            if kw_clean in text_clean:
+            if kw_clean in text_clean and kw_clean not in seen_clean:
+                seen_clean.add(kw_clean)
                 scores[intent] += _keyword_weight(kw)
 
     total = sum(scores.values())
