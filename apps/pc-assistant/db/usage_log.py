@@ -12,11 +12,122 @@ from datetime import datetime, timedelta
 from config import (
     GPT4O_MINI_INPUT_USD_PER_1K,
     GPT4O_MINI_OUTPUT_USD_PER_1K,
+    GPT_MODEL,
+    LOCAL_STT_MODEL,
+    LOCAL_TTS_VOICE,
     TTS1_USD_PER_1K_CHAR,
+    TTS_MODEL,
     USD_TO_KRW,
     WHISPER1_USD_PER_MIN,
+    WHISPER_MODEL,
 )
-from db.connection import Q, fetchall, fetchone, get_conn, now_iso
+from db.connection import Q, fetchall, fetchone, get_conn, is_postgres, now_iso
+
+
+_SCHEMA_READY = False
+
+
+def _has_column(table: str, column: str) -> bool:
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        if is_postgres():
+            cur.execute(
+                """
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_name = %s AND column_name = %s
+                """,
+                (table, column),
+            )
+            return cur.fetchone() is not None
+        cur.execute(f"PRAGMA table_info({table})")
+        return column in {row[1] for row in cur.fetchall()}
+    finally:
+        conn.close()
+
+
+def _ensure_usage_schema() -> None:
+    global _SCHEMA_READY
+    if _SCHEMA_READY:
+        return
+
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            Q("""
+            CREATE TABLE IF NOT EXISTS api_usage_logs (
+                id TEXT PRIMARY KEY,
+                recorded_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+                session_id TEXT,
+                call_type TEXT NOT NULL,
+                input_tokens INTEGER DEFAULT 0,
+                output_tokens INTEGER DEFAULT 0,
+                total_tokens INTEGER DEFAULT 0,
+                audio_seconds REAL DEFAULT 0.0,
+                text_chars INTEGER DEFAULT 0,
+                usd REAL DEFAULT 0.0,
+                krw REAL DEFAULT 0.0,
+                user_text TEXT
+            )
+            """)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    extra_columns = {
+        "user_id": "TEXT NOT NULL DEFAULT 'default'",
+        "feature": "TEXT NOT NULL DEFAULT 'unknown'",
+        "model": "TEXT",
+        "request_status": "TEXT NOT NULL DEFAULT 'success'",
+        "latency_ms": "INTEGER DEFAULT 0",
+        "error_message": "TEXT",
+    }
+    for column, sql_type in extra_columns.items():
+        if _has_column("api_usage_logs", column):
+            continue
+        conn = get_conn()
+        cur = conn.cursor()
+        try:
+            if is_postgres():
+                cur.execute(f"ALTER TABLE api_usage_logs ADD COLUMN IF NOT EXISTS {column} {sql_type}")
+            else:
+                cur.execute(f"ALTER TABLE api_usage_logs ADD COLUMN {column} {sql_type}")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+        finally:
+            conn.close()
+
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_recorded ON api_usage_logs(recorded_at)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_session ON api_usage_logs(session_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_type ON api_usage_logs(call_type)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_user ON api_usage_logs(user_id, recorded_at)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_api_usage_feature ON api_usage_logs(feature, recorded_at)")
+        conn.commit()
+    finally:
+        conn.close()
+
+    _SCHEMA_READY = True
+
+
+def _metadata_for_call(call_type: str) -> tuple[str, str]:
+    if call_type == "gpt":
+        return "pc_fallback_chat", GPT_MODEL
+    if call_type == "stt_api":
+        return "speech_to_text", WHISPER_MODEL
+    if call_type == "stt_local":
+        return "speech_to_text", f"faster-whisper/{LOCAL_STT_MODEL}"
+    if call_type == "tts_api":
+        return "text_to_speech", TTS_MODEL
+    if call_type == "tts_local":
+        return "text_to_speech", f"edge-tts/{LOCAL_TTS_VOICE}"
+    return call_type or "unknown", "unknown"
 
 
 # ──────────────────────────────────────────────
@@ -35,23 +146,33 @@ def _insert(
     usd: float = 0.0,
     krw: float = 0.0,
     user_text: str | None = None,
+    user_id: str = "default",
+    request_status: str = "success",
+    latency_ms: int = 0,
+    error_message: str | None = None,
 ) -> None:
     try:
+        _ensure_usage_schema()
+        feature, model = _metadata_for_call(call_type)
         conn = get_conn()
         cur = conn.cursor()
         cur.execute(
             Q("""
             INSERT INTO api_usage_logs
-                (id, recorded_at, session_id, call_type,
+                (id, recorded_at, session_id, call_type, user_id, feature, model,
                  input_tokens, output_tokens, total_tokens,
-                 audio_seconds, text_chars, usd, krw, user_text)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 audio_seconds, text_chars, usd, krw,
+                 request_status, latency_ms, error_message, user_text)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """),
             (
                 str(uuid.uuid4()),
                 now_iso(),
                 session_id or "",
                 call_type,
+                user_id or "default",
+                feature,
+                model,
                 input_tokens,
                 output_tokens,
                 total_tokens,
@@ -59,6 +180,9 @@ def _insert(
                 text_chars,
                 usd,
                 krw,
+                request_status or "success",
+                int(latency_ms or 0),
+                (error_message or "")[:500],
                 (user_text or "")[:200],
             ),
         )
