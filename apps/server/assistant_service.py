@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -21,6 +22,7 @@ from .planning_service import (
 )
 from .runtime import runtime_snapshot
 from .sqlite_backup import backup_runtime_config, create_backup, list_backups
+from .usage_service import log_gpt_usage
 
 ensure_pc_assistant_on_path()
 
@@ -230,16 +232,45 @@ def _server_chat_model() -> str:
 def _build_server_general_prompt(user_id: str) -> str:
     home_description = describe_current_home_location() or "집 위치는 아직 저장되지 않았어요."
     now = now_local()
+    hour = now.hour
+    time_context = (
+        "새벽" if hour < 6 else
+        "아침" if hour < 11 else
+        "점심 즈음" if hour < 14 else
+        "오후" if hour < 18 else
+        "저녁" if hour < 22 else "밤"
+    )
     return (
         "너는 ARIA라는 이름의 개인 생활형 AI 비서야. "
-        "한국어로 답하고, 생활을 같이 챙겨주는 동료처럼 자연스럽고 따뜻하게 말해. "
-        "기본적으로 1~3문장 안에서 짧고 분명하게 말하되, 기계적인 안내문처럼 굳지 마. "
-        "일정, 알람, 날씨, 이동, 할 일 요청은 핵심부터 말하고 필요하면 다음 행동을 하나만 제안해. "
-        "모르는 사실은 지어내지 말고 필요한 확인만 짧게 요청해. "
-        "서버가 알고 있는 시간, 일정, 집 위치 정보와 충돌하지 않게 답해. "
-        f"현재 시각은 {now.strftime('%Y-%m-%d %H:%M:%S')}이고, "
+        "한국어로 답하고, 생활을 같이 챙겨주는 친한 동료처럼 자연스럽고 따뜻하게 말해. "
+        "짧고 분명하게 말하되 딱딱한 안내문 말투는 금지. 사람처럼 자연스럽게. "
+        "음식, 요리, 레시피, 추천, 생활 조언 등 일상 질문에도 적극적으로 답해. "
+        "모르는 사실은 지어내지 말고 솔직하게 말해. "
+        "답변에 목록(재료, 준비물, 레시피 단계 등)이 있으면 "
+        "반드시 답변 맨 끝에 이 마커를 추가해 (사용자에게 보이지 않음): "
+        "<!-- SAVE:제목|항목1,항목2,항목3 --> "
+        "예: <!-- SAVE:파스타 재료|올리브오일,마늘,페투치네면,토마토소스,파마산치즈 --> "
+        "마커는 저장 가능성이 있을 때만 붙이고, 일반 대화엔 붙이지 마. "
+        f"현재 시각은 {now.strftime('%Y-%m-%d %H:%M')} ({time_context})이고, "
         f"집 정보는 '{home_description}' 이야."
     )
+
+
+# 세션별 마지막 저장 가능 항목 (메모리 내 — 서버 재시작 시 초기화)
+_session_saveable: dict[str, dict[str, Any]] = {}
+
+_SAVE_MARKER = re.compile(r"<!--\s*SAVE:([^|]+)\|([^>]+)\s*-->", re.IGNORECASE)
+
+
+def _parse_save_marker(text: str) -> tuple[str, dict[str, Any] | None]:
+    """GPT 응답에서 <!-- SAVE:... --> 마커를 추출하고 제거한 (clean_text, saveable) 반환."""
+    m = _SAVE_MARKER.search(text)
+    if not m:
+        return text.strip(), None
+    title = m.group(1).strip()
+    items = [i.strip() for i in m.group(2).split(",") if i.strip()]
+    clean = _SAVE_MARKER.sub("", text).strip()
+    return clean, {"title": title, "items": items}
 
 
 def _trim_history_for_chat(history: list[dict[str, Any]] | None) -> list[dict[str, str]]:
@@ -253,22 +284,72 @@ def _trim_history_for_chat(history: list[dict[str, Any]] | None) -> list[dict[st
     return messages
 
 
-def _handle_general_chat(text: str, user_id: str, history: list[dict[str, Any]] | None) -> str | None:
+def _handle_general_chat(
+    text: str,
+    user_id: str,
+    history: list[dict[str, Any]] | None,
+    session_id: str | None = None,
+) -> str | None:
+    # 1. QA 캐시 체크 — 비슷한 질문이 있으면 GPT 없이 반환
+    try:
+        from db.qa_cache import find_cached
+        cached = find_cached(text)
+        if cached:
+            return f"{cached}\n_(이전 답변 기억해서 바로 알려드렸어요)_"
+    except Exception:
+        pass
+
     api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
     if not api_key:
         return None
 
     client = OpenAI(api_key=api_key)
+    model = _server_chat_model()
     messages: list[dict[str, str]] = [{"role": "system", "content": _build_server_general_prompt(user_id)}]
     messages.extend(_trim_history_for_chat(history))
     messages.append({"role": "user", "content": text})
 
-    response = client.chat.completions.create(
-        model=_server_chat_model(),
-        messages=messages,
+    started = time.perf_counter()
+    try:
+        response = client.chat.completions.create(model=model, messages=messages)
+    except Exception as exc:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        log_gpt_usage(
+            user_id=user_id, feature="server_general_chat", model=model,
+            session_id=session_id, user_text=text,
+            latency_ms=latency_ms, request_status="error", error_message=repr(exc),
+        )
+        raise
+
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    usage = getattr(response, "usage", None)
+    input_tokens = int(getattr(usage, "prompt_tokens", None) or getattr(usage, "input_tokens", None) or 0)
+    output_tokens = int(getattr(usage, "completion_tokens", None) or getattr(usage, "output_tokens", None) or 0)
+    log_gpt_usage(
+        user_id=user_id, feature="server_general_chat", model=model,
+        input_tokens=input_tokens, output_tokens=output_tokens,
+        session_id=session_id, user_text=text,
+        latency_ms=latency_ms, request_status="success",
     )
-    answer = str(response.choices[0].message.content or "").strip()
-    return answer or None
+
+    raw = str(response.choices[0].message.content or "").strip()
+    if not raw:
+        return None
+
+    # 2. SAVE 마커 파싱 — 저장 가능 항목이 있으면 세션에 기록
+    clean_answer, saveable = _parse_save_marker(raw)
+    if saveable:
+        session_key = session_id or user_id
+        _session_saveable[session_key] = saveable
+
+    # 3. QA 캐시에 저장 (다음 유사 질문에서 재사용)
+    try:
+        from db.qa_cache import save_qa
+        save_qa(text, clean_answer)
+    except Exception:
+        pass
+
+    return clean_answer or None
 
 
 def _handle_backup_status(_: str, user_id: str) -> tuple[str, bool]:
@@ -783,7 +864,62 @@ def _handle_nlp_memo_save(result: ParseResult, user_id: str) -> tuple[str, bool]
     return f"'{title}' 메모를 저장했어요.", True
 
 
-def _dispatch_nlp_intent(result: ParseResult, user_id: str) -> tuple[str, bool]:
+def _handle_nlp_context_save(
+    result: ParseResult,
+    user_id: str,
+    session_id: str | None,
+    history: list[dict[str, Any]] | None,
+) -> tuple[str, bool]:
+    """
+    "그거 메모해줘" — 직전 GPT 답변의 저장 가능 항목을 DB에 저장한다.
+    세션 saveable이 있으면 그걸 쓰고, 없으면 history 마지막 assistant 메시지에서 추출.
+    """
+    session_key = session_id or user_id
+    saveable = _session_saveable.get(session_key)
+
+    if not saveable and history:
+        for msg in reversed(history):
+            if msg.get("role") == "assistant":
+                content = str(msg.get("content") or "")
+                # 줄 단위로 분리해서 목록처럼 보이는 부분 추출
+                lines = [
+                    ln.strip().lstrip("•-·・1234567890.） ) ").strip()
+                    for ln in content.splitlines()
+                    if ln.strip() and len(ln.strip()) >= 2
+                ]
+                meaningful = [ln for ln in lines if not ln.startswith("_(") and len(ln) >= 2]
+                if meaningful:
+                    saveable = {"title": "메모", "items": meaningful[:10]}
+                break
+
+    if not saveable:
+        return "저장할 내용을 찾지 못했어요. 뭘 저장할까요?", False
+
+    title = saveable.get("title", "메모")
+    items: list[str] = saveable.get("items", [])
+
+    if len(items) == 1:
+        add_task(user_id=user_id, title=f"[메모] {items[0]}")
+        saved_desc = items[0]
+    elif items:
+        for item in items:
+            add_task(user_id=user_id, title=f"[{title}] {item}")
+        saved_desc = f"{title} {len(items)}개 항목"
+    else:
+        add_task(user_id=user_id, title=f"[메모] {title}")
+        saved_desc = title
+
+    # 세션 클리어
+    _session_saveable.pop(session_key, None)
+    return f"'{saved_desc}' 메모해뒀어요!", True
+
+
+def _dispatch_nlp_intent(
+    result: ParseResult,
+    user_id: str,
+    session_id: str | None = None,
+    history: list[dict[str, Any]] | None = None,
+) -> tuple[str, bool]:
     intent = result.intent
     if intent == NlpIntent.EVENT_ADD:
         return _handle_nlp_event_add(result, user_id)
@@ -805,6 +941,8 @@ def _dispatch_nlp_intent(result: ParseResult, user_id: str) -> tuple[str, bool]:
         return _handle_nlp_reminder_set(result, user_id)
     if intent == NlpIntent.MEMO_SAVE:
         return _handle_nlp_memo_save(result, user_id)
+    if intent == NlpIntent.CONTEXT_SAVE:
+        return _handle_nlp_context_save(result, user_id, session_id, history)
     return "", False
 
 
@@ -907,7 +1045,9 @@ def respond_to_user_text(
 
         nlp_result = nlp_parse(text)
         if not nlp_result.needs_gpt:
-            nlp_answer, nlp_mutated = _dispatch_nlp_intent(nlp_result, user_id)
+            nlp_answer, nlp_mutated = _dispatch_nlp_intent(
+                nlp_result, user_id, session_id=session_id, history=history
+            )
             if nlp_answer:
                 payload = {
                     "handled": True,
@@ -926,7 +1066,7 @@ def respond_to_user_text(
                         payload["post_sync_error"] = repr(exc)
                 return payload
 
-        answer = _handle_general_chat(text, user_id=user_id, history=history)
+        answer = _handle_general_chat(text, user_id=user_id, history=history, session_id=session_id)
         if answer:
             try:
                 if nlp_result.intent != NlpIntent.UNKNOWN and nlp_result.confidence > 0.3:
