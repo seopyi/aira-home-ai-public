@@ -1876,6 +1876,14 @@ def main():
                         return
 
                     transcribed = stt_future.result()
+
+                    # 고신뢰도 통과 시 프로필 자동 강화 (백그라운드, 실패 무시)
+                    if v_result.similarity >= _voice_verifier.threshold + 0.07:
+                        try:
+                            _voice_verifier.reinforce(audio_data, sr)
+                        except Exception:
+                            pass
+
             except Exception:
                 error_logger.exception("Speaker verification path failed")
                 if _voice_verifier.is_registered:
