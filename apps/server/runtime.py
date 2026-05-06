@@ -147,6 +147,13 @@ def _ensure_watchdog() -> None:
 def start_runtime_services() -> dict[str, Any]:
     start_alarm_worker_if_enabled()
 
+    try:
+        import threading as _t
+        from db.qa_cache import backfill_embeddings
+        _t.Thread(target=backfill_embeddings, daemon=True, name="qa-embed-backfill").start()
+    except Exception:
+        pass
+
     if _env_flag("ARIA_SERVER_RUN_PROACTIVE_SCHEDULER", default=True):
         _runtime_state["proactive_scheduler_enabled"] = True
         with _proactive_lock:
