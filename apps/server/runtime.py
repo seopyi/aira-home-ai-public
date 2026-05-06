@@ -154,6 +154,13 @@ def start_runtime_services() -> dict[str, Any]:
     except Exception:
         pass
 
+    try:
+        import threading as _t
+        from apps.server.nlp.semantic_router import get_router
+        _t.Thread(target=get_router, daemon=True, name="semantic-router-warmup").start()
+    except Exception:
+        pass
+
     if _env_flag("ARIA_SERVER_RUN_PROACTIVE_SCHEDULER", default=True):
         _runtime_state["proactive_scheduler_enabled"] = True
         with _proactive_lock:

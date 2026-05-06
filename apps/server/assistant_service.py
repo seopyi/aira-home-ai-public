@@ -5,6 +5,7 @@ import re
 import time
 from datetime import datetime, timedelta
 from typing import Any
+from urllib.parse import quote_plus
 
 from openai import OpenAI
 
@@ -459,6 +460,69 @@ def _handle_weather_query(text: str, user_id: str) -> tuple[str, bool]:
     resolved_address = str(report.get("address") or address_label)
     summary = str(report.get("summary") or "").strip()
     return f"{resolved_address} 기준으로 {summary}", False
+
+
+def _clean_route_destination(raw: str) -> str:
+    destination = (raw or "").strip()
+    destination = re.sub(r"\s+", " ", destination)
+    destination = re.sub(
+        r"(까지|로|으로)?\s*(몇\s*분|얼마나|시간|걸려|걸리|걸릴까|걸리나|가는데|소요|지도|열어|보여|띄워|알려줘).*$",
+        "",
+        destination,
+    )
+    destination = re.sub(r"(까지|로|으로)$", "", destination).strip()
+    destination = destination.strip(" ?.!,'\"")
+    return destination
+
+
+def _extract_route_destination(text: str) -> str:
+    patterns = [
+        r"(?:우리\s*집|집|현재\s*위치|여기|회사|학교|[^,?.!]+?)에서\s+(.+?)(?:까지|로|으로)?\s*(?:몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요|지도|열어|보여|띄워)",
+        r"(.+?)(?:까지|로|으로)\s*(?:몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요)",
+        r"(.+?)\s*(?:가는\s*길|경로|지도)\s*(?:열어|보여|띄워)",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if match:
+            destination = _clean_route_destination(match.group(1))
+            if destination:
+                return destination
+    return ""
+
+
+def _naver_map_search_url(origin: str, destination: str) -> str:
+    query = f"{origin}에서 {destination}" if origin else destination
+    return f"https://map.naver.com/p/search/{quote_plus(query)}"
+
+
+def _build_route_client_action(text: str) -> dict[str, Any] | None:
+    destination = _extract_route_destination(text)
+    if not destination:
+        return None
+    origin = get_current_home_address()
+    return {
+        "type": "open_url",
+        "label": "naver_map_route_search",
+        "url": _naver_map_search_url(origin, destination),
+        "title": f"{destination} 지도",
+    }
+
+
+def _handle_route_time_query(text: str, user_id: str) -> tuple[str, bool]:
+    destination = _extract_route_destination(text)
+    if not destination:
+        return "목적지를 잘 못 알아들었어요. '우리 집에서 강남역까지 몇 분 걸려?'처럼 말해 주세요.", False
+
+    origin = get_current_home_address()
+    if not origin and re.search(r"(우리\s*집|집)에서", text):
+        return "집 주소가 아직 없어요. 먼저 '우리 집은 부천시 상동이야'처럼 한 번만 알려 주세요.", False
+
+    route_times = get_route_times(origin=origin, destination=destination, user_text=text)
+    selected = route_times.get("selected") or parse_transport_hint(text) or "driving"
+    transport_name = {"walking": "도보", "driving": "차", "transit": "대중교통"}.get(str(selected), "차")
+    minutes = int(route_times.get(str(selected)) or route_times.get("driving") or 30)
+    origin_label = "우리 집" if origin else "현재 기준 위치"
+    return f"{origin_label}에서 {destination}까지 {transport_name}로 약 {minutes}분 정도로 잡을게요. 네이버 지도도 화면에 열어둘게요.", False
 
 
 def _clean_home_address(raw: str) -> str:
@@ -1035,6 +1099,7 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         ("memory_forget", r"(기억.*다\s*지워|기억.*초기화|기억.*삭제|다\s*잊어줘|잊어줘)", _handle_memory_forget, ()),
         ("now_time", r"(지금|현재).*(몇시|시간)|몇시야|몇 시야", _handle_now_time, ()),
         ("weather_query", r"(오늘|지금|내일|모레).*(날씨|기온)|날씨(가|는|좀|어때|어떄| 어떠냐| 알려줘)|기온이", _handle_weather_query, ("우리집 위치",)),
+        ("route_time_query", r"(?:우리\s*집|집|현재\s*위치|여기|회사|학교|[^,?.!]+?)에서\s+.+?(?:까지|로|으로)?.*(?:몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요|지도|열어|보여|띄워)|.+?(?:까지|로|으로)\s*(?:몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요)|.+?(?:가는\s*길|경로|지도).*(?:열어|보여|띄워)", _handle_route_time_query, ()),
         ("transport_selection", r"(차로|도보로|대중교통으로|지하철|버스).*(갈게|갈래|가|갈|타고)", _handle_transport_selection, ()),
         ("condition_check", r"(너무\s*피곤|컨디션이\s*안좋|기운이\s*없|지쳤어|잠을\s*못잤|잠을\s*\d+\s*시간)", _handle_condition_check, ()),
         ("relative_alarm", r"\d+\s*(분|시간)\s*(뒤|후|있다가|있다)", _handle_relative_alarm, ()),
@@ -1097,12 +1162,55 @@ def respond_to_user_text(
                 "history_used": len(history or []),
                 "session_id": session_id,
             }
+            if intent == "route_time_query":
+                client_action = _build_route_client_action(text)
+                if client_action:
+                    payload["client_action"] = client_action
             if mutated:
                 try:
                     payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
                 except Exception as exc:
                     payload["post_sync_error"] = repr(exc)
             return payload
+
+        # ── 시맨틱 라우터 — 정규식이 못 잡은 자연어 변형 처리 ────────────────
+        # 규칙 핸들러에 매핑되는 인텐트만 여기서 직접 처리.
+        # NLP 인텐트(event_add 등)는 아래 nlp_parse() 경로에서 처리.
+        _SEMANTIC_HANDLERS: dict[str, Any] = {
+            "today_briefing":       _handle_today_briefing,
+            "leave_home_checklist": _handle_leave_briefing,
+            "sleep_briefing":       _handle_sleep_briefing,
+            "weather_query":        _handle_weather_query,
+            "memory_query":         _handle_memory_query,
+            "memory_forget":        _handle_memory_forget,
+            "now_time":             _handle_now_time,
+            "wake_recommend":       _handle_wake_recommend,
+            "condition_check":      _handle_condition_check,
+            "replan_day":           _handle_replan,
+        }
+        try:
+            from .nlp.semantic_router import get_router
+            sem_intent, sem_score = get_router().route(text)
+            if sem_intent and sem_intent in _SEMANTIC_HANDLERS:
+                answer, mutated = _SEMANTIC_HANDLERS[sem_intent](text, user_id)
+                payload = {
+                    "handled": True,
+                    "intent": f"sem_{sem_intent}",
+                    "sem_score": round(sem_score, 3),
+                    "answer": answer,
+                    "mutated": mutated,
+                    "checked_at": now_iso(),
+                    "history_used": len(history or []),
+                    "session_id": session_id,
+                }
+                if mutated:
+                    try:
+                        payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
+                    except Exception as exc:
+                        payload["post_sync_error"] = repr(exc)
+                return payload
+        except Exception:
+            pass
 
         nlp_result = nlp_parse(text)
         if not nlp_result.needs_gpt:
