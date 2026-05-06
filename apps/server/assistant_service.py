@@ -240,17 +240,34 @@ def _build_server_general_prompt(user_id: str) -> str:
         "오후" if hour < 18 else
         "저녁" if hour < 22 else "밤"
     )
+
+    memory_section = ""
+    try:
+        from db.user_memory import fetch_memories, format_for_gpt
+        memories = fetch_memories(user_id, limit=15)
+        memory_section = format_for_gpt(memories)
+    except Exception:
+        pass
+
     return (
         "너는 ARIA라는 이름의 개인 생활형 AI 비서야. "
         "한국어로 답하고, 생활을 같이 챙겨주는 친한 동료처럼 자연스럽고 따뜻하게 말해. "
         "짧고 분명하게 말하되 딱딱한 안내문 말투는 금지. 사람처럼 자연스럽게. "
         "음식, 요리, 레시피, 추천, 생활 조언 등 일상 질문에도 적극적으로 답해. "
         "모르는 사실은 지어내지 말고 솔직하게 말해. "
-        "답변에 목록(재료, 준비물, 레시피 단계 등)이 있으면 "
+        + (f"\n\n{memory_section}\n\n기억을 바탕으로 대화해. 예: 다이어트 중이면 고칼로리 음식 추천 시 언급. "
+           if memory_section else "")
+        + "답변에 목록(재료, 준비물, 레시피 단계 등)이 있으면 "
         "반드시 답변 맨 끝에 이 마커를 추가해 (사용자에게 보이지 않음): "
         "<!-- SAVE:제목|항목1,항목2,항목3 --> "
         "예: <!-- SAVE:파스타 재료|올리브오일,마늘,페투치네면,토마토소스,파마산치즈 --> "
         "마커는 저장 가능성이 있을 때만 붙이고, 일반 대화엔 붙이지 마. "
+        "대화 중 사용자가 개인 사실(취향·습관·건강·목표 등)을 언급하면 "
+        "답변 맨 끝에 (SAVE 마커 뒤에) 이 마커도 추가해 (사용자에게 보이지 않음): "
+        "<!-- MEMORY:category|key|value --> "
+        "category는 preference·fact·habit·health·goal·relationship 중 하나. "
+        "예: <!-- MEMORY:health|diet_status|다이어트 중 --> "
+        "여러 개면 줄바꿈으로 나열. 확실한 정보만 기록하고 애매하면 생략. "
         f"현재 시각은 {now.strftime('%Y-%m-%d %H:%M')} ({time_context})이고, "
         f"집 정보는 '{home_description}' 이야."
     )
@@ -260,6 +277,7 @@ def _build_server_general_prompt(user_id: str) -> str:
 _session_saveable: dict[str, dict[str, Any]] = {}
 
 _SAVE_MARKER = re.compile(r"<!--\s*SAVE:([^|]+)\|([^>]+)\s*-->", re.IGNORECASE)
+_MEMORY_MARKER = re.compile(r"<!--\s*MEMORY:([^|]+)\|([^|]+)\|([^>]+)\s*-->", re.IGNORECASE)
 
 
 def _parse_save_marker(text: str) -> tuple[str, dict[str, Any] | None]:
@@ -271,6 +289,24 @@ def _parse_save_marker(text: str) -> tuple[str, dict[str, Any] | None]:
     items = [i.strip() for i in m.group(2).split(",") if i.strip()]
     clean = _SAVE_MARKER.sub("", text).strip()
     return clean, {"title": title, "items": items}
+
+
+def _parse_memory_markers(text: str, user_id: str) -> str:
+    """GPT 응답에서 <!-- MEMORY:... --> 마커를 추출해 DB에 저장하고 제거한 clean_text 반환."""
+    matches = list(_MEMORY_MARKER.finditer(text))
+    if not matches:
+        return text.strip()
+    try:
+        from db.user_memory import save_memory
+        for m in matches:
+            category = m.group(1).strip()
+            key = m.group(2).strip()
+            value = m.group(3).strip()
+            if key and value:
+                save_memory(user_id, category, key, value)
+    except Exception:
+        pass
+    return _MEMORY_MARKER.sub("", text).strip()
 
 
 def _trim_history_for_chat(history: list[dict[str, Any]] | None) -> list[dict[str, str]]:
@@ -342,7 +378,10 @@ def _handle_general_chat(
         session_key = session_id or user_id
         _session_saveable[session_key] = saveable
 
-    # 3. QA 캐시에 저장 (다음 유사 질문에서 재사용)
+    # 3. MEMORY 마커 파싱 — 사용자 언급 사실을 장기 기억 DB에 저장
+    clean_answer = _parse_memory_markers(clean_answer, user_id)
+
+    # 4. QA 캐시에 저장 (다음 유사 질문에서 재사용)
     try:
         from db.qa_cache import save_qa
         save_qa(text, clean_answer)
@@ -858,6 +897,26 @@ def _handle_nlp_event_update(result: ParseResult, user_id: str) -> tuple[str, bo
     return f"'{matched.get('title', '일정')}'을 {time_str}으로 변경했어요.", True
 
 
+def _handle_memory_query(_: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from db.user_memory import fetch_memories, format_for_user
+        memories = fetch_memories(user_id, limit=30)
+        return format_for_user(memories), False
+    except Exception:
+        return "기억 정보를 불러오지 못했어요.", False
+
+
+def _handle_memory_forget(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from db.user_memory import forget_all, fetch_memories
+        count = forget_all(user_id)
+        if count:
+            return f"기억하고 있던 것들 {count}개를 모두 지웠어요.", True
+        return "지울 기억이 없어요.", False
+    except Exception:
+        return "기억 삭제 중 오류가 생겼어요.", False
+
+
 def _handle_nlp_memo_save(result: ParseResult, user_id: str) -> tuple[str, bool]:
     title = result.title or result.raw_text
     add_task(user_id=user_id, title=f"[메모] {title}")
@@ -972,6 +1031,8 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         ("leave_home_checklist", r"(외출|나갈|집\s*나가|출근|학교\s*가).*(준비|체크|점검|확인|브리핑|정리)|외출\s*준비|출발\s*브리핑", _handle_leave_briefing, ()),
         ("sleep_briefing", r"(취침|자기\s*전|잘\s*시간|잠들기\s*전).*(브리핑|정리|체크)|내일.*(언제\s*자|몇\s*시.*자면)", _handle_sleep_briefing, ()),
         ("replan_day", r"(일정|할일|할\s*일|오늘).*(다시\s*짜|재조정|재정리|재배치)|겹치는\s*일정.*(정리|조정)|밀린\s*할\s*일.*(정리|배치)", _handle_replan, ()),
+        ("memory_query", r"(나에\s*대해|내\s*정보|나\s*기억|기억.*뭐\s*있|뭐.*기억하|기억하고\s*있는|내\s*취향|내\s*습관)", _handle_memory_query, ()),
+        ("memory_forget", r"(기억.*다\s*지워|기억.*초기화|기억.*삭제|다\s*잊어줘|잊어줘)", _handle_memory_forget, ()),
         ("now_time", r"(지금|현재).*(몇시|시간)|몇시야|몇 시야", _handle_now_time, ()),
         ("weather_query", r"(오늘|지금|내일|모레).*(날씨|기온)|날씨(가|는|좀|어때|어떄| 어떠냐| 알려줘)|기온이", _handle_weather_query, ("우리집 위치",)),
         ("transport_selection", r"(차로|도보로|대중교통으로|지하철|버스).*(갈게|갈래|가|갈|타고)", _handle_transport_selection, ()),
