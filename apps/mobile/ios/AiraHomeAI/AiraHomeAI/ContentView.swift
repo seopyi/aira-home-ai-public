@@ -9,29 +9,17 @@ struct ContentView: View {
         ZStack(alignment: .bottom) {
             Group {
                 switch selectedTab {
-                case 0:
-                    HomeView(
-                        vm: ariaVm,
-                        onOpenSchedule: { selectedTab = 1 },
-                        onCapture: { showCapture = true }
-                    )
-                case 1:
-                    ScheduleView()
-                case 2:
-                    InsightView()
-                case 3:
-                    SettingsView()
-                default:
-                    HomeView(
-                        vm: ariaVm,
-                        onOpenSchedule: { selectedTab = 1 },
-                        onCapture: { showCapture = true }
-                    )
+                case 0: HomeView(vm: ariaVm, onOpenSchedule: { selectedTab = 1 }, onCapture: { showCapture = true })
+                case 1: ScheduleView()
+                case 2: BriefingView()
+                case 3: MemoryView()
+                case 4: SettingsView()
+                default: HomeView(vm: ariaVm, onOpenSchedule: { selectedTab = 1 }, onCapture: { showCapture = true })
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            AriaTabBar(selected: $selectedTab, onCapture: { showCapture = true })
+            AriaTabBar(selected: $selectedTab)
         }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showCapture) {
@@ -42,38 +30,18 @@ struct ContentView: View {
     }
 }
 
-// MARK: - Custom Tab Bar
+// MARK: - Tab Bar
 
 private struct AriaTabBar: View {
     @Binding var selected: Int
-    let onCapture: () -> Void
 
     var body: some View {
         HStack(spacing: 0) {
-            TabBarItem(icon: "house",      label: "홈",      tag: 0, selected: $selected)
-            TabBarItem(icon: "calendar",   label: "스케줄",   tag: 1, selected: $selected)
-
-            // Center capture button
-            Button(action: onCapture) {
-                VStack(spacing: 4) {
-                    ZStack {
-                        Circle()
-                            .fill(AriaTheme.mint)
-                            .frame(width: 46, height: 46)
-                        Image(systemName: "plus")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundColor(.black)
-                    }
-                    Text("캡처")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(AriaTheme.textDim)
-                }
-            }
-            .buttonStyle(.plain)
-            .frame(maxWidth: .infinity)
-
-            TabBarItem(icon: "chart.bar",  label: "인사이트", tag: 2, selected: $selected)
-            TabBarItem(icon: "gearshape",  label: "설정",     tag: 3, selected: $selected)
+            TabBarItem(icon: "house",          label: "홈",    tag: 0, selected: $selected)
+            TabBarItem(icon: "calendar",       label: "스케줄", tag: 1, selected: $selected)
+            TabBarItem(icon: "text.alignleft", label: "브리핑", tag: 2, selected: $selected)
+            TabBarItem(icon: "brain",          label: "기억",   tag: 3, selected: $selected)
+            TabBarItem(icon: "gearshape",      label: "설정",   tag: 4, selected: $selected)
         }
         .padding(.horizontal, 8)
         .padding(.top, 12)

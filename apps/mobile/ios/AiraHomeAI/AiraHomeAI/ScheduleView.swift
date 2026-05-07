@@ -3,6 +3,7 @@ import SwiftUI
 private enum ScheduleTab: String, CaseIterable {
     case timeline = "타임라인"
     case tasks    = "할 일"
+    case alarms   = "알람"
 }
 
 struct ScheduleView: View {
@@ -62,8 +63,11 @@ struct ScheduleView: View {
                     if tab == .timeline {
                         TimelineSection(state: vm.dayState)
                             .padding(.horizontal, 22)
-                    } else {
+                    } else if tab == .tasks {
                         TasksSection(vm: vm, onAddTask: { showAddTask = true })
+                            .padding(.horizontal, 22)
+                    } else {
+                        AlarmsSection()
                             .padding(.horizontal, 22)
                     }
                     Spacer().frame(height: 100)
@@ -285,6 +289,123 @@ private struct AddTaskSheet: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(red: 0.1, green: 0.1, blue: 0.1).ignoresSafeArea())
         .onAppear { focused = true }
+    }
+}
+
+// MARK: - Alarms
+
+private struct AlarmsSection: View {
+    @StateObject private var vm = AlarmsViewModel()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            switch vm.state {
+            case .loading:
+                LoadingRow()
+            case .error(let msg):
+                ErrorRow(message: msg)
+            case .ready:
+                if vm.alarms.isEmpty {
+                    EmptyState(
+                        icon: "bell.slash",
+                        title: "대기 중인 알람이 없어요",
+                        subtitle: "ARIA에게 알람을 설정해달라고 말해보세요."
+                    )
+                    .padding(.top, 60)
+                } else {
+                    ForEach(vm.alarms, id: \.id) { alarm in
+                        AlarmRow(alarm: alarm) { vm.delete(alarm) }
+                    }
+                }
+            }
+        }
+        .onAppear { vm.load() }
+    }
+}
+
+private struct AlarmRow: View {
+    let alarm: AlarmItem
+    let onDelete: () -> Void
+    @State private var showConfirm = false
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "bell.fill")
+                .font(.system(size: 16))
+                .foregroundColor(AriaTheme.mint)
+                .frame(width: 28)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(alarm.title)
+                    .font(AriaTheme.body())
+                    .foregroundColor(AriaTheme.textPrimary)
+                Text(alarm.triggerAt)
+                    .font(AriaTheme.caption())
+                    .foregroundColor(AriaTheme.textSecondary)
+            }
+            Spacer()
+            Button(action: { showConfirm = true }) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(AriaTheme.textDim)
+            }
+            .buttonStyle(.plain)
+            .confirmationDialog("이 알람을 삭제할까요?", isPresented: $showConfirm) {
+                Button("삭제", role: .destructive) { onDelete() }
+                Button("취소", role: .cancel) {}
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(AriaTheme.surface)
+        )
+    }
+}
+
+struct AlarmItem: Identifiable {
+    let id: String
+    let title: String
+    let triggerAt: String
+}
+
+@MainActor
+class AlarmsViewModel: ObservableObject {
+    enum State { case loading, ready, error(String) }
+    @Published var alarms: [AlarmItem] = []
+    @Published var state: State = .loading
+
+    private var api: AriaAPI { AriaAPI(baseUrl: AppSettings.shared.serverUrl) }
+
+    func load() {
+        state = .loading
+        Task {
+            do {
+                let rows = try await api.listAlarms()
+                let f = DateFormatter()
+                f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+                let out = DateFormatter()
+                out.dateFormat = "M/d HH:mm"
+                alarms = rows.compactMap { row -> AlarmItem? in
+                    guard let id = row["id"] as? String else { return nil }
+                    let title = row["title"] as? String ?? "알람"
+                    let raw = (row["trigger_at"] as? String ?? "")
+                    let display = f.date(from: String(raw.prefix(19))).map { out.string(from: $0) } ?? raw
+                    return AlarmItem(id: id, title: title, triggerAt: display)
+                }
+                state = .ready
+            } catch {
+                state = .error(error.localizedDescription)
+            }
+        }
+    }
+
+    func delete(_ alarm: AlarmItem) {
+        Task {
+            try? await api.deleteAlarm(alarm.id)
+            alarms.removeAll { $0.id == alarm.id }
+        }
     }
 }
 
