@@ -42,6 +42,14 @@ struct AriaAPI {
         try await getList("api/events", params: ["user_id": userId, "days": "\(days)"])
     }
 
+    func listEvents(userId: String = "default", startDate: String, endDate: String) async throws -> [[String: Any]] {
+        try await getList("api/events", params: [
+            "user_id": userId,
+            "start_date": startDate,
+            "end_date": endDate,
+        ])
+    }
+
     func listTasks(userId: String = "default") async throws -> [[String: Any]] {
         try await getList("api/tasks", params: ["user_id": userId, "include_completed": "false"])
     }
@@ -105,6 +113,10 @@ struct AriaAPI {
         try await getDict("server/briefing/sleep", params: ["user_id": userId])
     }
 
+    func planningToday(userId: String = "default") async throws -> [String: Any] {
+        try await getDict("server/planning/today", params: ["user_id": userId])
+    }
+
     func listMemory(userId: String = "default") async throws -> [[String: Any]] {
         try await getList("api/memory", params: ["user_id": userId])
     }
@@ -133,7 +145,9 @@ struct AriaAPI {
 
     func registerFCMToken(_ token: String, userId: String = "default") async throws {
         _ = try await request(method: "POST", path: "api/fcm/register", body: [
-            "token": token, "platform": "ios", "user_id": userId
+            "token": token,
+            "platform": "ios",
+            "user_id": userId,
         ])
     }
 

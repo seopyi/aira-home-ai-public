@@ -19,6 +19,9 @@ struct TodayHomeSnapshot {
     let scheduleLine: String
     let remindersLine: String
     let notesLine: String
+    let tasks: [[String: Any]]
+    let events: [[String: Any]]
+    let alarms: [[String: Any]]
 }
 
 @MainActor
@@ -111,6 +114,18 @@ class AriaViewModel: ObservableObject {
         }
     }
 
+    func completeTask(_ task: [String: Any]) {
+        guard let id = task["id"] as? String else { return }
+        Task {
+            do {
+                _ = try await api.completeTask(id)
+                refreshTodayLine()
+            } catch {
+                receipts.insert(ReceiptCard(title: "완료 실패", subtitle: error.localizedDescription), at: 0)
+            }
+        }
+    }
+
     // MARK: - Private
 
     private func buildHomeSnapshot(_ today: [String: Any]) -> TodayHomeSnapshot {
@@ -124,7 +139,10 @@ class AriaViewModel: ObservableObject {
             alarmCount: alarms.count,
             scheduleLine: summarizeEvents(events),
             remindersLine: summarizeAlarms(alarms),
-            notesLine: summarizeTasks(tasks)
+            notesLine: summarizeTasks(tasks),
+            tasks: tasks,
+            events: events,
+            alarms: alarms
         )
     }
 
@@ -280,7 +298,10 @@ class DayViewModel: ObservableObject {
         let dateStr = isoDate(date)
         Task {
             do {
-                let events = try await api.listEvents(days: 1)
+                let events = try await api.listEvents(
+                    startDate: "\(dateStr)T00:00:00",
+                    endDate: "\(dateStr)T23:59:59"
+                )
                 let todayEvents = events.filter { ($0["start_at"] as? String)?.hasPrefix(dateStr) == true }
                 let summary = try? await api.today()
                 dayState = .success(events: todayEvents, summary: summary)
@@ -352,12 +373,18 @@ class InsightViewModel: ObservableObject {
         state = .loading
         Task {
             do {
-                async let condition = api.conditionToday()
+                async let planning = api.planningToday()
                 async let sleep = api.sleepStats()
-                let (c, s) = try await (condition, sleep)
-                var merged = c
-                if let avgSleep = s["avg_sleep_hours"] {
-                    merged["avg_sleep"] = "\(avgSleep)h"
+                async let today = api.today()
+                let (p, s, t) = try await (planning, sleep, today)
+                var merged = p
+                merged["sleep_stats"] = s
+                merged["today"] = t
+                if var condition = merged["condition"] as? [String: Any],
+                   condition["avg_sleep"] == nil,
+                   let avgSleep = s["avg_sleep_hours"] {
+                    condition["avg_sleep"] = "\(avgSleep)h"
+                    merged["condition"] = condition
                 }
                 state = .success(merged)
             } catch {

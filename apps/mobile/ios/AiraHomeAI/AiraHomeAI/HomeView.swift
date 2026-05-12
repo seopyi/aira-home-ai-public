@@ -7,7 +7,7 @@ struct HomeView: View {
     @State private var showSettings = false
 
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
+        ZStack {
             AriaTheme.bg.ignoresSafeArea()
 
             ScrollView(showsIndicators: false) {
@@ -37,11 +37,10 @@ struct HomeView: View {
                         .padding(.top, 10)
                     }
 
-                    // 최근 캡처 (미처리)
-                    if !vm.pendingCaptures.isEmpty {
+                    if let snap = vm.homeSnapshot, !snap.tasks.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             SectionHead(title: "할 일", actionTitle: "전체 보기", action: onOpenSchedule)
-                            PendingCaptureList(items: vm.pendingCaptures)
+                            HomeTaskList(tasks: snap.tasks, onComplete: vm.completeTask)
                         }
                         .padding(.horizontal, 20)
                         .padding(.top, 4)
@@ -51,11 +50,6 @@ struct HomeView: View {
                 }
                 .padding(.top, 0)
             }
-
-            // 빠른 캡처 버튼
-            CaptureFloatingButton(action: onCapture)
-                .padding(.trailing, 22)
-                .padding(.bottom, 32)
         }
         .sheet(isPresented: $showSettings) { SettingsView() }
         .onAppear { vm.refreshTodayLine() }
@@ -250,70 +244,67 @@ private struct TodayRow: View {
     }
 }
 
-// MARK: - Pending captures
+// MARK: - Tasks
 
-private struct PendingCaptureList: View {
-    let items: [CaptureItem]
+private struct HomeTaskList: View {
+    let tasks: [[String: Any]]
+    let onComplete: ([String: Any]) -> Void
 
     var body: some View {
         VStack(spacing: 8) {
-            ForEach(items.prefix(3)) { item in
-                HStack(spacing: 12) {
-                    Image(systemName: "circle")
-                        .font(.system(size: 20))
-                        .foregroundColor(AriaTheme.textDim)
-
-                    Text(item.text)
-                        .font(.system(size: 13.5))
-                        .foregroundColor(AriaTheme.textPrimary)
-                        .lineLimit(2)
-
-                    Spacer()
-
-                    Text(item.timeAgo)
-                        .font(AriaTheme.caption())
-                        .foregroundColor(AriaTheme.textDim)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(AriaTheme.surface)
-                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
-                )
+            ForEach(Array(tasks.prefix(3).enumerated()), id: \.offset) { _, task in
+                HomeTaskRow(task: task, onComplete: { onComplete(task) })
             }
         }
     }
 }
 
-// MARK: - Floating capture button
+private struct HomeTaskRow: View {
+    let task: [String: Any]
+    let onComplete: () -> Void
+    @State private var done = false
 
-private struct CaptureFloatingButton: View {
-    let action: () -> Void
-    @State private var pressed = false
+    var title: String {
+        let raw = task["title"] as? String ?? "할 일"
+        return raw.replacingOccurrences(of: "[캡처] ", with: "")
+    }
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: "plus")
-                    .font(.system(size: 15, weight: .semibold))
-                Text("지금 적기")
-                    .font(.system(size: 15, weight: .semibold))
+        HStack(spacing: 12) {
+            Button(action: {
+                withAnimation(.easeOut(duration: 0.18)) { done = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { onComplete() }
+            }) {
+                ZStack {
+                    Circle()
+                        .strokeBorder(AriaTheme.textDim.opacity(0.7), lineWidth: done ? 0 : 1.5)
+                        .frame(width: 20, height: 20)
+                    if done {
+                        Circle()
+                            .fill(AriaTheme.mint.opacity(0.85))
+                            .frame(width: 20, height: 20)
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(AriaTheme.bg)
+                    }
+                }
             }
-            .foregroundColor(.black)
-            .padding(.horizontal, 22)
-            .padding(.vertical, 14)
-            .background(
-                Capsule()
-                    .fill(AriaTheme.mint)
-            )
-            .scaleEffect(pressed ? 0.95 : 1.0)
+            .buttonStyle(.plain)
+
+            Text(title)
+                .font(.system(size: 13.5))
+                .foregroundColor(done ? AriaTheme.textDim : AriaTheme.textPrimary.opacity(0.88))
+                .strikethrough(done, color: AriaTheme.textDim)
+                .lineLimit(1)
+
+            Spacer()
         }
-        .buttonStyle(.plain)
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in withAnimation(.easeOut(duration: 0.1)) { pressed = true } }
-                .onEnded   { _ in withAnimation(.easeOut(duration: 0.15)) { pressed = false } }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(AriaTheme.surface)
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
         )
     }
 }
