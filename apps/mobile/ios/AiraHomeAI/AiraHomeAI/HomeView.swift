@@ -50,11 +50,20 @@ struct HomeView: View {
                         .padding(.top, 4)
                     }
 
-                    // 최근 ARIA 답변
-                    if let last = vm.receipts.first {
-                        AriaReplyBubble(card: last, onShowAll: { showConversations = true })
+                    // 최근 ARIA 답변 (스트리밍 중이면 실시간, 아니면 최근 기록)
+                    if vm.isSending || !vm.receipts.isEmpty {
+                        let displayText = vm.isSending && !vm.streamingText.isEmpty
+                            ? vm.streamingText
+                            : vm.receipts.first?.subtitle ?? ""
+                        if !displayText.isEmpty {
+                            AriaReplyBubble(
+                                text: displayText,
+                                isStreaming: vm.isSending,
+                                onShowAll: { showConversations = true }
+                            )
                             .padding(.horizontal, 20)
                             .padding(.top, 4)
+                        }
                     }
 
                     Spacer().frame(height: 120)
@@ -203,29 +212,37 @@ private struct BriefingCard: View {
 // MARK: - ARIA reply bubble
 
 private struct AriaReplyBubble: View {
-    let card: ReceiptCard
+    let text: String
+    let isStreaming: Bool
     let onShowAll: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Circle()
-                    .fill(AriaTheme.purple.opacity(0.8))
-                    .frame(width: 5, height: 5)
+                if isStreaming {
+                    ProgressView().tint(AriaTheme.purple).scaleEffect(0.6)
+                } else {
+                    Circle()
+                        .fill(AriaTheme.purple.opacity(0.8))
+                        .frame(width: 5, height: 5)
+                }
                 Text("ARIA")
                     .font(AriaTheme.label())
                     .tracking(1.0)
                     .foregroundColor(AriaTheme.purple.opacity(0.70))
                 Spacer()
-                Button("대화 기록", action: onShowAll)
-                    .font(AriaTheme.caption())
-                    .foregroundColor(AriaTheme.mint.opacity(0.60))
+                if !isStreaming {
+                    Button("대화 기록", action: onShowAll)
+                        .font(AriaTheme.caption())
+                        .foregroundColor(AriaTheme.mint.opacity(0.60))
+                }
             }
-            Text(card.subtitle)
+            Text(text + (isStreaming ? "▌" : ""))
                 .font(.system(size: 13))
                 .foregroundColor(AriaTheme.textPrimary)
                 .lineSpacing(4)
                 .fixedSize(horizontal: false, vertical: true)
+                .animation(.easeOut(duration: 0.05), value: text)
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)

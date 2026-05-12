@@ -3,10 +3,10 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 
 from fastapi import Body, FastAPI, Query
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 
 from .agenda_service import build_today_briefing_text, build_today_schedule_snapshot
-from .assistant_service import respond_to_user_text
+from .assistant_service import respond_to_user_text, stream_assistant_response
 from .nlp import parse as nlp_parse
 from .bootstrap import ensure_pc_assistant_on_path
 from .planning_service import (
@@ -167,15 +167,52 @@ def server_admin_usage_json(period: str = Query(default="today")) -> dict[str, o
 def server_assistant_respond(payload: dict[str, object] = Body(...)) -> dict[str, object]:
     user_text = str(payload.get("user_text") or "").strip()
     user_id = str(payload.get("user_id") or "default")
-    history = payload.get("history")
     session_id = payload.get("session_id")
-    safe_history = history if isinstance(history, list) else None
     safe_session = str(session_id) if session_id is not None else None
+
+    # caller가 history를 직접 보내면 그걸 쓰고, 없으면 DB에서 자동 로드
+    history = payload.get("history")
+    if not isinstance(history, list):
+        try:
+            from db.chat_history import load_recent_history
+            history = load_recent_history(user_id=user_id, days=2, max_pairs=12)
+        except Exception:
+            history = None
+
     return respond_to_user_text(
         user_text,
         user_id=user_id,
-        history=safe_history,
+        history=history,
         session_id=safe_session,
+    )
+
+
+@app.post("/server/assistant/stream")
+def server_assistant_stream(payload: dict[str, object] = Body(...)):
+    """
+    스트리밍 SSE 엔드포인트. GPT 토큰을 실시간으로 클라이언트에 흘려보냄.
+    이벤트 형식: data: <chunk>\\n\\n  /  data: [DONE]\\n\\n
+    """
+    user_text = str(payload.get("user_text") or "").strip()
+    user_id = str(payload.get("user_id") or "default")
+    session_id = payload.get("session_id")
+    safe_session = str(session_id) if session_id is not None else None
+
+    history = payload.get("history")
+    if not isinstance(history, list):
+        try:
+            from db.chat_history import load_recent_history
+            history = load_recent_history(user_id=user_id, days=2, max_pairs=12)
+        except Exception:
+            history = None
+
+    return StreamingResponse(
+        stream_assistant_response(user_text, user_id=user_id, history=history, session_id=safe_session),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

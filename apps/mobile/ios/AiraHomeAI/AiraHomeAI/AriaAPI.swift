@@ -94,11 +94,50 @@ struct AriaAPI {
         ])
     }
 
-    func assistantRespond(text: String, userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
-        try await request(method: "POST", path: "server/assistant/respond", body: [
-            "user_text": text,
-            "user_id": userId,
-        ])
+    func assistantRespond(text: String, userId: String = AppSettings.shared.userId, sessionId: String? = nil) async throws -> [String: Any] {
+        var body: [String: Any] = ["user_text": text, "user_id": userId]
+        if let sessionId { body["session_id"] = sessionId }
+        return try await request(method: "POST", path: "server/assistant/respond", body: body)
+    }
+
+    func assistantStream(text: String, userId: String = AppSettings.shared.userId, sessionId: String? = nil) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            Task {
+                do {
+                    guard let url = URL(string: baseUrl + "server/assistant/stream") else {
+                        continuation.finish(throwing: AriaError.invalidURL)
+                        return
+                    }
+                    var req = URLRequest(url: url)
+                    req.httpMethod = "POST"
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                    var body: [String: Any] = ["user_text": text, "user_id": userId]
+                    if let sessionId { body["session_id"] = sessionId }
+                    req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+                    let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+                    if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                        continuation.finish(throwing: AriaError.httpError(http.statusCode))
+                        return
+                    }
+
+                    for try await line in bytes.lines {
+                        guard line.hasPrefix("data: ") else { continue }
+                        let payload = String(line.dropFirst(6))
+                        if payload == "[DONE]" { break }
+                        if let data = payload.data(using: .utf8),
+                           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                           let delta = json["delta"] as? String, !delta.isEmpty {
+                            continuation.yield(delta)
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+        }
     }
 
     func briefingToday(userId: String = AppSettings.shared.userId) async throws -> [String: Any] {

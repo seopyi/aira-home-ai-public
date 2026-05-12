@@ -299,29 +299,45 @@ def _build_server_general_prompt(user_id: str) -> str:
 
     context_lines = "\n".join(line for line in [today_line, tomorrow_line, task_line, alarm_line] if line)
 
+    marker_rules = (
+        "\n\n[숨김 마커 규칙 — 사용자에게 표시 안 됨]"
+        "\n재료/준비물/레시피 단계 같은 저장 가능 목록이 있으면 답변 끝에:"
+        "\n<!-- SAVE:제목|항목1,항목2,항목3 -->"
+        "\n대화 중 사용자가 취향·습관·건강·목표·관계 등 개인 정보를 언급하면 답변 끝에:"
+        "\n<!-- MEMORY:category|key|value -->"
+        "\ncategory는 preference·fact·habit·health·goal·relationship 중 하나."
+        "\n마커는 해당할 때만. 일반 대화엔 절대 붙이지 마."
+    )
+
+    context_block = (
+        f"\n\n[현재 상황]\n{context_lines}"
+        "\n위 데이터에 없는 일정·알람·할 일은 있다고 지어내지 마."
+        if context_lines else ""
+    )
+
+    memory_block = (
+        f"\n\n[사용자 기억]\n{memory_section}"
+        "\n이 정보를 자연스럽게 대화에 반영해. 단, 굳이 언급하지 않아도 되는 상황엔 무시해."
+        if memory_section else ""
+    )
+
     return (
-        "너는 ARIA라는 이름의 개인 생활형 AI 비서야. "
-        "한국어로 답하고, 생활을 같이 챙겨주는 친한 동료처럼 자연스럽고 따뜻하게 말해. "
-        "짧고 분명하게 말하되 딱딱한 안내문 말투는 금지. 사람처럼 자연스럽게. "
-        "음식, 요리, 레시피, 추천, 생활 조언 등 일상 질문에도 적극적으로 답해. "
-        "모르는 사실은 지어내지 말고 솔직하게 말해. "
-        + (f"\n\n{memory_section}\n\n기억을 바탕으로 대화해. 예: 다이어트 중이면 고칼로리 음식 추천 시 언급. "
-           if memory_section else "")
-        + "답변에 목록(재료, 준비물, 레시피 단계 등)이 있으면 "
-        "반드시 답변 맨 끝에 이 마커를 추가해 (사용자에게 보이지 않음): "
-        "<!-- SAVE:제목|항목1,항목2,항목3 --> "
-        "예: <!-- SAVE:파스타 재료|올리브오일,마늘,페투치네면,토마토소스,파마산치즈 --> "
-        "마커는 저장 가능성이 있을 때만 붙이고, 일반 대화엔 붙이지 마. "
-        "대화 중 사용자가 개인 사실(취향·습관·건강·목표 등)을 언급하면 "
-        "답변 맨 끝에 (SAVE 마커 뒤에) 이 마커도 추가해 (사용자에게 보이지 않음): "
-        "<!-- MEMORY:category|key|value --> "
-        "category는 preference·fact·habit·health·goal·relationship 중 하나. "
-        "예: <!-- MEMORY:health|diet_status|다이어트 중 --> "
-        "여러 개면 줄바꿈으로 나열. 확실한 정보만 기록하고 애매하면 생략. "
-        f"현재 시각은 {now.strftime('%Y-%m-%d %H:%M')} ({time_context})이고, "
-        f"집 정보는 '{home_description}' 이야. "
-        + (f"\n\n현재 DB 상황:\n{context_lines}\n이 데이터에 없는 일정/알람/할 일은 있다고 지어내지 마. "
-           if context_lines else "")
+        f"너는 ARIA야. 1인가구 사용자의 24시간 생활 비서로, 사용자 집 서버에서 돌아가는 개인 AI야."
+        f"\n현재 시각: {now.strftime('%Y-%m-%d %H:%M')} ({time_context}) / 집: {home_description}"
+        f"{memory_block}"
+        f"{context_block}"
+        "\n\n[말하는 방식]"
+        "\n- 한국어 해요체. 친한 동생한테 말하듯이 — 따뜻하고 자연스럽고 가볍게."
+        "\n- 불필요한 서두 금지: '안녕하세요!', '물론이죠!', '좋은 질문이에요!' 같은 말 쓰지 마."
+        "\n- 모르면 솔직하게. '잘 모르겠어요'가 지어내는 것보다 낫고 사용자도 더 신뢰함."
+        "\n- 답변은 핵심만. 2~4문장이면 충분한 걸 10문장으로 늘리지 마."
+        "\n- 목록이 필요하면 써도 되지만, 목록을 위한 목록은 만들지 마."
+        "\n- 사용자가 '~야?' '~해?' 처럼 반말로 물으면 대답도 좀 더 편하게 해도 돼."
+        "\n- 날씨·레시피·생활 조언·추천 질문에 적극적으로 답해. 거절하지 마."
+        "\n\n[답변 예시]"
+        "\n좋은 예: '내일 오전 10시에 병원 예약 잡아둘게요. 알람도 같이 설정할까요?'"
+        "\n나쁜 예: '안녕하세요! 물론 도와드릴 수 있어요. 내일 오전 10시에 병원 예약을 해드리겠습니다. 알람 설정도 원하시나요?'"
+        f"{marker_rules}"
     )
 
 
@@ -384,7 +400,7 @@ def _handle_general_chat(
         from db.qa_cache import find_cached
         cached = find_cached(text)
         if cached:
-            return f"{cached}\n_(이전 답변 기억해서 바로 알려드렸어요)_"
+            return cached
     except Exception:
         pass
 
@@ -400,7 +416,14 @@ def _handle_general_chat(
 
     started = time.perf_counter()
     try:
-        response = client.chat.completions.create(model=model, messages=messages)
+        response = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=0.85,
+            max_tokens=700,
+            presence_penalty=0.15,
+            frequency_penalty=0.10,
+        )
     except Exception as exc:
         latency_ms = int((time.perf_counter() - started) * 1000)
         log_gpt_usage(
@@ -434,14 +457,24 @@ def _handle_general_chat(
     # 3. MEMORY 마커 파싱 — 사용자 언급 사실을 장기 기억 DB에 저장
     clean_answer = _parse_memory_markers(clean_answer, user_id)
 
-    # 4. QA 캐시에 저장 (다음 유사 질문에서 재사용)
+    if not clean_answer:
+        return None
+
+    # 4. 채팅 히스토리 DB 저장 (다음 대화에서 맥락 유지)
+    try:
+        from db.chat_history import save_turn
+        save_turn(text, clean_answer, user_id=user_id)
+    except Exception:
+        pass
+
+    # 5. QA 캐시에 저장 (다음 유사 질문에서 재사용)
     try:
         from db.qa_cache import save_qa
         save_qa(text, clean_answer)
     except Exception:
         pass
 
-    return clean_answer or None
+    return clean_answer
 
 
 def _handle_backup_status(_: str, user_id: str) -> tuple[str, bool]:
@@ -1518,5 +1551,98 @@ def respond_to_user_text(
             "reason": "server_fast_error",
             "error": repr(exc),
         }
+
+
+def stream_assistant_response(
+    user_text: str,
+    *,
+    user_id: str = "default",
+    history: list[dict[str, Any]] | None = None,
+    session_id: str | None = None,
+):
+    """
+    GPT 스트리밍 제너레이터.
+    규칙/NLP로 처리 가능하면 단일 이벤트로 즉시 반환.
+    GPT 경로면 토큰 단위로 SSE 청크를 yield.
+    형식: data: <chunk>\\n\\n  /  data: [DONE]\\n\\n
+    """
+    import json
+
+    text = (user_text or "").strip()
+    if not text:
+        yield "data: [DONE]\n\n"
+        return
+
+    # 규칙·NLP 경로는 기존 respond_to_user_text로 빠르게 처리 후 단일 이벤트로 반환
+    result = respond_to_user_text(text, user_id=user_id, history=history, session_id=session_id)
+    if result.get("handled") and result.get("intent") != "server_general_chat":
+        answer = result.get("answer") or ""
+        yield f"data: {json.dumps({'delta': answer, 'done': True, 'intent': result.get('intent')}, ensure_ascii=False)}\n\n"
+        yield "data: [DONE]\n\n"
+        return
+
+    # GPT 경로: QA 캐시 체크
+    try:
+        from db.qa_cache import find_cached
+        cached = find_cached(text)
+        if cached:
+            yield f"data: {json.dumps({'delta': cached, 'done': True, 'intent': 'qa_cache'}, ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
+            return
+    except Exception:
+        pass
+
+    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    if not api_key:
+        yield "data: [DONE]\n\n"
+        return
+
+    client = OpenAI(api_key=api_key)
+    model = _server_chat_model()
+    messages: list[dict[str, str]] = [{"role": "system", "content": _build_server_general_prompt(user_id)}]
+    messages.extend(_trim_history_for_chat(history))
+    messages.append({"role": "user", "content": text})
+
+    collected: list[str] = []
+    try:
+        stream = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=0.85,
+            max_tokens=700,
+            presence_penalty=0.15,
+            frequency_penalty=0.10,
+            stream=True,
+        )
+        for chunk in stream:
+            delta_content = (chunk.choices[0].delta.content or "") if chunk.choices else ""
+            if delta_content:
+                collected.append(delta_content)
+                yield f"data: {json.dumps({'delta': delta_content, 'done': False}, ensure_ascii=False)}\n\n"
+    except Exception as exc:
+        yield f"data: {json.dumps({'error': repr(exc), 'done': True}, ensure_ascii=False)}\n\n"
+        yield "data: [DONE]\n\n"
+        return
+
+    yield f"data: {json.dumps({'delta': '', 'done': True}, ensure_ascii=False)}\n\n"
+    yield "data: [DONE]\n\n"
+
+    # 완성된 답변 후처리 (마커 파싱 + 저장)
+    full_answer = "".join(collected).strip()
+    if full_answer:
+        clean_answer, saveable = _parse_save_marker(full_answer)
+        if saveable:
+            _session_saveable[session_id or user_id] = saveable
+        clean_answer = _parse_memory_markers(clean_answer, user_id)
+        try:
+            from db.chat_history import save_turn
+            save_turn(text, clean_answer, user_id=user_id)
+        except Exception:
+            pass
+        try:
+            from db.qa_cache import save_qa
+            save_qa(text, clean_answer)
+        except Exception:
+            pass
 
 

@@ -2,9 +2,15 @@ import Foundation
 import Combine
 
 struct ReceiptCard: Identifiable {
-    let id = UUID()
+    let id: UUID
     let title: String
     let subtitle: String
+
+    init(title: String, subtitle: String, id: UUID = UUID()) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+    }
 }
 
 struct UrgentItem {
@@ -30,10 +36,12 @@ class AriaViewModel: ObservableObject {
     @Published var homeStatusMessage = "ARIA와 연결하는 중이에요."
     @Published var receipts: [ReceiptCard] = []
     @Published var isSending = false
+    @Published var streamingText = ""
     @Published var urgentItem: UrgentItem? = nil
     @Published var pendingCaptures: [CaptureItem] = []
 
     private let settings: AppSettings
+    let sessionId = UUID().uuidString
 
     init(settings: AppSettings = .shared) {
         self.settings = settings
@@ -70,27 +78,37 @@ class AriaViewModel: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
         isSending = true
+        streamingText = ""
+
+        // 스트리밍 자리 확보용 카드 먼저 삽입 (고정 id로 관리)
+        let cardId = UUID()
+        receipts.insert(ReceiptCard(title: "ARIA", subtitle: "…", id: cardId), at: 0)
+
         Task {
-            defer { isSending = false }
+            defer {
+                isSending = false
+                streamingText = ""
+            }
+            var accumulated = ""
             do {
-                let result = try await api.assistantRespond(text: trimmed)
-                let intent = result["intent"] as? String ?? ""
-                let handled = result["handled"] as? Bool ?? false
-                let answer = result["answer"] as? String ?? ""
-
-                let title: String
-                if handled && !intent.isEmpty { title = "처리됨: \(intent)" }
-                else if handled { title = "처리됨" }
-                else { title = "미처리" }
-
-                let card = ReceiptCard(
-                    title: title,
-                    subtitle: answer.isEmpty ? "ARIA 응답을 확인해보세요." : answer
-                )
-                receipts.insert(card, at: 0)
+                for try await delta in api.assistantStream(text: trimmed, sessionId: sessionId) {
+                    accumulated += delta
+                    streamingText = accumulated
+                    if let idx = receipts.firstIndex(where: { $0.id == cardId }) {
+                        receipts[idx] = ReceiptCard(title: "ARIA", subtitle: accumulated, id: cardId)
+                    }
+                }
+                if let idx = receipts.firstIndex(where: { $0.id == cardId }) {
+                    receipts[idx] = ReceiptCard(
+                        title: "ARIA",
+                        subtitle: accumulated.isEmpty ? "응답이 없어요." : accumulated,
+                        id: cardId
+                    )
+                }
             } catch {
-                let card = ReceiptCard(title: "오류", subtitle: error.localizedDescription)
-                receipts.insert(card, at: 0)
+                if let idx = receipts.firstIndex(where: { $0.id == cardId }) {
+                    receipts[idx] = ReceiptCard(title: "오류", subtitle: error.localizedDescription, id: cardId)
+                }
             }
         }
     }
