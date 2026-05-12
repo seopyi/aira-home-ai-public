@@ -18,12 +18,14 @@ import os
 import random
 import sys
 import tempfile
+import webbrowser
 from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
 import re
 import time
 import io
+from urllib.parse import urlparse
 
 import numpy as np
 import webrtcvad
@@ -1208,6 +1210,7 @@ def get_gpt_response(
             if remote_payload.get("handled"):
                 remote_answer = str(remote_payload.get("answer") or "").strip()
                 if remote_answer:
+                    _handle_remote_client_action(remote_payload.get("client_action"))
                     remote_answer = _enrich_response(remote_answer, user_text)
                     new_history = trimmed_history + [
                         {"role": "user", "content": user_text},
@@ -1405,6 +1408,7 @@ def get_gpt_response_streaming(
             if remote_payload.get('handled'):
                 answer = str(remote_payload.get('answer') or '').strip()
                 if answer:
+                    _handle_remote_client_action(remote_payload.get('client_action'))
                     answer = _enrich_response(answer, user_text)
                     _emit(answer)
                     new_history = trimmed_history + [
@@ -1552,6 +1556,28 @@ def get_gpt_response_streaming(
 
 def speak_tts(client: OpenAI | None, text: str, session_id: str | None = None) -> None:
     shared_speak_tts(client, text, session_id=session_id)
+
+
+def _handle_remote_client_action(action: dict | None) -> None:
+    if not isinstance(action, dict):
+        return
+
+    action_type = str(action.get("type") or "").strip()
+    if action_type != "open_url":
+        logger.info("Unsupported remote client action ignored: %r", action)
+        return
+
+    url = str(action.get("url") or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        logger.warning("Remote client action blocked invalid URL: %r", url)
+        return
+
+    try:
+        webbrowser.open(url, new=2)
+        logger.info("Remote client action opened URL. label=%r url=%r", action.get("label"), url)
+    except Exception:
+        error_logger.exception("Remote client action failed: %r", action)
 
 
 def _client_needs_openai_api() -> tuple[bool, list[str]]:

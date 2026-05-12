@@ -141,6 +141,120 @@ def _geocode_with_kakao(address: str) -> Optional[tuple[str, float, float]]:
         return None
 
 
+def _keyword_search_with_kakao(query: str) -> Optional[tuple[str, float, float]]:
+    """카카오 키워드 검색으로 장소명/역명 등을 좌표로 바꾼다."""
+    if not KAKAO_REST_API_KEY:
+        return None
+
+    url = "https://dapi.kakao.com/v2/local/search/keyword.json"
+    headers = {"Authorization": f"KakaoAK {KAKAO_REST_API_KEY}"}
+    params = {"query": query}
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=5)
+        response.raise_for_status()
+        data = response.json()
+        docs = data.get("documents", [])
+        if not docs:
+            return None
+        doc = docs[0]
+        name = str(doc.get("place_name") or doc.get("address_name") or query).strip()
+        lon = float(doc["x"])
+        lat = float(doc["y"])
+        return name or query, lat, lon
+    except Exception:
+        return None
+
+
+def search_place_candidates(
+    query: str,
+    *,
+    near_lat: float | None = None,
+    near_lon: float | None = None,
+    radius_m: int = 30000,
+    limit: int = 8,
+) -> list[dict[str, object]]:
+    """카카오 키워드/주소 검색 후보를 지도 후보 목록으로 반환한다."""
+    cleaned_query = _clean_address_text(query)
+    if not cleaned_query or not KAKAO_REST_API_KEY:
+        return []
+
+    headers = {"Authorization": f"KakaoAK {KAKAO_REST_API_KEY}"}
+    candidates: list[dict[str, object]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add_candidate(doc: dict, source: str) -> None:
+        try:
+            lon = float(doc["x"])
+            lat = float(doc["y"])
+        except Exception:
+            return
+
+        name = str(doc.get("place_name") or _pick_best_address(doc) or doc.get("address_name") or cleaned_query).strip()
+        address = str(doc.get("road_address_name") or doc.get("address_name") or _pick_best_address(doc) or "").strip()
+        key = (name, f"{lat:.6f},{lon:.6f}")
+        if not name or key in seen:
+            return
+        seen.add(key)
+
+        distance_raw = doc.get("distance")
+        try:
+            distance_m = int(distance_raw) if distance_raw not in (None, "") else None
+        except Exception:
+            distance_m = None
+
+        candidates.append({
+            "name": name,
+            "address": address,
+            "lat": lat,
+            "lon": lon,
+            "category": str(doc.get("category_name") or "").strip(),
+            "source": source,
+            "distance_m": distance_m,
+        })
+
+    keyword_param_sets: list[dict[str, object]] = []
+    if near_lat is not None and near_lon is not None:
+        keyword_param_sets.append({
+            "query": cleaned_query,
+            "size": min(max(limit, 1), 15),
+            "x": near_lon,
+            "y": near_lat,
+            "radius": max(1, min(radius_m, 20000)),
+            "sort": "distance",
+        })
+    keyword_param_sets.append({"query": cleaned_query, "size": min(max(limit, 1), 15)})
+
+    for idx, keyword_params in enumerate(keyword_param_sets):
+        try:
+            response = requests.get(
+                "https://dapi.kakao.com/v2/local/search/keyword.json",
+                headers=headers,
+                params=keyword_params,
+                timeout=5,
+            )
+            response.raise_for_status()
+            source = "kakao_keyword_near" if idx == 0 and len(keyword_param_sets) > 1 else "kakao_keyword"
+            for doc in response.json().get("documents", [])[:limit]:
+                add_candidate(doc, source)
+        except Exception:
+            pass
+
+    try:
+        response = requests.get(
+            "https://dapi.kakao.com/v2/local/search/address.json",
+            headers=headers,
+            params={"query": cleaned_query, "size": min(max(limit, 1), 15)},
+            timeout=5,
+        )
+        response.raise_for_status()
+        for doc in response.json().get("documents", [])[:limit]:
+            add_candidate(doc, "kakao_address")
+    except Exception:
+        pass
+
+    return candidates[:limit]
+
+
 def save_home_location(location: HomeLocation) -> None:
     HOME_FILE.write_text(
         json.dumps(location.to_dict(), ensure_ascii=False, indent=2),
@@ -177,6 +291,27 @@ def resolve_address_to_location(address: str) -> Optional[HomeLocation]:
     nx, ny = _latlon_to_xy(lat, lon)
     return HomeLocation(
         address=normalized_address,
+        lat=lat,
+        lon=lon,
+        nx=nx,
+        ny=ny,
+    )
+
+
+def resolve_place_to_location(query: str) -> Optional[HomeLocation]:
+    """주소 검색 후 실패하면 키워드 검색으로 장소/역명까지 좌표화한다."""
+    cleaned_query = _clean_address_text(query)
+    if not cleaned_query:
+        return None
+
+    geocoded = _geocode_with_kakao(cleaned_query) or _keyword_search_with_kakao(cleaned_query)
+    if not geocoded:
+        return None
+
+    normalized_name, lat, lon = geocoded
+    nx, ny = _latlon_to_xy(lat, lon)
+    return HomeLocation(
+        address=normalized_name,
         lat=lat,
         lon=lon,
         nx=nx,

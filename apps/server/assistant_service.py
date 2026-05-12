@@ -3,9 +3,10 @@ from __future__ import annotations
 import os
 import re
 import time
+import math
 from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import quote_plus
+from urllib.parse import quote
 
 from openai import OpenAI
 
@@ -21,6 +22,7 @@ from .planning_service import (
     build_today_intelligence,
     ensure_proactive_alarms,
 )
+from .place_resolver import ResolvedPlace, remember_place, resolve_place
 from .runtime import runtime_snapshot
 from .sqlite_backup import backup_runtime_config, create_backup, list_backups
 from .usage_service import log_gpt_usage
@@ -28,7 +30,14 @@ from .usage_service import log_gpt_usage
 ensure_pc_assistant_on_path()
 
 from day_planner import is_day_plan, plan_from_text  # noqa: E402
-from home_location import describe_current_home_location, get_current_home_address, set_home_from_address  # noqa: E402
+from home_location import (  # noqa: E402
+    describe_current_home_location,
+    get_current_home_address,
+    get_current_home_location,
+    HomeLocation,
+    resolve_place_to_location,
+    set_home_from_address,
+)
 from route_calculator import calculate_departure_time, get_route_times, parse_transport_hint  # noqa: E402
 from time_utils import now_iso, now_local  # noqa: E402
 from wake_planner import generate_wake_message, recommend_wake_time  # noqa: E402
@@ -276,6 +285,7 @@ def _build_server_general_prompt(user_id: str) -> str:
 
 # 세션별 마지막 저장 가능 항목 (메모리 내 — 서버 재시작 시 초기화)
 _session_saveable: dict[str, dict[str, Any]] = {}
+_pending_place_resolution: dict[str, dict[str, Any]] = {}
 
 _SAVE_MARKER = re.compile(r"<!--\s*SAVE:([^|]+)\|([^>]+)\s*-->", re.IGNORECASE)
 _MEMORY_MARKER = re.compile(r"<!--\s*MEMORY:([^|]+)\|([^|]+)\|([^>]+)\s*-->", re.IGNORECASE)
@@ -470,6 +480,7 @@ def _clean_route_destination(raw: str) -> str:
         "",
         destination,
     )
+    destination = re.sub(r"\s*(차|자동차|운전|도보|걸어서|대중교통|지하철|버스)\s*(타고|으로|로)?$", "", destination).strip()
     destination = re.sub(r"(까지|로|으로)$", "", destination).strip()
     destination = destination.strip(" ?.!,'\"")
     return destination
@@ -490,39 +501,210 @@ def _extract_route_destination(text: str) -> str:
     return ""
 
 
-def _naver_map_search_url(origin: str, destination: str) -> str:
-    query = f"{origin}에서 {destination}" if origin else destination
-    return f"https://map.naver.com/p/search/{quote_plus(query)}"
+_ROUTE_TIME_RE = re.compile(
+    r"(?:우리\s*집|집|현재\s*위치|여기|회사|학교|[^,?.!]+?)에서\s+.+?(?:까지|로|으로)?.*(?:몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요|지도|열어|보여|띄워)"
+    r"|.+?(?:까지|로|으로)\s*(?:몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요)"
+    r"|.+?(?:가는\s*길|경로|지도).*(?:열어|보여|띄워)"
+)
 
 
-def _build_route_client_action(text: str) -> dict[str, Any] | None:
-    destination = _extract_route_destination(text)
-    if not destination:
-        return None
-    origin = get_current_home_address()
+def _extract_route_origin(text: str) -> str:
+    match = re.search(r"(.+?)에서\s+.+?(?:까지|로|으로)?\s*(?:몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요|지도|열어|보여|띄워)", text)
+    if not match:
+        return ""
+    origin = match.group(1).strip()
+    origin = re.sub(r"^(아리아|저기|혹시|그럼|그러면)\s+", "", origin).strip()
+    return origin.strip(" ?.!,'\"")
+
+
+def _resolve_route_origin_location(text: str) -> Any | None:
+    origin_text = _extract_route_origin(text)
+    if not origin_text or re.search(r"^(우리\s*집|집|현재\s*위치|여기)$", origin_text):
+        return get_current_home_location()
+    return resolve_place_to_location(origin_text)
+
+
+def _latlon_to_naver_web_mercator(lat: float, lon: float) -> tuple[float, float]:
+    max_lat = 85.05112878
+    clipped_lat = max(min(lat, max_lat), -max_lat)
+    x = lon * 20037508.34 / 180.0
+    y = math.log(math.tan((90.0 + clipped_lat) * math.pi / 360.0)) * 20037508.34 / math.pi
+    return x, y
+
+
+def _naver_direction_mode(transport: str | None) -> str:
+    return {
+        "walking": "walk",
+        "driving": "car",
+        "transit": "transit",
+    }.get(str(transport or ""), "car")
+
+
+def _naver_direction_segment(lat: float, lon: float, name: str, poi_type: str = "PLACE_POI") -> str:
+    x, y = _latlon_to_naver_web_mercator(lat, lon)
+    return f"{x:.7f},{y:.7f},{quote(name, safe='')},,{poi_type}"
+
+
+def _build_naver_direction_url(origin_location: Any, destination_location: Any, transport: str | None) -> str:
+    start = _naver_direction_segment(
+        float(origin_location.lat),
+        float(origin_location.lon),
+        str(origin_location.address or "출발지"),
+        "ADDRESS_POI",
+    )
+    end = _naver_direction_segment(
+        float(destination_location.lat),
+        float(destination_location.lon),
+        str(destination_location.address or "목적지"),
+        "PLACE_POI",
+    )
+    mode = _naver_direction_mode(transport)
+    return f"https://map.naver.com/p/directions/{start}/{end}/-/{mode}?c=13.00,0,0,0,dh"
+
+
+def _place_to_location(place: dict[str, Any]) -> HomeLocation:
+    return HomeLocation(
+        address=str(place.get("name") or place.get("address") or "목적지"),
+        lat=float(place.get("lat") or 0.0),
+        lon=float(place.get("lon") or 0.0),
+        nx=0,
+        ny=0,
+    )
+
+
+def _format_place_candidates(candidates: list[dict[str, Any]], limit: int = 3) -> str:
+    labels: list[str] = []
+    for idx, candidate in enumerate(candidates[:limit], start=1):
+        name = str(candidate.get("name") or candidate.get("address") or "후보")
+        address = str(candidate.get("address") or "").strip()
+        if address and address != name:
+            labels.append(f"{idx}번 {name}({address})")
+        else:
+            labels.append(f"{idx}번 {name}")
+    return ", ".join(labels)
+
+
+def _parse_place_choice(text: str, max_count: int) -> int | None:
+    compact = re.sub(r"\s+", "", text or "")
+    mapping = {
+        "첫번째": 0, "첫째": 0, "일번": 0, "1번": 0, "하나": 0,
+        "두번째": 1, "둘째": 1, "이번": 1, "2번": 1, "둘": 1,
+        "세번째": 2, "셋째": 2, "삼번": 2, "3번": 2, "셋": 2,
+    }
+    for token, idx in mapping.items():
+        if token in compact and idx < max_count:
+            return idx
+    digit = re.search(r"([1-3])", compact)
+    if digit:
+        idx = int(digit.group(1)) - 1
+        if 0 <= idx < max_count:
+            return idx
+    return None
+
+
+def _make_route_client_action(origin_location: Any, destination_location: Any, transport: str | None) -> dict[str, Any]:
     return {
         "type": "open_url",
-        "label": "naver_map_route_search",
-        "url": _naver_map_search_url(origin, destination),
-        "title": f"{destination} 지도",
+        "label": "naver_map_directions",
+        "url": _build_naver_direction_url(origin_location, destination_location, transport),
+        "title": f"{getattr(destination_location, 'address', '목적지')} 길찾기",
     }
 
 
-def _handle_route_time_query(text: str, user_id: str) -> tuple[str, bool]:
+def _build_route_client_action(
+    text: str,
+    user_id: str,
+    place_result: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     destination = _extract_route_destination(text)
     if not destination:
-        return "목적지를 잘 못 알아들었어요. '우리 집에서 강남역까지 몇 분 걸려?'처럼 말해 주세요.", False
+        return None
+    origin_location = _resolve_route_origin_location(text)
+    if not origin_location or not origin_location.lat or not origin_location.lon:
+        return None
+    if place_result is None:
+        place_result = resolve_place(destination, user_id=user_id, origin=origin_location)
+    if place_result.get("status") != "resolved" or not place_result.get("selected"):
+        return None
+    destination_location = _place_to_location(place_result["selected"])
+    transport = parse_transport_hint(text) or "driving"
+    return _make_route_client_action(origin_location, destination_location, transport)
 
-    origin = get_current_home_address()
-    if not origin and re.search(r"(우리\s*집|집)에서", text):
-        return "집 주소가 아직 없어요. 먼저 '우리 집은 부천시 상동이야'처럼 한 번만 알려 주세요.", False
+
+def _handle_pending_place_resolution(text: str, user_id: str, session_id: str | None) -> tuple[str, bool, dict[str, Any] | None] | None:
+    session_key = session_id or user_id
+    pending = _pending_place_resolution.get(session_key)
+    if not pending:
+        return None
+
+    candidates = pending.get("candidates") or []
+    choice_idx = _parse_place_choice(text, len(candidates))
+    if choice_idx is None:
+        for idx, candidate in enumerate(candidates):
+            name = str(candidate.get("name") or "")
+            if name and name in text:
+                choice_idx = idx
+                break
+    if choice_idx is None:
+        return None
+
+    selected = candidates[choice_idx]
+    destination_location = _place_to_location(selected)
+    origin_location = pending.get("origin_location")
+    transport = str(pending.get("transport") or "driving")
+    query = str(pending.get("query") or selected.get("name") or "")
+    remember_place(
+        user_id,
+        query,
+        ResolvedPlace(
+            name=str(selected.get("name") or ""),
+            address=str(selected.get("address") or ""),
+            lat=float(selected.get("lat") or 0.0),
+            lon=float(selected.get("lon") or 0.0),
+            category=str(selected.get("category") or ""),
+        ),
+    )
+    _pending_place_resolution.pop(session_key, None)
+    action = _make_route_client_action(origin_location, destination_location, transport)
+    return f"{destination_location.address}로 확정해서 길찾기를 화면에 열어둘게요.", False, action
+
+
+def _handle_route_time_query(text: str, user_id: str, session_id: str | None = None) -> tuple[str, bool, dict[str, Any] | None]:
+    destination = _extract_route_destination(text)
+    if not destination:
+        return "목적지를 잘 못 알아들었어요. '우리 집에서 강남역까지 몇 분 걸려?'처럼 말해 주세요.", False, None
+
+    origin_location = _resolve_route_origin_location(text)
+    origin_text = _extract_route_origin(text)
+    origin = str(getattr(origin_location, "address", "") or get_current_home_address())
+    if not origin_location or not origin_location.lat or not origin_location.lon:
+        if not origin_text or re.search(r"^(우리\s*집|집|현재\s*위치|여기)$", origin_text):
+            return "집 주소가 아직 없어요. 먼저 '우리 집은 부천시 상동이야'처럼 한 번만 알려 주세요.", False, None
+        return f"'{origin_text}' 출발지를 지도에서 못 찾았어요. 역 이름이나 정확한 장소명으로 다시 말해 주세요.", False, None
+
+    place_result = resolve_place(destination, user_id=user_id, origin=origin_location)
+    if place_result.get("status") == "not_found":
+        return f"'{destination}' 위치를 지도에서 못 찾았어요. 상호명이나 지역명을 조금 더 붙여서 다시 말해 주세요.", False, None
+    if place_result.get("status") == "needs_confirmation":
+        candidates = place_result.get("candidates") or []
+        session_key = session_id or user_id
+        _pending_place_resolution[session_key] = {
+            "query": destination,
+            "origin_location": origin_location,
+            "transport": parse_transport_hint(text) or "driving",
+            "candidates": candidates,
+        }
+        return f"목적지가 조금 애매해요. {_format_place_candidates(candidates)} 중 어디예요?", False, None
+
+    destination_location = _place_to_location(place_result["selected"])
 
     route_times = get_route_times(origin=origin, destination=destination, user_text=text)
     selected = route_times.get("selected") or parse_transport_hint(text) or "driving"
     transport_name = {"walking": "도보", "driving": "차", "transit": "대중교통"}.get(str(selected), "차")
     minutes = int(route_times.get(str(selected)) or route_times.get("driving") or 30)
-    origin_label = "우리 집" if origin else "현재 기준 위치"
-    return f"{origin_label}에서 {destination}까지 {transport_name}로 약 {minutes}분 정도로 잡을게요. 네이버 지도도 화면에 열어둘게요.", False
+    origin_label = str(getattr(origin_location, "address", "") or origin or "출발지")
+    action = _make_route_client_action(origin_location, destination_location, str(selected))
+    return f"{origin_label}에서 {destination_location.address}까지 {transport_name} 길찾기를 화면에 열어둘게요. 시간은 네이버 지도 화면에서 바로 확인하면 돼요.", False, action
 
 
 def _clean_home_address(raw: str) -> str:
@@ -1099,7 +1281,6 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         ("memory_forget", r"(기억.*다\s*지워|기억.*초기화|기억.*삭제|다\s*잊어줘|잊어줘)", _handle_memory_forget, ()),
         ("now_time", r"(지금|현재).*(몇시|시간)|몇시야|몇 시야", _handle_now_time, ()),
         ("weather_query", r"(오늘|지금|내일|모레).*(날씨|기온)|날씨(가|는|좀|어때|어떄| 어떠냐| 알려줘)|기온이", _handle_weather_query, ("우리집 위치",)),
-        ("route_time_query", r"(?:우리\s*집|집|현재\s*위치|여기|회사|학교|[^,?.!]+?)에서\s+.+?(?:까지|로|으로)?.*(?:몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요|지도|열어|보여|띄워)|.+?(?:까지|로|으로)\s*(?:몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요)|.+?(?:가는\s*길|경로|지도).*(?:열어|보여|띄워)", _handle_route_time_query, ()),
         ("transport_selection", r"(차로|도보로|대중교통으로|지하철|버스).*(갈게|갈래|가|갈|타고)", _handle_transport_selection, ()),
         ("condition_check", r"(너무\s*피곤|컨디션이\s*안좋|기운이\s*없|지쳤어|잠을\s*못잤|잠을\s*\d+\s*시간)", _handle_condition_check, ()),
         ("relative_alarm", r"\d+\s*(분|시간)\s*(뒤|후|있다가|있다)", _handle_relative_alarm, ()),
@@ -1150,6 +1331,37 @@ def respond_to_user_text(
                     payload["post_sync_error"] = repr(exc)
             return payload
 
+        pending_route = _handle_pending_place_resolution(text, user_id, session_id)
+        if pending_route:
+            answer, mutated, client_action = pending_route
+            payload = {
+                "handled": True,
+                "intent": "route_place_confirmation",
+                "answer": answer,
+                "mutated": mutated,
+                "checked_at": now_iso(),
+                "history_used": len(history or []),
+                "session_id": session_id,
+            }
+            if client_action:
+                payload["client_action"] = client_action
+            return payload
+
+        if _ROUTE_TIME_RE.search(text):
+            answer, mutated, client_action = _handle_route_time_query(text, user_id, session_id=session_id)
+            payload = {
+                "handled": True,
+                "intent": "route_time_query",
+                "answer": answer,
+                "mutated": mutated,
+                "checked_at": now_iso(),
+                "history_used": len(history or []),
+                "session_id": session_id,
+            }
+            if client_action:
+                payload["client_action"] = client_action
+            return payload
+
         intent, result = _match_rule(text, user_id)
         if intent and result:
             answer, mutated = result
@@ -1162,10 +1374,6 @@ def respond_to_user_text(
                 "history_used": len(history or []),
                 "session_id": session_id,
             }
-            if intent == "route_time_query":
-                client_action = _build_route_client_action(text)
-                if client_action:
-                    payload["client_action"] = client_action
             if mutated:
                 try:
                     payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
