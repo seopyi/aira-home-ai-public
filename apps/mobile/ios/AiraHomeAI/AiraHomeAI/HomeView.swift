@@ -5,9 +5,13 @@ struct HomeView: View {
     var onOpenSchedule: () -> Void
     var onCapture: () -> Void
     @State private var showSettings = false
+    @State private var showBriefing = false
+    @State private var showConversations = false
+    @State private var chatInput = ""
+    @FocusState private var chatFocused: Bool
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .bottom) {
             AriaTheme.bg.ignoresSafeArea()
 
             ScrollView(showsIndicators: false) {
@@ -25,7 +29,7 @@ struct HomeView: View {
 
                     // 오늘 요약
                     if let snap = vm.homeSnapshot {
-                        BriefingCard(snapshot: snap)
+                        BriefingCard(snapshot: snap, onTapBriefing: { showBriefing = true })
                             .padding(.horizontal, 20)
                             .padding(.top, 2)
 
@@ -46,12 +50,39 @@ struct HomeView: View {
                         .padding(.top, 4)
                     }
 
-                    Spacer().frame(height: 100)
+                    // 최근 ARIA 답변
+                    if let last = vm.receipts.first {
+                        AriaReplyBubble(card: last, onShowAll: { showConversations = true })
+                            .padding(.horizontal, 20)
+                            .padding(.top, 4)
+                    }
+
+                    Spacer().frame(height: 120)
                 }
                 .padding(.top, 0)
             }
+
+            // 채팅 입력바
+            AriaChatBar(
+                text: $chatInput,
+                isSending: vm.isSending,
+                isFocused: $chatFocused,
+                onSend: {
+                    let t = chatInput.trimmingCharacters(in: .whitespaces)
+                    guard !t.isEmpty else { return }
+                    vm.send(t)
+                    chatInput = ""
+                    chatFocused = false
+                }
+            )
         }
         .sheet(isPresented: $showSettings) { SettingsView() }
+        .sheet(isPresented: $showBriefing) { BriefingView() }
+        .sheet(isPresented: $showConversations) {
+            ConversationsView(vm: vm)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
         .onAppear { vm.refreshTodayLine() }
     }
 }
@@ -122,41 +153,138 @@ private struct UrgentCard: View {
 
 private struct BriefingCard: View {
     let snapshot: TodayHomeSnapshot
+    let onTapBriefing: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+        Button(action: onTapBriefing) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(AriaTheme.mint.opacity(0.9))
+                        .frame(width: 6, height: 6)
+                        .shadow(color: AriaTheme.mint.opacity(0.7), radius: 6)
+                    Text("오늘의 브리핑")
+                        .font(AriaTheme.label())
+                        .tracking(1.0)
+                        .foregroundColor(AriaTheme.mint.opacity(0.75))
+                    Spacer()
+                    Text("전체 보기")
+                        .font(AriaTheme.caption())
+                        .foregroundColor(AriaTheme.mint.opacity(0.60))
+                }
+
+                Text("오늘 일정 \(snapshot.eventCount)개, 알림 \(snapshot.alarmCount)개 예정.\n할 일 \(snapshot.taskCount)개 남아있어요. 흐름을 확인해보세요.")
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundColor(AriaTheme.textSecondary)
+                    .lineSpacing(5)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [AriaTheme.mint.opacity(0.08), Color(red: 0.0, green: 0.47, blue: 0.43).opacity(0.04)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(AriaTheme.mint.opacity(0.15), lineWidth: 1)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - ARIA reply bubble
+
+private struct AriaReplyBubble: View {
+    let card: ReceiptCard
+    let onShowAll: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
                 Circle()
-                    .fill(AriaTheme.mint.opacity(0.9))
-                    .frame(width: 6, height: 6)
-                    .shadow(color: AriaTheme.mint.opacity(0.7), radius: 6)
-                Text("오늘의 브리핑")
+                    .fill(AriaTheme.purple.opacity(0.8))
+                    .frame(width: 5, height: 5)
+                Text("ARIA")
                     .font(AriaTheme.label())
                     .tracking(1.0)
-                    .foregroundColor(AriaTheme.mint.opacity(0.75))
+                    .foregroundColor(AriaTheme.purple.opacity(0.70))
+                Spacer()
+                Button("대화 기록", action: onShowAll)
+                    .font(AriaTheme.caption())
+                    .foregroundColor(AriaTheme.mint.opacity(0.60))
             }
-
-            Text("오늘 일정 \(snapshot.eventCount)개, 알림 \(snapshot.alarmCount)개 예정.\n할 일 \(snapshot.taskCount)개 남아있어요. 흐름을 확인해보세요.")
-                .font(.system(size: 13, weight: .regular))
-                .foregroundColor(AriaTheme.textSecondary)
-                .lineSpacing(5)
+            Text(card.subtitle)
+                .font(.system(size: 13))
+                .foregroundColor(AriaTheme.textPrimary)
+                .lineSpacing(4)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [AriaTheme.mint.opacity(0.08), Color(red: 0.0, green: 0.47, blue: 0.43).opacity(0.04)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
+                .fill(AriaTheme.purple.opacity(0.06))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(AriaTheme.purple.opacity(0.14), lineWidth: 1))
+        )
+    }
+}
+
+// MARK: - Chat bar
+
+private struct AriaChatBar: View {
+    @Binding var text: String
+    let isSending: Bool
+    var isFocused: FocusState<Bool>.Binding
+    let onSend: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            TextField("ARIA에게 물어보세요...", text: $text)
+                .font(.system(size: 14))
+                .foregroundColor(AriaTheme.textPrimary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .fill(AriaTheme.surface)
+                        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(AriaTheme.mint.opacity(0.15), lineWidth: 1)
-                )
+                .focused(isFocused)
+                .submitLabel(.send)
+                .onSubmit { onSend() }
+
+            Button(action: onSend) {
+                ZStack {
+                    Circle()
+                        .fill(text.trimmingCharacters(in: .whitespaces).isEmpty ? AriaTheme.surface : AriaTheme.mint)
+                        .frame(width: 38, height: 38)
+                    if isSending {
+                        ProgressView().tint(AriaTheme.bg).scaleEffect(0.7)
+                    } else {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(text.trimmingCharacters(in: .whitespaces).isEmpty ? AriaTheme.textDim : AriaTheme.bg)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(isSending || text.trimmingCharacters(in: .whitespaces).isEmpty)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(
+            Rectangle()
+                .fill(AriaTheme.bg.opacity(0.97))
+                .ignoresSafeArea(edges: .bottom)
+                .overlay(Rectangle().fill(AriaTheme.hairline).frame(height: 1), alignment: .top)
         )
     }
 }

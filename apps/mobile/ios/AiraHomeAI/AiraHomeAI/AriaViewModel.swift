@@ -376,10 +376,12 @@ class InsightViewModel: ObservableObject {
                 async let planning = api.planningToday()
                 async let sleep = api.sleepStats()
                 async let today = api.today()
-                let (p, s, t) = try await (planning, sleep, today)
+                async let weekly = api.weeklyReport()
+                let (p, s, t, w) = try await (planning, sleep, today, weekly)
                 var merged = p
                 merged["sleep_stats"] = s
                 merged["today"] = t
+                merged["weekly_report"] = w
                 if var condition = merged["condition"] as? [String: Any],
                    condition["avg_sleep"] == nil,
                    let avgSleep = s["avg_sleep_hours"] {

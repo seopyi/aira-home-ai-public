@@ -3,10 +3,12 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject private var settings = AppSettings.shared
     @State private var urlInput = ""
+    @State private var userIdInput = ""
     @State private var statusMessage = ""
     @State private var isTesting = false
     @State private var sleepBriefing = true
     @State private var hapticResponse = false
+    @State private var showMemory = false
 
     var body: some View {
         ZStack {
@@ -41,6 +43,43 @@ struct SettingsView: View {
                             SettingsInfoRow(icon: "shippingbox", tint: AriaTheme.amber, label: "STT 엔진", value: "faster-whisper")
                             SettingsInfoRow(icon: "speaker.wave.2", tint: AriaTheme.purple, label: "TTS 엔진", value: "edge-tts")
                         }
+
+                        // 사용자 데이터
+                        SettingsGroup {
+                            Button(action: { showMemory = true }) {
+                                SettingsRowShell(icon: "brain", tint: AriaTheme.purple, label: "장기 기억") {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(AriaTheme.textDim.opacity(0.7))
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        // 사용자 ID
+                        VStack(alignment: .leading, spacing: 10) {
+                            AriaSectionHeader(title: "사용자 ID")
+                            TextField("default", text: $userIdInput)
+                                .autocorrectionDisabled()
+                                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                .foregroundColor(AriaTheme.textPrimary)
+                                .padding(14)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(AriaTheme.surface)
+                                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
+                                )
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                #endif
+
+                            Button("저장") {
+                                settings.updateUserId(userIdInput)
+                                statusMessage = "사용자 ID 저장됨: \(settings.userId)"
+                            }
+                            .buttonStyle(PrimarySmallButtonStyle())
+                        }
+                        .padding(.top, 4)
 
                         VStack(alignment: .leading, spacing: 10) {
                             AriaSectionHeader(title: "서버 주소")
@@ -96,7 +135,15 @@ struct SettingsView: View {
                 }
             }
         }
-        .onAppear { urlInput = settings.serverUrl }
+        .sheet(isPresented: $showMemory) {
+            MemoryView()
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
+        .onAppear {
+            urlInput = settings.serverUrl
+            userIdInput = settings.userId
+        }
     }
 
     private func testConnection() {

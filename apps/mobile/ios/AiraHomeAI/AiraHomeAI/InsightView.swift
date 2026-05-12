@@ -47,6 +47,7 @@ private struct InsightContent: View {
     var signals: [[String: Any]] { data["signals"] as? [[String: Any]] ?? [] }
     var taskSuggestions: [[String: Any]] { data["task_replan_suggestions"] as? [[String: Any]] ?? [] }
     var freeWindows: [[String: Any]] { data["free_windows"] as? [[String: Any]] ?? [] }
+    var weeklyReport: [String: Any] { data["weekly_report"] as? [String: Any] ?? [:] }
 
     var score: Int { intValue(condition["score"]) ?? intValue(condition["total"]) ?? 0 }
     var label: String { stringValue(condition["label"], fallback: "보통") }
@@ -126,6 +127,10 @@ private struct InsightContent: View {
 
             if !freeWindows.isEmpty {
                 FreeWindowStrip(windows: freeWindows)
+            }
+
+            if !weeklyReport.isEmpty {
+                WeeklyReportSection(report: weeklyReport)
             }
         }
     }
@@ -374,6 +379,26 @@ private struct FreeWindowStrip: View {
                 }
             }
         }
+    }
+}
+
+private struct WeeklyReportSection: View {
+    let report: [String: Any]
+
+    var text: String { stringValue(report["report"], fallback: "") }
+
+    var body: some View {
+        guard !text.isEmpty else { return AnyView(EmptyView()) }
+        return AnyView(
+            SectionBlock(title: "이번 주 요약") {
+                InsightMessageRow(
+                    icon: "chart.bar.doc.horizontal",
+                    tint: AriaTheme.mint,
+                    title: "주간 리포트",
+                    message: text
+                )
+            }
+        )
     }
 }
 

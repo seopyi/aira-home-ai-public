@@ -267,14 +267,25 @@ private struct TasksSection: View {
                 .padding(.top, 60)
             } else {
                 ForEach(Array(tasks.enumerated()), id: \.offset) { _, task in
-                    TaskRow(task: task, onComplete: {
-                        if let id = task["id"] as? String {
-                            Task {
-                                _ = try? await AriaAPI(baseUrl: AppSettings.shared.serverUrl).completeTask(id)
-                                await MainActor.run { vm.loadDay(vm.selectedDate) }
+                    TaskRow(
+                        task: task,
+                        onComplete: {
+                            if let id = task["id"] as? String {
+                                Task {
+                                    _ = try? await AriaAPI(baseUrl: AppSettings.shared.serverUrl).completeTask(id)
+                                    await MainActor.run { vm.loadDay(vm.selectedDate) }
+                                }
+                            }
+                        },
+                        onDelete: {
+                            if let id = task["id"] as? String {
+                                Task {
+                                    _ = try? await AriaAPI(baseUrl: AppSettings.shared.serverUrl).deleteTask(id)
+                                    await MainActor.run { vm.loadDay(vm.selectedDate) }
+                                }
                             }
                         }
-                    })
+                    )
                 }
             }
         }
@@ -284,6 +295,7 @@ private struct TasksSection: View {
 private struct TaskRow: View {
     let task: [String: Any]
     let onComplete: () -> Void
+    let onDelete: () -> Void
     @State private var done = false
 
     var title: String { task["title"] as? String ?? "" }
@@ -314,6 +326,11 @@ private struct TaskRow: View {
                 .fill(AriaTheme.surface)
                 .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
         )
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button(role: .destructive, action: onDelete) {
+                Label("삭제", systemImage: "trash")
+            }
+        }
     }
 }
 

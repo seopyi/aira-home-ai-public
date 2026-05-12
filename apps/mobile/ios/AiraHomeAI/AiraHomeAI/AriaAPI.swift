@@ -34,15 +34,15 @@ struct AriaAPI {
         return try JSONDecoder().decode(HealthResponse.self, from: data)
     }
 
-    func today(userId: String = "default") async throws -> [String: Any] {
+    func today(userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
         try await getDict("api/today", params: ["user_id": userId])
     }
 
-    func listEvents(userId: String = "default", days: Int = 7) async throws -> [[String: Any]] {
+    func listEvents(userId: String = AppSettings.shared.userId, days: Int = 7) async throws -> [[String: Any]] {
         try await getList("api/events", params: ["user_id": userId, "days": "\(days)"])
     }
 
-    func listEvents(userId: String = "default", startDate: String, endDate: String) async throws -> [[String: Any]] {
+    func listEvents(userId: String = AppSettings.shared.userId, startDate: String, endDate: String) async throws -> [[String: Any]] {
         try await getList("api/events", params: [
             "user_id": userId,
             "start_date": startDate,
@@ -50,7 +50,7 @@ struct AriaAPI {
         ])
     }
 
-    func listTasks(userId: String = "default") async throws -> [[String: Any]] {
+    func listTasks(userId: String = AppSettings.shared.userId) async throws -> [[String: Any]] {
         try await getList("api/tasks", params: ["user_id": userId, "include_completed": "false"])
     }
 
@@ -66,7 +66,7 @@ struct AriaAPI {
         try await request(method: "POST", path: "api/tasks", body: body)
     }
 
-    func listAlarms(userId: String = "default") async throws -> [[String: Any]] {
+    func listAlarms(userId: String = AppSettings.shared.userId) async throws -> [[String: Any]] {
         try await getList("api/alarms", params: ["user_id": userId])
     }
 
@@ -74,15 +74,15 @@ struct AriaAPI {
         try await request(method: "DELETE", path: "api/alarms/\(alarmId)", body: nil)
     }
 
-    func conditionToday(userId: String = "default") async throws -> [String: Any] {
+    func conditionToday(userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
         try await getDict("api/condition/today", params: ["user_id": userId])
     }
 
-    func sleepStats(userId: String = "default", days: Int = 7) async throws -> [String: Any] {
+    func sleepStats(userId: String = AppSettings.shared.userId, days: Int = 7) async throws -> [String: Any] {
         try await getDict("api/sleep/stats", params: ["user_id": userId, "days": "\(days)"])
     }
 
-    func addWater(userId: String = "default") async throws -> [String: Any] {
+    func addWater(userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
         try await request(method: "POST", path: "api/health/water?user_id=\(userId)", body: [:])
     }
 
@@ -94,34 +94,38 @@ struct AriaAPI {
         ])
     }
 
-    func assistantRespond(text: String, userId: String = "default") async throws -> [String: Any] {
+    func assistantRespond(text: String, userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
         try await request(method: "POST", path: "server/assistant/respond", body: [
             "user_text": text,
             "user_id": userId,
         ])
     }
 
-    func briefingToday(userId: String = "default") async throws -> [String: Any] {
+    func briefingToday(userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
         try await getDict("server/briefing/today", params: ["user_id": userId])
     }
 
-    func briefingLeave(userId: String = "default") async throws -> [String: Any] {
+    func briefingLeave(userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
         try await getDict("server/briefing/leave", params: ["user_id": userId])
     }
 
-    func briefingSleep(userId: String = "default") async throws -> [String: Any] {
+    func briefingSleep(userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
         try await getDict("server/briefing/sleep", params: ["user_id": userId])
     }
 
-    func planningToday(userId: String = "default") async throws -> [String: Any] {
+    func planningToday(userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
         try await getDict("server/planning/today", params: ["user_id": userId])
     }
 
-    func listMemory(userId: String = "default") async throws -> [[String: Any]] {
+    func weeklyReport(userId: String = AppSettings.shared.userId, weeksAgo: Int = 0) async throws -> [String: Any] {
+        try await getDict("api/report/weekly", params: ["user_id": userId, "weeks_ago": "\(weeksAgo)"])
+    }
+
+    func listMemory(userId: String = AppSettings.shared.userId) async throws -> [[String: Any]] {
         try await getList("api/memory", params: ["user_id": userId])
     }
 
-    func forgetMemory(key: String, userId: String = "default") async throws -> [String: Any] {
+    func forgetMemory(key: String, userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
         guard let url = URL(string: baseUrl + "api/memory/\(key)?user_id=\(userId)") else { throw AriaError.invalidURL }
         var req = URLRequest(url: url)
         req.httpMethod = "DELETE"
@@ -132,7 +136,7 @@ struct AriaAPI {
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
-    func forgetAllMemory(userId: String = "default") async throws -> [String: Any] {
+    func forgetAllMemory(userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
         guard let url = URL(string: baseUrl + "api/memory?user_id=\(userId)") else { throw AriaError.invalidURL }
         var req = URLRequest(url: url)
         req.httpMethod = "DELETE"
@@ -143,8 +147,8 @@ struct AriaAPI {
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
-    func registerFCMToken(_ token: String, userId: String = "default") async throws {
-        _ = try await request(method: "POST", path: "api/fcm/register", body: [
+    func registerFCMToken(_ token: String, userId: String = AppSettings.shared.userId) async throws {
+        _ = try await request(method: "POST", path: "api/device/register", body: [
             "token": token,
             "platform": "ios",
             "user_id": userId,
