@@ -280,6 +280,55 @@ class VoiceVerifier:
             logger.exception("화자 인증 오류")
             return VerificationResult(is_me=not self.strict_mode, similarity=0.0, threshold=self.threshold)
 
+    def reinforce(
+        self,
+        audio_data: np.ndarray,
+        sample_rate: int = 16000,
+    ) -> bool:
+        """
+        인증에 성공한 음성으로 프로필을 자동 강화한다.
+
+        임계값 + 0.07 이상의 고신뢰도 발화만 수집해 드리프트를 방지한다.
+        최대 25개 샘플 풀을 유지하며, 초과 시 가장 오래된 샘플을 제거한다.
+        """
+        if not self.is_registered or self._sample_embeddings is None:
+            return False
+
+        reinforce_min = min(0.95, self.threshold + 0.07)
+
+        try:
+            embedding = self._embed_audio(audio_data, sample_rate)
+            if embedding is None:
+                return False
+
+            score = self._score_embedding(embedding)
+            if score < reinforce_min:
+                return False
+
+            MAX_POOL = 25
+            pool = self._sample_embeddings
+            if len(pool) >= MAX_POOL:
+                pool = pool[-(MAX_POOL - 1):]
+            new_pool = np.vstack([pool, embedding[np.newaxis]])
+
+            self._sample_embeddings = new_pool
+            self._mean_embedding = np.mean(new_pool, axis=0)
+
+            data = {
+                "name": self._profile_name,
+                "embeddings": [e.tolist() for e in new_pool],
+                "mean_embedding": self._mean_embedding.tolist(),
+                "num_samples": len(new_pool),
+            }
+            with open(PROFILE_PATH, "wb") as f:
+                pickle.dump(data, f)
+
+            logger.debug("프로필 자동 강화: score=%.3f → 총 %d샘플", score, len(new_pool))
+            return True
+        except Exception:
+            logger.exception("프로필 강화 실패")
+            return False
+
     def verify_target_speaker(
         self,
         audio_data: np.ndarray,

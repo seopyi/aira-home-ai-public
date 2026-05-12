@@ -97,6 +97,46 @@ struct AriaAPI {
         try await getDict("server/briefing/today", params: ["user_id": userId])
     }
 
+    func briefingLeave(userId: String = "default") async throws -> [String: Any] {
+        try await getDict("server/briefing/leave", params: ["user_id": userId])
+    }
+
+    func briefingSleep(userId: String = "default") async throws -> [String: Any] {
+        try await getDict("server/briefing/sleep", params: ["user_id": userId])
+    }
+
+    func listMemory(userId: String = "default") async throws -> [[String: Any]] {
+        try await getList("api/memory", params: ["user_id": userId])
+    }
+
+    func forgetMemory(key: String, userId: String = "default") async throws -> [String: Any] {
+        guard let url = URL(string: baseUrl + "api/memory/\(key)?user_id=\(userId)") else { throw AriaError.invalidURL }
+        var req = URLRequest(url: url)
+        req.httpMethod = "DELETE"
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw AriaError.httpError(http.statusCode)
+        }
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    func forgetAllMemory(userId: String = "default") async throws -> [String: Any] {
+        guard let url = URL(string: baseUrl + "api/memory?user_id=\(userId)") else { throw AriaError.invalidURL }
+        var req = URLRequest(url: url)
+        req.httpMethod = "DELETE"
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw AriaError.httpError(http.statusCode)
+        }
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    func registerFCMToken(_ token: String, userId: String = "default") async throws {
+        _ = try await request(method: "POST", path: "api/fcm/register", body: [
+            "token": token, "platform": "ios", "user_id": userId
+        ])
+    }
+
     // MARK: - Helpers
 
     private func buildURL(_ path: String, params: [String: String] = [:]) throws -> URL {

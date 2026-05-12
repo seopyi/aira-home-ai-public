@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Query
+from fastapi.responses import HTMLResponse
 
 from .agenda_service import build_today_briefing_text, build_today_schedule_snapshot
 from .assistant_service import respond_to_user_text
@@ -18,6 +19,7 @@ from .planning_service import (
 from .maintenance_service import build_server_diagnostics
 from .runtime import runtime_snapshot, start_runtime_services
 from .sqlite_backup import backup_runtime_config, create_backup, list_backups
+from .usage_service import build_usage_dashboard_html, get_usage_dashboard_data
 
 ensure_pc_assistant_on_path()
 
@@ -149,6 +151,16 @@ def server_backup_now(tag: str | None = None) -> dict[str, object]:
 @app.get("/server/maintenance/diagnostics")
 def server_diagnostics() -> dict[str, object]:
     return build_server_diagnostics()
+
+
+@app.get("/server/admin/usage", response_class=HTMLResponse)
+def server_admin_usage(period: str = Query(default="today")) -> str:
+    return build_usage_dashboard_html(period=period)
+
+
+@app.get("/server/admin/usage.json")
+def server_admin_usage_json(period: str = Query(default="today")) -> dict[str, object]:
+    return get_usage_dashboard_data(period=period)
 
 
 @app.post("/server/assistant/respond")

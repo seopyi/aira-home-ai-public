@@ -9,6 +9,9 @@ React Native 앱 전용 REST API 라우터 (/api/*)
   DELETE     /api/tasks/{id}          할일 삭제
   GET/POST   /api/alarms              알람 목록 조회 / 추가
   DELETE     /api/alarms/{id}         알람 삭제
+  GET        /api/memory              장기 기억 목록
+  DELETE     /api/memory/{key}        특정 기억 삭제
+  DELETE     /api/memory              전체 기억 초기화
   GET        /api/sleep               최근 수면 기록
   GET        /api/sleep/stats         수면 통계
   GET        /api/condition/today     오늘 컨디션 점수
@@ -624,3 +627,32 @@ def api_monthly_report(user_id: str = DEFAULT_USER, months_ago: int = 0):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 장기 기억 (User Memory)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@api_router.get("/memory")
+def api_list_memory(user_id: str = DEFAULT_USER, category: Optional[str] = None):
+    """장기 기억 목록 반환."""
+    from db.user_memory import fetch_memories
+    return fetch_memories(user_id=user_id, limit=100, category=category or None)
+
+
+@api_router.delete("/memory/{key}")
+def api_forget_memory(key: str, user_id: str = DEFAULT_USER):
+    """특정 키의 기억 삭제."""
+    from db.user_memory import forget_memory
+    deleted = forget_memory(user_id=user_id, key=key)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="기억을 찾을 수 없어요.")
+    return {"deleted": True, "key": key}
+
+
+@api_router.delete("/memory")
+def api_forget_all_memory(user_id: str = DEFAULT_USER):
+    """해당 사용자의 모든 기억 초기화."""
+    from db.user_memory import forget_all
+    count = forget_all(user_id=user_id)
+    return {"deleted_count": count}
