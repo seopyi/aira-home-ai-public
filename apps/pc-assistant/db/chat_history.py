@@ -115,6 +115,32 @@ def load_recent_history(
     return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
 
+def load_recent_with_timestamps(
+    user_id: str = DEFAULT_USER,
+    days: int = 3,
+    max_rows: int = 60,
+) -> list[dict]:
+    """최근 N일 대화 기록 + created_at 포함. ConversationsView 등에서 사용."""
+    from datetime import timedelta
+    limit = max_rows
+    since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        Q("""SELECT role, content, created_at FROM chat_history
+             WHERE user_id = ? AND session_date >= ?
+             ORDER BY created_at DESC
+             LIMIT ?"""),
+        (user_id, since, limit),
+    )
+    rows = fetchall(cur)
+    conn.close()
+    return [
+        {"role": r["role"], "content": r["content"], "created_at": r.get("created_at") or ""}
+        for r in reversed(rows)
+    ]
+
+
 def clear_history(
     user_id: str = DEFAULT_USER,
     session_date: Optional[str] = None,

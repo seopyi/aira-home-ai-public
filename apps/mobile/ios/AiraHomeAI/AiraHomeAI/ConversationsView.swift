@@ -4,65 +4,157 @@ struct ConversationsView: View {
     @ObservedObject var vm: AriaViewModel
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                Text("대화")
-                    .font(.title2.bold())
-                    .padding(.bottom, 8)
+        ZStack {
+            AriaTheme.bg.ignoresSafeArea()
 
-                Text("집에서 나눈 요청과 응답을 한눈에 편하게 모아봤어요.")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
+            if vm.chatHistory.isEmpty {
+                emptyState
+            } else {
+                chatList
+            }
+        }
+        .onAppear { vm.loadChatHistory() }
+    }
 
-                Spacer().frame(height: 28)
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "bubble.left.and.bubble.right")
+                .font(.system(size: 36, weight: .thin))
+                .foregroundColor(AriaTheme.textDim)
+            Text("아직 대화 기록이 없어요.")
+                .font(AriaTheme.body())
+                .foregroundColor(AriaTheme.textSecondary)
+            Text("홈에서 ARIA에게 말을 걸면 여기에 쌓여요.")
+                .font(AriaTheme.caption())
+                .foregroundColor(AriaTheme.textDim)
+                .multilineTextAlignment(.center)
+        }
+        .padding(.horizontal, 40)
+    }
 
-                if vm.receipts.isEmpty {
-                    Text("아직 기록이 없어요.\n홈에서 메모를 남기거나, ARIA와 대화하면 여기에 쌓여요.")
-                        .font(.body)
-                        .foregroundColor(.secondary.opacity(0.7))
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 48)
-                        .padding(.horizontal, 12)
-                } else {
-                    VStack(spacing: 14) {
-                        ForEach(vm.receipts) { card in
-                            ReceiptCardView(card: card)
-                        }
+    private var chatList: some View {
+        ScrollViewReader { proxy in
+            ScrollView(showsIndicators: false) {
+                LazyVStack(spacing: 0) {
+                    // 날짜 구분선 + 메시지 버블
+                    ForEach(Array(groupedByDay.enumerated()), id: \.offset) { _, group in
+                        DaySection(date: group.date, messages: group.messages)
                     }
                 }
-
-                Spacer().frame(height: 40)
+                .padding(.top, 16)
+                .padding(.bottom, 24)
+                .id("bottom")
             }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 20)
+            .onAppear {
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
         }
-        .onAppear { vm.refreshTodayLine() }
+    }
+
+    private var groupedByDay: [DayGroup] {
+        var result: [DayGroup] = []
+        var currentDate = ""
+        var currentMessages: [ChatMessage] = []
+
+        for msg in vm.chatHistory {
+            let day = String(msg.createdAt.prefix(10))
+            if day != currentDate {
+                if !currentMessages.isEmpty {
+                    result.append(DayGroup(date: currentDate, messages: currentMessages))
+                }
+                currentDate = day
+                currentMessages = [msg]
+            } else {
+                currentMessages.append(msg)
+            }
+        }
+        if !currentMessages.isEmpty {
+            result.append(DayGroup(date: currentDate, messages: currentMessages))
+        }
+        return result
     }
 }
 
-private struct ReceiptCardView: View {
-    let card: ReceiptCard
+private struct DayGroup {
+    let date: String
+    let messages: [ChatMessage]
+}
+
+private struct DaySection: View {
+    let date: String
+    let messages: [ChatMessage]
+
+    var displayDate: String {
+        guard date.count >= 10 else { return date }
+        let parts = date.split(separator: "-")
+        guard parts.count == 3, let m = Int(parts[1]), let d = Int(parts[2]) else { return date }
+        return "\(m)월 \(d)일"
+    }
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 20)
-            .fill(Color(white: 0.12).opacity(0.85))
-            .overlay(
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(card.title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(.accentColor.opacity(0.85))
+        VStack(spacing: 0) {
+            Text(displayDate)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .tracking(0.8)
+                .foregroundColor(AriaTheme.textDim)
+                .padding(.vertical, 12)
 
-                    if !card.subtitle.isEmpty {
-                        Text(card.subtitle)
-                            .font(.body)
-                            .foregroundColor(.primary.opacity(0.9))
-                    }
+            ForEach(messages) { msg in
+                ChatBubble(message: msg)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+            }
+        }
+    }
+}
+
+private struct ChatBubble: View {
+    let message: ChatMessage
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            if message.isUser { Spacer(minLength: 48) }
+
+            VStack(alignment: message.isUser ? .trailing : .leading, spacing: 3) {
+                if !message.isUser {
+                    Text("ARIA")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .tracking(1.0)
+                        .foregroundColor(AriaTheme.purple.opacity(0.65))
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 18)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            )
-            .fixedSize(horizontal: false, vertical: true)
+
+                Text(message.content)
+                    .font(.system(size: 14))
+                    .foregroundColor(message.isUser ? AriaTheme.bg : AriaTheme.textPrimary)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(bubbleBg)
+
+                if !message.shortTime.isEmpty {
+                    Text(message.shortTime)
+                        .font(.system(size: 10))
+                        .foregroundColor(AriaTheme.textDim)
+                }
+            }
+
+            if !message.isUser { Spacer(minLength: 48) }
+        }
+    }
+
+    @ViewBuilder
+    private var bubbleBg: some View {
+        if message.isUser {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(AriaTheme.mint)
+        } else {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(AriaTheme.surface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(AriaTheme.hairline, lineWidth: 1)
+                )
+        }
     }
 }

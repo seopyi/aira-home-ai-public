@@ -186,6 +186,10 @@ struct AriaAPI {
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
+    func chatHistory(userId: String = AppSettings.shared.userId, days: Int = 3) async throws -> [[String: Any]] {
+        try await getList("server/chat/history", params: ["user_id": userId, "days": "\(days)"])
+    }
+
     func registerFCMToken(_ token: String, userId: String = AppSettings.shared.userId) async throws {
         _ = try await request(method: "POST", path: "api/device/register", body: [
             "token": token,

@@ -310,6 +310,15 @@ def server_proactive_sync(user_id: str = "default") -> dict[str, object]:
     }
 
 
+@app.get("/server/chat/history")
+def server_chat_history(user_id: str = "default", days: int = 3) -> list[dict[str, object]]:
+    try:
+        from db.chat_history import load_recent_with_timestamps
+        return load_recent_with_timestamps(user_id=user_id, days=days, max_rows=60)
+    except Exception:
+        return []
+
+
 @app.post("/server/capture")
 def server_capture(payload: dict[str, object] = Body(...)) -> dict[str, object]:
     """

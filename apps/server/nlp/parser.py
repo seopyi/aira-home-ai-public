@@ -104,6 +104,13 @@ def parse(text: str, now: Optional[datetime] = None) -> ParseResult:
             needs_gpt=True,
         )
 
+    # 0. STT 오인식 교정 (일쩡→일정, 취쇼→취소 등)
+    try:
+        from .stt_corrector import correct
+        text = correct(text)
+    except Exception:
+        pass
+
     # 1. 토크나이징
     tokens = tokenize(text)
 

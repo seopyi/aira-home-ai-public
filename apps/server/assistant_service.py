@@ -345,6 +345,55 @@ def _build_server_general_prompt(user_id: str) -> str:
 _session_saveable: dict[str, dict[str, Any]] = {}
 _pending_place_resolution: dict[str, dict[str, Any]] = {}
 
+# 세션별 마지막 NLP 엔티티 — 대명사("그거", "이거") 참조 해소용
+_session_last_entity: dict[str, str] = {}
+
+_PRONOUN_RE = re.compile(r"^(그거|이거|그것|이것|그게|이게|그걸|이걸)([도은는이가을를로]?)\s*")
+_PRONOUN_MID_RE = re.compile(r"(그거|이거|그것|이것|그게|이게|그걸|이걸)([도은는이가을를로]?)")
+
+
+def _resolve_pronouns(text: str, session_key: str) -> str:
+    """직전 대화에서 언급된 엔티티로 대명사('그거', '이거' 등)를 치환한다."""
+    last = _session_last_entity.get(session_key)
+    if not last:
+        return text
+    # 문두 대명사: "그거" → "<entity>" (조사 보존)
+    text = _PRONOUN_RE.sub(lambda m: last + m.group(2) + " ", text, count=1)
+    # 문중 대명사: "그것도" → "<entity>도"
+    text = _PRONOUN_MID_RE.sub(lambda m: last + m.group(2), text)
+    return text.strip()
+
+
+def _normalize_clause(text: str) -> str:
+    """접속형 어미를 단독 명령형으로 정규화 ('~하고' → '~해줘')."""
+    text = re.sub(r"하고$", "해줘", text)
+    text = re.sub(r"해주고$", "해줘", text)
+    text = re.sub(r"^도\s+", "", text)
+    return text.strip()
+
+
+_MULTI_CONJ_RE = re.compile(
+    r"^(.{4,}?(?:해주고|하고|추가하고|등록하고|저장하고|설정하고"
+    r"|취소하고|삭제하고|완료하고|맞춰주고|잡아주고|넣어주고|기억해주고))\s+"
+    r"((?:도\s+)?[가-힣\w].{3,})$"
+)
+_GEURIGO_RE = re.compile(r"^(.{4,}?)\s+그리고\s+(.{4,})$")
+
+
+def _split_multi_intents(text: str) -> list[str] | None:
+    """
+    '회의 추가하고 할일도 넣어줘' 같은 복합 의도를 개별 구문 리스트로 분리.
+    분리 불가능하면 None 반환.
+    """
+    for pattern in (_MULTI_CONJ_RE, _GEURIGO_RE):
+        m = pattern.match(text)
+        if m:
+            p1 = _normalize_clause(m.group(1).strip())
+            p2 = _normalize_clause(m.group(2).strip())
+            if len(p1) >= 3 and len(p2) >= 3:
+                return [p1, p2]
+    return None
+
 _SAVE_MARKER = re.compile(r"<!--\s*SAVE:([^|]+)\|([^>]+)\s*-->", re.IGNORECASE)
 _MEMORY_MARKER = re.compile(r"<!--\s*MEMORY:([^|]+)\|([^|]+)\|([^>]+)\s*-->", re.IGNORECASE)
 
@@ -376,6 +425,16 @@ def _parse_memory_markers(text: str, user_id: str) -> str:
     except Exception:
         pass
     return _MEMORY_MARKER.sub("", text).strip()
+
+
+def _save_turn_safe(text: str, answer: str, user_id: str) -> None:
+    if not answer:
+        return
+    try:
+        from db.chat_history import save_turn
+        save_turn(text, answer, user_id=user_id)
+    except Exception:
+        pass
 
 
 def _trim_history_for_chat(history: list[dict[str, Any]] | None) -> list[dict[str, str]]:
@@ -1378,6 +1437,7 @@ def respond_to_user_text(
     user_id: str = "default",
     history: list[dict[str, Any]] | None = None,
     session_id: str | None = None,
+    _no_split: bool = False,
 ) -> dict[str, Any]:
     text = (user_text or "").strip()
     if not text:
@@ -1386,6 +1446,42 @@ def respond_to_user_text(
             "checked_at": now_iso(),
             "reason": "empty_text",
         }
+
+    session_key = session_id or user_id
+
+    # ── 대명사 해소 ("그거 취소해줘" → "<마지막 엔티티> 취소해줘") ──────────
+    text = _resolve_pronouns(text, session_key)
+
+    # ── 복합 의도 분리 ("A하고 B해줘" → 순차 처리) ────────────────────────
+    if not _no_split:
+        parts = _split_multi_intents(text)
+        if parts:
+            answers: list[str] = []
+            mutated_any = False
+            for part in parts:
+                part_result = respond_to_user_text(
+                    part,
+                    user_id=user_id,
+                    history=history,
+                    session_id=session_id,
+                    _no_split=True,
+                )
+                if part_result.get("handled") and part_result.get("answer"):
+                    answers.append(str(part_result["answer"]))
+                    if part_result.get("mutated"):
+                        mutated_any = True
+            if answers:
+                combined = " 그리고 ".join(answers)
+                _save_turn_safe(text, combined, user_id)
+                return {
+                    "handled": True,
+                    "intent": "multi_intent",
+                    "answer": combined,
+                    "mutated": mutated_any,
+                    "checked_at": now_iso(),
+                    "history_used": len(history or []),
+                    "session_id": session_id,
+                }
 
     try:
         if is_day_plan(text):
@@ -1404,6 +1500,7 @@ def respond_to_user_text(
                     payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
                 except Exception as exc:
                     payload["post_sync_error"] = repr(exc)
+            _save_turn_safe(text, answer, user_id)
             return payload
 
         pending_route = _handle_pending_place_resolution(text, user_id, session_id)
@@ -1420,6 +1517,7 @@ def respond_to_user_text(
             }
             if client_action:
                 payload["client_action"] = client_action
+            _save_turn_safe(text, answer, user_id)
             return payload
 
         if _ROUTE_TIME_RE.search(text):
@@ -1435,6 +1533,7 @@ def respond_to_user_text(
             }
             if client_action:
                 payload["client_action"] = client_action
+            _save_turn_safe(text, answer, user_id)
             return payload
 
         intent, result = _match_rule(text, user_id)
@@ -1454,6 +1553,7 @@ def respond_to_user_text(
                     payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
                 except Exception as exc:
                     payload["post_sync_error"] = repr(exc)
+            _save_turn_safe(text, answer, user_id)
             return payload
 
         # ── 시맨틱 라우터 — 정규식이 못 잡은 자연어 변형 처리 ────────────────
@@ -1491,6 +1591,7 @@ def respond_to_user_text(
                         payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
                     except Exception as exc:
                         payload["post_sync_error"] = repr(exc)
+                _save_turn_safe(text, answer, user_id)
                 return payload
         except Exception:
             pass
@@ -1500,6 +1601,9 @@ def respond_to_user_text(
         if nlp_result.needs_gpt and nlp_result.intent in query_intents and nlp_result.confidence >= 0.25:
             nlp_result.needs_gpt = False
         if not nlp_result.needs_gpt:
+            # 엔티티를 세션에 기억 — 다음 대명사 해소에 사용
+            if nlp_result.title:
+                _session_last_entity[session_key] = nlp_result.title
             nlp_answer, nlp_mutated = _dispatch_nlp_intent(
                 nlp_result, user_id, session_id=session_id, history=history
             )
@@ -1519,6 +1623,7 @@ def respond_to_user_text(
                         payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
                     except Exception as exc:
                         payload["post_sync_error"] = repr(exc)
+                _save_turn_safe(text, nlp_answer, user_id)
                 return payload
 
         answer = _handle_general_chat(text, user_id=user_id, history=history, session_id=session_id)

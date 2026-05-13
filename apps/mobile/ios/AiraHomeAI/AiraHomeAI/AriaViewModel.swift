@@ -1,6 +1,22 @@
 import Foundation
 import Combine
 
+struct ChatMessage: Identifiable {
+    let id: UUID
+    let role: String
+    let content: String
+    let createdAt: String
+
+    var isUser: Bool { role == "user" }
+
+    var shortTime: String {
+        guard createdAt.count >= 16 else { return "" }
+        let idx = createdAt.index(createdAt.startIndex, offsetBy: 11)
+        let end = createdAt.index(idx, offsetBy: 5, limitedBy: createdAt.endIndex) ?? createdAt.endIndex
+        return String(createdAt[idx..<end])
+    }
+}
+
 struct ReceiptCard: Identifiable {
     let id: UUID
     let title: String
@@ -39,6 +55,7 @@ class AriaViewModel: ObservableObject {
     @Published var streamingText = ""
     @Published var urgentItem: UrgentItem? = nil
     @Published var pendingCaptures: [CaptureItem] = []
+    @Published var chatHistory: [ChatMessage] = []
 
     private let settings: AppSettings
     let sessionId = UUID().uuidString
@@ -48,6 +65,23 @@ class AriaViewModel: ObservableObject {
     }
 
     var api: AriaAPI { AriaAPI(baseUrl: settings.serverUrl) }
+
+    func loadChatHistory() {
+        Task {
+            do {
+                let raw = try await api.chatHistory()
+                chatHistory = raw.compactMap { dict -> ChatMessage? in
+                    guard let role = dict["role"] as? String,
+                          let content = dict["content"] as? String,
+                          !content.isEmpty else { return nil }
+                    let createdAt = dict["created_at"] as? String ?? ""
+                    return ChatMessage(id: UUID(), role: role, content: content, createdAt: createdAt)
+                }
+            } catch {
+                // 서버 오프라인 시 기존 receipts 유지
+            }
+        }
+    }
 
     func refreshTodayLine() {
         Task {
@@ -105,6 +139,7 @@ class AriaViewModel: ObservableObject {
                         id: cardId
                     )
                 }
+                loadChatHistory()
             } catch {
                 if let idx = receipts.firstIndex(where: { $0.id == cardId }) {
                     receipts[idx] = ReceiptCard(title: "오류", subtitle: error.localizedDescription, id: cardId)
