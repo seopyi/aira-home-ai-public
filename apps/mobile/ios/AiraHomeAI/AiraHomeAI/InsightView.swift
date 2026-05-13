@@ -33,30 +33,38 @@ private struct InsightContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            EditorialInsightHero(data: data)
-                .padding(.horizontal, 28)
-                .padding(.top, 28)
-            InsightDividerTitle(label: "수면", right: InsightDataTools.sleepRight(data))
-                .padding(.horizontal, 28)
-                .padding(.top, 28)
-            SleepStickChart(series: InsightDataTools.sleepSeries(data))
-                .padding(.horizontal, 28)
-                .padding(.top, 12)
-            InsightDividerTitle(label: "수분", right: InsightDataTools.waterRight(data))
-                .padding(.horizontal, 28)
-                .padding(.top, 28)
-            HydrationEditorialPanel(cups: InsightDataTools.waterCups(data))
-                .padding(.horizontal, 28)
-                .padding(.top, 12)
-            InsightDividerTitle(label: "할 일", right: InsightDataTools.taskRight(data))
-                .padding(.horizontal, 28)
-                .padding(.top, 28)
-            TasksSparkPanel(series: InsightDataTools.taskSeries(data), remaining: InsightDataTools.remainingTasks(data), total: InsightDataTools.totalTasks(data))
-                .padding(.horizontal, 28)
-                .padding(.top, 14)
-            InsightPatternEssay(text: InsightDataTools.patternText(data), confidence: InsightDataTools.conditionLabel(data))
-                .padding(.horizontal, 28)
-                .padding(.top, 30)
+            if !InsightDataTools.hasAnyData(data) {
+                EmptyState(icon: "chart.xyaxis.line", title: "아직 인사이트 데이터가 없어요", subtitle: "수면, 수분, 할 일 기록이 쌓이면 여기서만 표시돼요.")
+                    .padding(.horizontal, 28)
+                    .padding(.top, 64)
+            } else {
+                EditorialInsightHero(data: data)
+                    .padding(.horizontal, 28)
+                    .padding(.top, 28)
+                InsightDividerTitle(label: "수면", right: InsightDataTools.sleepRight(data))
+                    .padding(.horizontal, 28)
+                    .padding(.top, 28)
+                SleepStickChart(series: InsightDataTools.sleepSeries(data))
+                    .padding(.horizontal, 28)
+                    .padding(.top, 12)
+                InsightDividerTitle(label: "수분", right: InsightDataTools.waterRight(data))
+                    .padding(.horizontal, 28)
+                    .padding(.top, 28)
+                HydrationEditorialPanel(cups: InsightDataTools.waterCups(data))
+                    .padding(.horizontal, 28)
+                    .padding(.top, 12)
+                InsightDividerTitle(label: "할 일", right: InsightDataTools.taskRight(data))
+                    .padding(.horizontal, 28)
+                    .padding(.top, 28)
+                TasksSparkPanel(series: InsightDataTools.taskSeries(data), remaining: InsightDataTools.remainingTasks(data), total: InsightDataTools.totalTasks(data))
+                    .padding(.horizontal, 28)
+                    .padding(.top, 14)
+                if let pattern = InsightDataTools.patternText(data) {
+                    InsightPatternEssay(text: pattern, confidence: InsightDataTools.conditionLabel(data))
+                        .padding(.horizontal, 28)
+                        .padding(.top, 30)
+                }
+            }
         }
     }
 }
@@ -76,12 +84,14 @@ private struct EditorialInsightHero: View {
                 Text(InsightDataTools.heroLast(data)).font(AriaTheme.editorial(38)).foregroundColor(AriaTheme.mint)
             }
             .foregroundColor(AriaTheme.textPrimary)
-            Text(InsightDataTools.heroBody(data))
-                .font(.system(size: 13))
-                .foregroundColor(AriaTheme.textDim)
-                .lineSpacing(5)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 320, alignment: .leading)
+            if let body = InsightDataTools.heroBody(data) {
+                Text(body)
+                    .font(.system(size: 13))
+                    .foregroundColor(AriaTheme.textDim)
+                    .lineSpacing(5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 320, alignment: .leading)
+            }
         }
     }
 }
@@ -107,6 +117,7 @@ private struct SleepStickChart: View {
 
     var body: some View {
         Canvas { context, size in
+            guard !series.isEmpty else { return }
             let start = 22.0
             let end = 33.0
             func y(_ hour: Double) -> CGFloat { 12 + CGFloat((hour - start) / (end - start)) * (size.height - 28) }
@@ -117,7 +128,7 @@ private struct SleepStickChart: View {
                 path.addLine(to: CGPoint(x: size.width, y: y(hour)))
                 context.stroke(path, with: .color(AriaTheme.hairline), lineWidth: 1)
             }
-            let avgStart = series.map(\.0).reduce(0, +) / Double(max(series.count, 1))
+            let avgStart = series.map(\.0).reduce(0, +) / Double(series.count)
             var avg = Path()
             avg.move(to: CGPoint(x: 0, y: y(avgStart)))
             avg.addLine(to: CGPoint(x: size.width, y: y(avgStart)))
@@ -142,9 +153,18 @@ private struct SleepStickChart: View {
 }
 
 private struct HydrationEditorialPanel: View {
-    let cups: Int
+    let cups: Int?
 
     var body: some View {
+        if let cups {
+            hydration(cups: cups)
+        } else {
+            EmptyState(icon: "drop", title: "수분 기록이 없어요", subtitle: "오늘 물 기록이 들어오면 표시돼요.")
+                .padding(.vertical, 12)
+        }
+    }
+
+    private func hydration(cups: Int) -> some View {
         HStack(spacing: 28) {
             ZStack {
                 Circle().stroke(AriaTheme.hairline, lineWidth: 2)
@@ -178,29 +198,34 @@ private struct HydrationEditorialPanel: View {
 
 private struct TasksSparkPanel: View {
     let series: [CGFloat]
-    let remaining: Int
-    let total: Int
+    let remaining: Int?
+    let total: Int?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Canvas { context, size in
-                guard series.count > 1 else { return }
-                let maxValue = (series.max() ?? 14) * 1.2
-                func point(_ value: CGFloat, _ index: Int) -> CGPoint {
-                    CGPoint(x: CGFloat(index) / CGFloat(series.count - 1) * size.width, y: size.height - 4 - value / maxValue * (size.height - 18))
+        if let remaining, let total {
+            VStack(alignment: .leading, spacing: 10) {
+                Canvas { context, size in
+                    guard series.count > 1 else { return }
+                    let maxValue = (series.max() ?? CGFloat(max(total, 1))) * 1.2
+                    func point(_ value: CGFloat, _ index: Int) -> CGPoint {
+                        CGPoint(x: CGFloat(index) / CGFloat(series.count - 1) * size.width, y: size.height - 4 - value / maxValue * (size.height - 18))
+                    }
+                    var line = Path()
+                    line.move(to: point(series[0], 0))
+                    for index in series.indices.dropFirst() { line.addLine(to: point(series[index], index)) }
+                    context.stroke(line, with: .color(AriaTheme.mint), style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
                 }
-                var line = Path()
-                line.move(to: point(series[0], 0))
-                for index in series.indices.dropFirst() { line.addLine(to: point(series[index], index)) }
-                context.stroke(line, with: .color(AriaTheme.mint), style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+                .frame(height: 76)
+                HStack(alignment: .bottom) {
+                    Text("\(remaining)").font(AriaTheme.editorial(24)).foregroundColor(AriaTheme.textPrimary)
+                    Text("/ \(total)").font(AriaTheme.editorial(22)).foregroundColor(AriaTheme.textDim)
+                    Spacer()
+                    Text("today load").font(AriaTheme.mono(10)).tracking(0.8).foregroundColor(AriaTheme.textDim)
+                }
             }
-            .frame(height: 76)
-            HStack(alignment: .bottom) {
-                Text("\(remaining)").font(AriaTheme.editorial(24)).foregroundColor(AriaTheme.textPrimary)
-                Text("/ \(total)").font(AriaTheme.editorial(22)).foregroundColor(AriaTheme.textDim)
-                Spacer()
-                Text("today load").font(AriaTheme.mono(10)).tracking(0.8).foregroundColor(AriaTheme.textDim)
-            }
+        } else {
+            EmptyState(icon: "checklist", title: "할 일 데이터가 없어요", subtitle: "오늘 할 일이 서버에 생기면 표시돼요.")
+                .padding(.vertical, 12)
         }
     }
 }
@@ -226,79 +251,102 @@ private struct InsightPatternEssay: View {
 }
 
 private enum InsightDataTools {
+    static func hasAnyData(_ data: [String: Any]) -> Bool {
+        conditionScore(data) != nil
+            || sleepAverage(data) != nil
+            || waterCups(data) != nil
+            || remainingTasks(data) != nil
+            || patternText(data) != nil
+    }
+
     static func heroMiddle(_ data: [String: Any]) -> String {
-        let score = conditionScore(data)
+        guard let score = conditionScore(data) else { return "기록이" }
         if score >= 75 { return "몸 상태가" }
         if score >= 55 { return "조금 느리게" }
         return "평소보다 무겁게"
     }
 
     static func heroLast(_ data: [String: Any]) -> String {
-        let score = conditionScore(data)
+        guard let score = conditionScore(data) else { return "없어." }
         if score >= 75 { return "괜찮아." }
         if score >= 55 { return "움직여." }
-        return "느껴져." }
+        return "느껴져."
+    }
 
-    static func heroBody(_ data: [String: Any]) -> String {
+    static func heroBody(_ data: [String: Any]) -> String? {
         let condition = dict(data["condition"])
         if let advice = string(condition["advice"]), !advice.isEmpty {
             return advice
         }
-        let avg = sleepAverage(data)
-        let cups = waterCups(data)
-        return "최근 평균 수면은 \(format(avg))시간, 오늘 물은 \(cups)잔이에요. 일정과 할 일 부하를 같이 보고 있어요."
+        var parts: [String] = []
+        if let avg = sleepAverage(data) {
+            parts.append("최근 평균 수면은 \(format(avg))시간")
+        }
+        if let cups = waterCups(data) {
+            parts.append("오늘 물은 \(cups)잔")
+        }
+        if let tasks = remainingTasks(data) {
+            parts.append("할 일은 \(tasks)개")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ") + "예요."
     }
 
-    static func sleepRight(_ data: [String: Any]) -> String {
+    static func sleepRight(_ data: [String: Any]) -> String? {
         let sleep = dict(data["sleep_stats"])
         if let time = string(sleep["avg_sleep_time"]), !time.isEmpty {
             return "평균 \(time)"
         }
-        return "평균 \(format(sleepAverage(data)))h"
+        guard let avg = sleepAverage(data) else { return nil }
+        return "평균 \(format(avg))h"
     }
 
     static func sleepSeries(_ data: [String: Any]) -> [(Double, Double)] {
-        let avg = sleepAverage(data)
-        let duration = avg > 0 ? avg : 6.8
-        let starts = [23.6, 24.5, 25.2, 23.8, 24.2, 25.5, 25.1]
-        return starts.map { start in (start, min(start + duration, 33.4)) }
+        let sleep = dict(data["sleep_stats"])
+        guard let start = hourValue(string(sleep["avg_sleep_time"])),
+              let duration = sleepAverage(data) else { return [] }
+        return [(start, min(start + duration, 33.4))]
     }
 
-    static func waterRight(_ data: [String: Any]) -> String {
-        "목표의 \(Int(min(CGFloat(waterCups(data)) / 8.0, 1.0) * 100))%"
+    static func waterRight(_ data: [String: Any]) -> String? {
+        guard let cups = waterCups(data) else { return nil }
+        return "목표의 \(Int(min(CGFloat(cups) / 8.0, 1.0) * 100))%"
     }
 
-    static func waterCups(_ data: [String: Any]) -> Int {
+    static func waterCups(_ data: [String: Any]) -> Int? {
         let condition = dict(data["condition"])
         let today = dict(data["today"])
-        return int(condition["water_cups"]) ?? int(today["water_cups"]) ?? 0
+        return int(condition["water_cups"]) ?? int(today["water_cups"])
     }
 
     static func waterBars(_ cups: Int) -> [Double] {
-        let level = max(Double(cups) / 8.0, 0.12)
-        return [0.7, 1.0, 0.85, 0.6, 0.9, 0.5, min(level, 1.0)]
+        let level = max(Double(cups) / 8.0, 0)
+        return [level]
     }
 
-    static func taskRight(_ data: [String: Any]) -> String {
-        "\(remainingTasks(data)) / \(totalTasks(data))"
+    static func taskRight(_ data: [String: Any]) -> String? {
+        guard let remaining = remainingTasks(data), let total = totalTasks(data) else { return nil }
+        return "\(remaining) / \(total)"
     }
 
-    static func remainingTasks(_ data: [String: Any]) -> Int {
-        list(dict(data["today"])["tasks"]).count
+    static func remainingTasks(_ data: [String: Any]) -> Int? {
+        let today = dict(data["today"])
+        guard today.keys.contains("tasks") else { return nil }
+        return list(today["tasks"]).count
     }
 
-    static func totalTasks(_ data: [String: Any]) -> Int {
+    static func totalTasks(_ data: [String: Any]) -> Int? {
         let snapshot = dict(data["snapshot"])
-        let dueToday = int(snapshot["due_today_count"]) ?? remainingTasks(data)
-        return max(dueToday, remainingTasks(data))
+        let remaining = remainingTasks(data)
+        guard let dueToday = int(snapshot["due_today_count"]) ?? remaining else { return nil }
+        return max(dueToday, remaining ?? 0)
     }
 
     static func taskSeries(_ data: [String: Any]) -> [CGFloat] {
-        let base = CGFloat(max(totalTasks(data), 3))
-        return [0.55, 0.72, 0.88, 0.62, 0.74, 0.93, 0.8, 0.66, 0.95, 0.86, 0.78, 1.0, 0.7, 0.82].map { max(base * CGFloat($0), 1) }
+        guard let remaining = remainingTasks(data), let total = totalTasks(data) else { return [] }
+        return [CGFloat(total), CGFloat(remaining)]
     }
 
-    static func patternText(_ data: [String: Any]) -> String {
+    static func patternText(_ data: [String: Any]) -> String? {
         let signals = list(dict(data["signals"]).isEmpty ? data["signals"] : nil)
         if let first = signals.first, let message = string(first["message"]), !message.isEmpty {
             return message
@@ -307,27 +355,28 @@ private enum InsightDataTools {
         if let report = string(weekly["report"]), !report.isEmpty {
             return String(report.prefix(120))
         }
-        return "아침 브리핑과 할 일 완료 흐름을 같이 보고 있어. 데이터가 쌓이면 더 정확한 패턴으로 바뀔 거야."
+        return nil
     }
 
     static func conditionLabel(_ data: [String: Any]) -> String {
         let condition = dict(data["condition"])
-        return string(condition["label"]) ?? "\(conditionScore(data))점"
+        if let label = string(condition["label"]) { return label }
+        if let score = conditionScore(data) { return "\(score)점" }
+        return "데이터 없음"
     }
 
-    static func conditionScore(_ data: [String: Any]) -> Int {
+    static func conditionScore(_ data: [String: Any]) -> Int? {
         let condition = dict(data["condition"])
-        return int(condition["score"]) ?? int(condition["total"]) ?? 0
+        return int(condition["score"]) ?? int(condition["total"])
     }
 
-    static func sleepAverage(_ data: [String: Any]) -> Double {
+    static func sleepAverage(_ data: [String: Any]) -> Double? {
         let sleep = dict(data["sleep_stats"])
         let condition = dict(data["condition"])
         return double(sleep["avg_sleep_hours"])
             ?? double(sleep["avg_duration_h"])
             ?? double(sleep["avg_hours"])
             ?? double(condition["sleep_hours"])
-            ?? 0
     }
 
     static func dict(_ value: Any?) -> [String: Any] {
@@ -358,6 +407,14 @@ private enum InsightDataTools {
         if let value = value as? NSNumber { return value.doubleValue }
         if let value = value as? String { return Double(value.replacingOccurrences(of: "h", with: "")) }
         return nil
+    }
+
+    static func hourValue(_ time: String?) -> Double? {
+        guard let time else { return nil }
+        let pieces = time.split(separator: ":").compactMap { Double($0) }
+        guard pieces.count == 2 else { return nil }
+        let hour = pieces[0] < 12 ? pieces[0] + 24 : pieces[0]
+        return hour + pieces[1] / 60.0
     }
 
     static func format(_ value: Double) -> String {

@@ -34,13 +34,6 @@ struct HomeView: View {
             HomeKeptItem(title: $0.title, time: "방금", message: $0.subtitle, tint: AriaTheme.mint, kind: .receipt)
         }
 
-        if items.isEmpty {
-            return [
-                .init(title: "대기 중", time: "ARIA", message: vm.homeStatusMessage, tint: AriaTheme.mint, kind: .receipt),
-                .init(title: "한 줄 남기기", time: "입력", message: "아래 입력창에 적으면 ARIA가 바로 처리해요.", tint: AriaTheme.gold, kind: .capture)
-            ]
-        }
-
         return Array(items.prefix(5))
     }
 
@@ -114,10 +107,7 @@ struct HomeView: View {
             }
         }
 
-        return [
-            .init(speaker: "ARIA", message: vm.homeStatusMessage, time: "", emphasized: true),
-            .init(speaker: "나", message: "아래에 한 줄 남기면 바로 이어서 처리할 수 있어.", time: "", emphasized: false)
-        ]
+        return []
     }
 
     private func sendComposer() {
@@ -202,7 +192,7 @@ private struct HomeGreeting: View {
         if conversationCount > 0 || rememberedCount > 0 {
             return "최근 대화 \(conversationCount)개를 이어보고 있어.\n오늘 챙길 건 \(rememberedCount)개로 정리했어."
         }
-        return statusLine
+        return statusLine.isEmpty ? "아직 기록된 데이터가 없어." : statusLine
     }
 }
 
@@ -274,10 +264,15 @@ private struct HomeKeptSection: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            ForEach(items) { item in
-                HomeKeptCard(item: item)
-                    .onTapGesture {
-                        if item.kind == .schedule { onOpenSchedule() }
+            if items.isEmpty {
+                EmptyState(icon: "tray", title: "아직 정리된 항목이 없어요", subtitle: "서버에 저장된 일정, 알림, 할 일이 생기면 여기에 표시돼요.")
+                    .padding(.vertical, 22)
+            } else {
+                ForEach(items) { item in
+                    HomeKeptCard(item: item)
+                        .onTapGesture {
+                            if item.kind == .schedule { onOpenSchedule() }
+                        }
                     }
             }
         }
@@ -340,27 +335,32 @@ private struct HomeConversationSection: View {
                     .tracking(1.2)
                     .foregroundColor(AriaTheme.textDim)
             }
-            ForEach(messages) { message in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text(message.speaker)
-                            .font(AriaTheme.label())
-                            .tracking(1.2)
-                            .foregroundColor(message.speaker == "ARIA" ? AriaTheme.mint : AriaTheme.textDim)
-                        if !message.time.isEmpty {
-                            Text(message.time)
-                                .font(AriaTheme.mono(9))
-                                .tracking(0.8)
-                                .foregroundColor(AriaTheme.textDim)
+            if messages.isEmpty {
+                EmptyState(icon: "bubble.left.and.bubble.right", title: "최근 대화가 없어요", subtitle: "대화를 시작하면 서버 기록 그대로 표시돼요.")
+                    .padding(.vertical, 18)
+            } else {
+                ForEach(messages) { message in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text(message.speaker)
+                                .font(AriaTheme.label())
+                                .tracking(1.2)
+                                .foregroundColor(message.speaker == "ARIA" ? AriaTheme.mint : AriaTheme.textDim)
+                            if !message.time.isEmpty {
+                                Text(message.time)
+                                    .font(AriaTheme.mono(9))
+                                    .tracking(0.8)
+                                    .foregroundColor(AriaTheme.textDim)
+                            }
                         }
+                        Text(message.message)
+                            .font(message.emphasized ? AriaTheme.editorial(15) : .system(size: 15))
+                            .foregroundColor(message.emphasized ? AriaTheme.textSecondary : AriaTheme.textPrimary)
+                            .lineSpacing(5)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Text(message.message)
-                        .font(message.emphasized ? AriaTheme.editorial(15) : .system(size: 15))
-                        .foregroundColor(message.emphasized ? AriaTheme.textSecondary : AriaTheme.textPrimary)
-                        .lineSpacing(5)
-                        .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, message.speaker == "ARIA" ? 16 : 0)
                 }
-                .padding(.leading, message.speaker == "ARIA" ? 16 : 0)
             }
         }
     }

@@ -6,10 +6,9 @@ struct DayView: View {
     private var stops: [LineStop] {
         switch vm.dayState {
         case .success(let events, let summary):
-            let live = DayDataTools.stops(events: events, summary: summary, selectedDate: vm.selectedDate)
-            return live.isEmpty ? DayDataTools.fallbackStops() : live
+            return DayDataTools.stops(events: events, summary: summary, selectedDate: vm.selectedDate)
         case .loading, .idle, .error:
-            return DayDataTools.fallbackStops()
+            return []
         }
     }
 
@@ -30,6 +29,11 @@ struct DayView: View {
                         DayCanvas(stops: stops, nowY: DayDataTools.nowY(for: vm.selectedDate))
                         ForEach(stops) { stop in
                             LineStopView(stop: stop)
+                        }
+                        if stops.isEmpty, case .success = vm.dayState {
+                            EmptyState(icon: "waveform.path.ecg", title: "기록된 흐름이 없어요", subtitle: "이 날짜에 저장된 일정, 알림, 할 일이 없어요.")
+                                .padding(.horizontal, 28)
+                                .padding(.top, 180)
                         }
                     }
                     .frame(height: 1280)
@@ -239,18 +243,6 @@ private enum DayDataTools {
         }
 
         return result.sorted { $0.y < $1.y }
-    }
-
-    static func fallbackStops() -> [LineStop] {
-        [
-            .init(time: "07:12", title: "기상 확인", meta: "카메라로 확인", y: 112, side: .left, color: AriaTheme.mint, highlight: true),
-            .init(time: "08:30", title: "아침 브리핑", meta: "서버 연결 대기", y: 198, side: .right, color: AriaTheme.gold),
-            .init(time: "10:30", title: "오늘 일정", meta: "연결되면 표시", y: 334, side: .right, color: AriaTheme.gold),
-            .init(time: "12:30", title: "중간 점검", meta: "ARIA 제안", y: 470, side: .left, color: AriaTheme.mint),
-            .init(time: "15:02", title: "변경 기록", meta: "대화에서 반영", y: 640, side: .right, color: AriaTheme.rose),
-            .init(time: "19:46", title: "저녁 브리핑", meta: "내일 흐름", y: 955, side: .right, color: AriaTheme.gold),
-            .init(time: "22:05", title: "취침 권장", meta: "ARIA 제안", y: 1100, side: .left, color: AriaTheme.mint, soft: true)
-        ]
     }
 
     static func nowY(for date: Date) -> CGFloat {
