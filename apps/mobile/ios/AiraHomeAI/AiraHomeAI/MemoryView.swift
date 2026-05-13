@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 struct MemoryView: View {
     @StateObject private var vm = MemoryViewModel()

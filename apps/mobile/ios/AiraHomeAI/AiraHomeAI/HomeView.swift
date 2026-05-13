@@ -5,451 +5,232 @@ struct HomeView: View {
     var onOpenSchedule: () -> Void
     var onCapture: () -> Void
     @State private var showSettings = false
-    @State private var showBriefing = false
-    @State private var showConversations = false
-    @State private var chatInput = ""
-    @FocusState private var chatFocused: Bool
 
     var body: some View {
-        ZStack(alignment: .bottom) {
+        ZStack {
             AriaTheme.bg.ignoresSafeArea()
 
             ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 10) {
-                    AriaTopBar(trailingIcon: "gearshape", trailingAction: { showSettings = true })
+                VStack(alignment: .leading, spacing: 0) {
+                    HomeEditorialHeader(onSettings: { showSettings = true })
+                        .padding(.top, 8)
 
-                    // Orb + status
-                    OrbStatusSection(message: vm.homeStatusMessage)
+                    OrbStatusSection()
+                        .padding(.top, 6)
 
-                    // 지금 긴박한 것
-                    if let urgent = vm.urgentItem {
-                        UrgentCard(item: urgent)
-                            .padding(.horizontal, 20)
-                    }
+                    HomeGreeting()
+                        .padding(.horizontal, 28)
+                        .padding(.top, 2)
 
-                    // 오늘 요약
-                    if let snap = vm.homeSnapshot {
-                        BriefingCard(snapshot: snap, onTapBriefing: { showBriefing = true })
-                            .padding(.horizontal, 20)
-                            .padding(.top, 2)
-
-                        VStack(alignment: .leading, spacing: 10) {
-                            SectionHead(title: "오늘", actionTitle: "전체 보기", action: onOpenSchedule)
-                            TodayCard(snapshot: snap, onOpenSchedule: onOpenSchedule)
-                        }
+                    HomeComposer(onCapture: onCapture)
                         .padding(.horizontal, 20)
-                        .padding(.top, 10)
-                    }
+                        .padding(.top, 14)
 
-                    if let snap = vm.homeSnapshot, !snap.tasks.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            SectionHead(title: "할 일", actionTitle: "전체 보기", action: onOpenSchedule)
-                            HomeTaskList(tasks: snap.tasks, onComplete: vm.completeTask)
-                        }
-                        .padding(.horizontal, 20)
-                        .padding(.top, 4)
-                    }
+                    HomeKeptSection()
+                        .padding(.horizontal, 22)
+                        .padding(.top, 18)
 
-                    // 최근 ARIA 답변 (스트리밍 중이면 실시간, 아니면 최근 기록)
-                    if vm.isSending || !vm.receipts.isEmpty {
-                        let displayText = vm.isSending && !vm.streamingText.isEmpty
-                            ? vm.streamingText
-                            : vm.receipts.first?.subtitle ?? ""
-                        if !displayText.isEmpty {
-                            AriaReplyBubble(
-                                text: displayText,
-                                isStreaming: vm.isSending,
-                                onShowAll: { showConversations = true }
-                            )
-                            .padding(.horizontal, 20)
-                            .padding(.top, 4)
-                        }
-                    }
+                    HomeConversationSection()
+                        .padding(.horizontal, 28)
+                        .padding(.top, 26)
 
-                    Spacer().frame(height: 120)
+                    Spacer().frame(height: 110)
                 }
-                .padding(.top, 0)
             }
-
-            // 채팅 입력바
-            AriaChatBar(
-                text: $chatInput,
-                isSending: vm.isSending,
-                isFocused: $chatFocused,
-                onSend: {
-                    let t = chatInput.trimmingCharacters(in: .whitespaces)
-                    guard !t.isEmpty else { return }
-                    vm.send(t)
-                    chatInput = ""
-                    chatFocused = false
-                }
-            )
         }
         .sheet(isPresented: $showSettings) { SettingsView() }
-        .sheet(isPresented: $showBriefing) { BriefingView() }
-        .sheet(isPresented: $showConversations) {
-            ConversationsView(vm: vm)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-        }
         .onAppear { vm.refreshTodayLine() }
     }
 }
 
-// MARK: - Orb + status
+private struct HomeEditorialHeader: View {
+    let onSettings: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text("A R I A")
+                .font(AriaTheme.label())
+                .tracking(4)
+                .foregroundColor(AriaTheme.gold)
+            Spacer()
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(AriaTheme.mint)
+                    .frame(width: 5, height: 5)
+                    .shadow(color: AriaTheme.mint.opacity(0.9), radius: 8)
+                Text("집에서 듣는 중")
+                    .font(AriaTheme.mono(10))
+                    .tracking(1.4)
+                    .foregroundColor(AriaTheme.textDim)
+            }
+            Button(action: onSettings) {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(AriaTheme.textSecondary)
+                    .frame(width: 30, height: 30)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 28)
+        .padding(.bottom, 4)
+    }
+}
 
 private struct OrbStatusSection: View {
-    let message: String
-
     var body: some View {
-        VStack(spacing: 0) {
-            ZStack(alignment: .bottom) {
-                AriaPresenceOrb(diameter: 180, calm: true)
+        ZStack(alignment: .bottom) {
+            AriaPresenceOrb(diameter: 190, calm: true)
                 .frame(maxWidth: .infinity)
-
-                Text("대기 중")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .tracking(1.4)
-                    .foregroundColor(AriaTheme.mint.opacity(0.55))
-                    .padding(.bottom, 10)
-            }
-            .frame(height: 200)
+            Text("대기 중")
+                .font(AriaTheme.mono(10))
+                .tracking(1.4)
+                .foregroundColor(AriaTheme.mint.opacity(0.62))
+                .padding(.bottom, 10)
         }
+        .frame(height: 210)
     }
 }
 
-// MARK: - Urgent card
-
-private struct UrgentCard: View {
-    let item: UrgentItem
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(AriaTheme.urgent)
-                    .frame(width: 6, height: 6)
-                Text("지금")
-                    .font(AriaTheme.label())
-                    .foregroundColor(AriaTheme.urgent)
-                    .tracking(1.0)
-            }
-            .padding(.bottom, 12)
-
-            Text(item.title)
-                .font(.system(size: 24, weight: .semibold, design: .rounded))
-                .foregroundColor(AriaTheme.textPrimary)
-
-            Text(item.timeDescription)
-                .font(AriaTheme.body())
-                .foregroundColor(AriaTheme.textSecondary)
-                .padding(.top, 4)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(AriaTheme.urgent.opacity(0.08))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(AriaTheme.urgent.opacity(0.2), lineWidth: 1)
-                )
-        )
-    }
-}
-
-// MARK: - Briefing
-
-private struct BriefingCard: View {
-    let snapshot: TodayHomeSnapshot
-    let onTapBriefing: () -> Void
-
-    var body: some View {
-        Button(action: onTapBriefing) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(AriaTheme.mint.opacity(0.9))
-                        .frame(width: 6, height: 6)
-                        .shadow(color: AriaTheme.mint.opacity(0.7), radius: 6)
-                    Text("오늘의 브리핑")
-                        .font(AriaTheme.label())
-                        .tracking(1.0)
-                        .foregroundColor(AriaTheme.mint.opacity(0.75))
-                    Spacer()
-                    Text("전체 보기")
-                        .font(AriaTheme.caption())
-                        .foregroundColor(AriaTheme.mint.opacity(0.60))
-                }
-
-                Text("오늘 일정 \(snapshot.eventCount)개, 알림 \(snapshot.alarmCount)개 예정.\n할 일 \(snapshot.taskCount)개 남아있어요. 흐름을 확인해보세요.")
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundColor(AriaTheme.textSecondary)
-                    .lineSpacing(5)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [AriaTheme.mint.opacity(0.08), Color(red: 0.0, green: 0.47, blue: 0.43).opacity(0.04)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(AriaTheme.mint.opacity(0.15), lineWidth: 1)
-                    )
-            )
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-// MARK: - ARIA reply bubble
-
-private struct AriaReplyBubble: View {
-    let text: String
-    let isStreaming: Bool
-    let onShowAll: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                if isStreaming {
-                    ProgressView().tint(AriaTheme.purple).scaleEffect(0.6)
-                } else {
-                    Circle()
-                        .fill(AriaTheme.purple.opacity(0.8))
-                        .frame(width: 5, height: 5)
-                }
-                Text("ARIA")
-                    .font(AriaTheme.label())
-                    .tracking(1.0)
-                    .foregroundColor(AriaTheme.purple.opacity(0.70))
-                Spacer()
-                if !isStreaming {
-                    Button("대화 기록", action: onShowAll)
-                        .font(AriaTheme.caption())
-                        .foregroundColor(AriaTheme.mint.opacity(0.60))
-                }
-            }
-            Text(text + (isStreaming ? "▌" : ""))
-                .font(.system(size: 13))
-                .foregroundColor(AriaTheme.textPrimary)
-                .lineSpacing(4)
-                .fixedSize(horizontal: false, vertical: true)
-                .animation(.easeOut(duration: 0.05), value: text)
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(AriaTheme.purple.opacity(0.06))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(AriaTheme.purple.opacity(0.14), lineWidth: 1))
-        )
-    }
-}
-
-// MARK: - Chat bar
-
-private struct AriaChatBar: View {
-    @Binding var text: String
-    let isSending: Bool
-    var isFocused: FocusState<Bool>.Binding
-    let onSend: () -> Void
-
-    var body: some View {
-        HStack(spacing: 10) {
-            TextField("ARIA에게 물어보세요...", text: $text)
-                .font(.system(size: 14))
-                .foregroundColor(AriaTheme.textPrimary)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
-                .background(
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .fill(AriaTheme.surface)
-                        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
-                )
-                .focused(isFocused)
-                .submitLabel(.send)
-                .onSubmit { onSend() }
-
-            Button(action: onSend) {
-                ZStack {
-                    Circle()
-                        .fill(text.trimmingCharacters(in: .whitespaces).isEmpty ? AriaTheme.surface : AriaTheme.mint)
-                        .frame(width: 38, height: 38)
-                    if isSending {
-                        ProgressView().tint(AriaTheme.bg).scaleEffect(0.7)
-                    } else {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(text.trimmingCharacters(in: .whitespaces).isEmpty ? AriaTheme.textDim : AriaTheme.bg)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-            .disabled(isSending || text.trimmingCharacters(in: .whitespaces).isEmpty)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(
-            Rectangle()
-                .fill(AriaTheme.bg.opacity(0.97))
-                .ignoresSafeArea(edges: .bottom)
-                .overlay(Rectangle().fill(AriaTheme.hairline).frame(height: 1), alignment: .top)
-        )
-    }
-}
-
-private struct SectionHead: View {
-    let title: String
-    let actionTitle: String
-    let action: () -> Void
-
-    var body: some View {
-        HStack {
-            AriaSectionHeader(title: title)
-            Spacer()
-            Button(actionTitle, action: action)
-                .font(AriaTheme.caption())
-                .foregroundColor(AriaTheme.mint.opacity(0.70))
-        }
-    }
-}
-
-// MARK: - Today card
-
-private struct TodayCard: View {
-    let snapshot: TodayHomeSnapshot
-    let onOpenSchedule: () -> Void
-
+private struct HomeGreeting: View {
     var body: some View {
         VStack(spacing: 10) {
-            TodayRow(icon: "calendar", iconColor: AriaTheme.mint, label: "일정", value: snapshot.scheduleLine, badge: snapshot.eventCount > 0 ? "D-0" : nil)
-            TodayRow(icon: "bell", iconColor: AriaTheme.amber, label: "알림", value: snapshot.remindersLine, badge: snapshot.alarmCount > 0 ? "+\(snapshot.alarmCount)" : nil)
-            TodayRow(icon: "checkmark.circle", iconColor: AriaTheme.purple, label: "할 일", value: snapshot.notesLine, badge: snapshot.taskCount > 0 ? "\(snapshot.taskCount)" : nil)
+            Text("안녕, 진.")
+                .font(AriaTheme.editorial(34))
+                .foregroundColor(AriaTheme.textPrimary)
+            Text("오늘 14번 너랑 얘기했어.\n그 중에 네 가지를 기억해뒀어.")
+                .font(.system(size: 13))
+                .foregroundColor(AriaTheme.textSecondary)
+                .multilineTextAlignment(.center)
+                .lineSpacing(5)
         }
+        .frame(maxWidth: .infinity)
     }
 }
 
-private struct TodayRow: View {
-    let icon: String
-    let iconColor: Color
-    let label: String
-    let value: String
-    let badge: String?
+private struct HomeComposer: View {
+    let onCapture: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 16, weight: .medium))
-                .foregroundColor(iconColor)
-                .frame(width: 36, height: 36)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(iconColor.opacity(0.12))
-                )
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(label)
-                    .font(AriaTheme.label())
-                    .foregroundColor(AriaTheme.textDim)
-                    .tracking(0.8)
-                Text(value)
-                    .font(AriaTheme.body())
-                    .foregroundColor(AriaTheme.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .lineSpacing(2)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            if let badge {
-                Text(badge)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(iconColor.opacity(0.95))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(iconColor.opacity(0.10)))
-                    .overlay(Capsule().strokeBorder(iconColor.opacity(0.18), lineWidth: 1))
-            }
-        }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(AriaTheme.surface)
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
-        )
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-// MARK: - Tasks
-
-private struct HomeTaskList: View {
-    let tasks: [[String: Any]]
-    let onComplete: ([String: Any]) -> Void
-
-    var body: some View {
-        VStack(spacing: 8) {
-            ForEach(Array(tasks.prefix(3).enumerated()), id: \.offset) { _, task in
-                HomeTaskRow(task: task, onComplete: { onComplete(task) })
-            }
-        }
-    }
-}
-
-private struct HomeTaskRow: View {
-    let task: [String: Any]
-    let onComplete: () -> Void
-    @State private var done = false
-
-    var title: String {
-        let raw = task["title"] as? String ?? "할 일"
-        return raw.replacingOccurrences(of: "[캡처] ", with: "")
-    }
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Button(action: {
-                withAnimation(.easeOut(duration: 0.18)) { done = true }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { onComplete() }
-            }) {
-                ZStack {
-                    Circle()
-                        .strokeBorder(AriaTheme.textDim.opacity(0.7), lineWidth: done ? 0 : 1.5)
-                        .frame(width: 20, height: 20)
-                    if done {
-                        Circle()
-                            .fill(AriaTheme.mint.opacity(0.85))
-                            .frame(width: 20, height: 20)
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(AriaTheme.bg)
-                    }
-                }
+        HStack(spacing: 14) {
+            Text("ARIA에게 한 줄 남기기…")
+                .font(.system(size: 13))
+                .foregroundColor(AriaTheme.textDim)
+            Spacer()
+            Rectangle()
+                .fill(AriaTheme.hairline)
+                .frame(width: 1, height: 16)
+            Button(action: onCapture) {
+                Image(systemName: "mic")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundColor(AriaTheme.mint)
             }
             .buttonStyle(.plain)
-
-            Text(title)
-                .font(.system(size: 13.5))
-                .foregroundColor(done ? AriaTheme.textDim : AriaTheme.textPrimary.opacity(0.88))
-                .strikethrough(done, color: AriaTheme.textDim)
-                .lineLimit(1)
-
-            Spacer()
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 20)
+        .frame(height: 52)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(AriaTheme.surface)
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
+            Capsule()
+                .fill(AriaTheme.bg.opacity(0.88))
+                .overlay(Capsule().strokeBorder(AriaTheme.hairline.opacity(1.5), lineWidth: 1))
+                .shadow(color: .black.opacity(0.35), radius: 20, x: 0, y: 8)
         )
+    }
+}
+
+private struct HomeKeptSection: View {
+    private let items: [(String, String, String, Color)] = [
+        ("기상 확인", "08:12", "카메라로 일어나신 거 확인했어. 백업 알람은 꺼뒀어.", AriaTheme.mint),
+        ("기억", "11:40", "화요일엔 콜드브루를 좋아한다고 기억해뒀어.", AriaTheme.gold),
+        ("일정 이동", "15:02", "치과 약속을 목요일에서 금요일 오전 10시 30분으로 옮겼어.", AriaTheme.rose),
+        ("내일 브리핑", "19:46", "미팅 하나, 알람 없음, 오후 5시에 약한 비.", AriaTheme.mint)
+    ]
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                HomeKeptCard(title: item.0, time: item.1, message: item.2, tint: item.3)
+            }
+        }
+    }
+}
+
+private struct HomeKeptCard: View {
+    let title: String
+    let time: String
+    let message: String
+    let tint: Color
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 14) {
+            Circle()
+                .fill(tint)
+                .frame(width: 8, height: 8)
+                .shadow(color: tint.opacity(0.75), radius: 8)
+                .padding(.top, 6)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(title)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(AriaTheme.textPrimary)
+                    Spacer()
+                    Text(time)
+                        .font(AriaTheme.mono(10))
+                        .tracking(0.8)
+                        .foregroundColor(AriaTheme.textDim)
+                }
+                Text(message)
+                    .font(.system(size: 13))
+                    .foregroundColor(AriaTheme.textSecondary)
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(AriaTheme.surface)
+                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
+        )
+    }
+}
+
+private struct HomeConversationSection: View {
+    private let messages: [(String, String, Bool)] = [
+        ("나", "아리아, 내일 일정 있어?", false),
+        ("ARIA", "하나 있어요 — 오전 10시 30분에 치과. 그리고 비 와요, 우산 챙기세요.", false),
+        ("나", "치과 끝나고 점심 어딘가 좋겠다", false),
+        ("ARIA", "집 근처에 새로 생긴 곳 두 군데 있어요. 보여드릴까요?", true)
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Text("최근 대화")
+                    .font(AriaTheme.label())
+                    .tracking(1.6)
+                    .foregroundColor(AriaTheme.textDim)
+                Rectangle()
+                    .fill(AriaTheme.hairline)
+                    .frame(height: 1)
+                Text("전체 보기")
+                    .font(AriaTheme.label())
+                    .tracking(1.2)
+                    .foregroundColor(AriaTheme.textDim)
+            }
+            ForEach(Array(messages.enumerated()), id: \.offset) { _, message in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(message.0)
+                        .font(AriaTheme.label())
+                        .tracking(1.2)
+                        .foregroundColor(message.0 == "ARIA" ? AriaTheme.mint : AriaTheme.textDim)
+                    Text(message.1)
+                        .font(message.2 ? AriaTheme.editorial(15) : .system(size: 15))
+                        .foregroundColor(message.2 ? AriaTheme.textSecondary : AriaTheme.textPrimary)
+                        .lineSpacing(5)
+                }
+                .padding(.leading, message.0 == "ARIA" ? 16 : 0)
+            }
+        }
     }
 }

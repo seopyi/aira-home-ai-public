@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 struct BriefingView: View {
     @StateObject private var vm = BriefingViewModel()

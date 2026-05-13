@@ -1,302 +1,173 @@
 import SwiftUI
 
-private enum DayMode: String, CaseIterable {
-    case timeline = "타임라인"
-    case calendar = "달력"
-}
-
 struct DayView: View {
-    @StateObject private var vm = DayViewModel()
-    @State private var mode: DayMode = .timeline
-    @State private var displayMonth: (year: Int, month: Int) = {
-        let c = Calendar.current
-        let now = Date()
-        return (c.component(.year, from: now), c.component(.month, from: now))
-    }()
+    private let bodyStops: [LineStop] = [
+        .init(time: "07:12", title: "기상 확인", meta: "카메라로 확인", y: 112, side: .left, color: AriaTheme.mint, highlight: true),
+        .init(time: "07:40", title: "물 250ml", meta: "자동", y: 144, side: .left, color: AriaTheme.mint),
+        .init(time: "09:05", title: "자세 흐트러짐", meta: "8분 후 교정됨", y: 235, side: .left, color: AriaTheme.rose),
+        .init(time: "12:30", title: "점심", meta: "국수 · 대화에서", y: 470, side: .left, color: AriaTheme.mint),
+        .init(time: "16:20", title: "산책", meta: "22분 · 1.4km", y: 720, side: .left, color: AriaTheme.mint),
+        .init(time: "19:15", title: "귀가", meta: "자동 체크인", y: 918, side: .left, color: AriaTheme.mint),
+        .init(time: "22:05", title: "취침 권장", meta: "ARIA 제안", y: 1100, side: .left, color: AriaTheme.mint, soft: true)
+    ]
+
+    private let mindStops: [LineStop] = [
+        .init(time: "08:30", title: "아침 브리핑", meta: "52초", y: 198, side: .right, color: AriaTheme.gold),
+        .init(time: "10:30", title: "엄마와 통화", meta: "14분 · 기록됨", y: 334, side: .right, color: AriaTheme.gold),
+        .init(time: "11:40", title: "습관 유지", meta: "화요일 콜드브루", y: 412, side: .right, color: AriaTheme.gold, highlight: true),
+        .init(time: "14:00", title: "집중 시간", meta: "디자인 · 90분", y: 570, side: .right, color: AriaTheme.gold),
+        .init(time: "15:02", title: "일정 이동", meta: "치과 → 금 10:30", y: 640, side: .right, color: AriaTheme.rose),
+        .init(time: "19:46", title: "저녁 브리핑", meta: "내일 미팅 하나", y: 955, side: .right, color: AriaTheme.gold)
+    ]
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                // Header
-                Text("오늘")
-                    .font(.title2.bold())
-                Text("지금 ARIA가 모아 둔 하루를 타임라인과 달력으로 조용히 보여드릴게요.")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .padding(.top, 6)
-
-                // Mode toggle
-                Picker("모드", selection: $mode) {
-                    ForEach(DayMode.allCases, id: \.self) { Text($0.rawValue) }
-                }
-                .pickerStyle(.segmented)
-                .padding(.top, 18)
-
-                // Calendar mode
-                if mode == .calendar {
-                    MonthNavigator(
-                        year: displayMonth.year,
-                        month: displayMonth.month,
-                        onPrev: {
-                            var (y, m) = displayMonth
-                            m -= 1; if m < 1 { m = 12; y -= 1 }
-                            displayMonth = (y, m)
-                            vm.loadMonth(y, m)
-                        },
-                        onNext: {
-                            var (y, m) = displayMonth
-                            m += 1; if m > 12 { m = 1; y += 1 }
-                            displayMonth = (y, m)
-                            vm.loadMonth(y, m)
-                        }
-                    )
-                    .padding(.top, 16)
-
-                    CalendarGrid(
-                        year: displayMonth.year,
-                        month: displayMonth.month,
-                        countsByDay: vm.monthEventCounts,
-                        selectedDate: vm.selectedDate,
-                        onSelect: { date in
-                            vm.selectDate(date)
-                            mode = .timeline
-                        }
-                    )
-                    .padding(.top, 12)
-                }
-
-                // Selected date
-                Text(vm.selectedDate, format: .dateTime.year().month(.wide).day().weekday())
-                    .font(.headline)
-                    .foregroundColor(.primary.opacity(0.88))
-                    .padding(.top, 20)
-
-                // Timeline content
-                DayContent(state: vm.dayState)
-            }
-            .padding(16)
-        }
-        .onAppear {
-            vm.loadDay(vm.selectedDate)
-            vm.loadMonth(displayMonth.year, displayMonth.month)
-        }
-    }
-}
-
-// MARK: - Subviews
-
-private struct MonthNavigator: View {
-    let year: Int
-    let month: Int
-    let onPrev: () -> Void
-    let onNext: () -> Void
-
-    var body: some View {
-        RoundedRectangle(cornerRadius: 16)
-            .fill(Color(white: 0.12).opacity(0.5))
-            .frame(height: 48)
-            .overlay(
-                HStack {
-                    Button(action: onPrev) { Image(systemName: "chevron.left") }
-                        .frame(width: 44)
-                    Spacer()
-                    Text("\(year)년 \(month)월")
-                        .font(.headline)
-                    Spacer()
-                    Button(action: onNext) { Image(systemName: "chevron.right") }
-                        .frame(width: 44)
-                }
-                .padding(.horizontal, 4)
-            )
-    }
-}
-
-private struct CalendarGrid: View {
-    let year: Int
-    let month: Int
-    let countsByDay: [String: Int]
-    let selectedDate: Date
-    let onSelect: (Date) -> Void
-
-    private let dayLabels = ["일", "월", "화", "수", "목", "금", "토"]
-
-    var body: some View {
-        let cal = Calendar.current
-        let firstDay = DateComponents(calendar: cal, year: year, month: month, day: 1).date!
-        let firstWeekday = cal.component(.weekday, from: firstDay) - 1
-        let daysInMonth = cal.range(of: .day, in: .month, for: firstDay)!.count
-
-        RoundedRectangle(cornerRadius: 20)
-            .fill(Color(white: 0.12))
-            .overlay(
-                VStack(spacing: 4) {
-                    HStack {
-                        ForEach(dayLabels, id: \.self) { label in
-                            Text(label)
-                                .font(.caption2)
-                                .frame(maxWidth: .infinity)
-                        }
+        ZStack(alignment: .top) {
+            AriaTheme.bg.ignoresSafeArea()
+            ScrollView(showsIndicators: false) {
+                ZStack(alignment: .topLeading) {
+                    DayCanvas()
+                    ForEach(bodyStops + mindStops) { stop in
+                        LineStopView(stop: stop)
                     }
-                    .padding(.top, 8)
-
-                    let cells = (firstWeekday + daysInMonth + 6) / 7 * 7
-                    ForEach(0..<(cells / 7), id: \.self) { row in
-                        HStack(spacing: 2) {
-                            ForEach(0..<7) { col in
-                                let dayNum = row * 7 + col - firstWeekday + 1
-                                let inMonth = (1...daysInMonth).contains(dayNum)
-                                let date = inMonth ? cal.date(byAdding: .day, value: dayNum - 1, to: firstDay) : nil
-                                let count = date.flatMap { d -> Int? in
-                                    let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
-                                    return countsByDay[f.string(from: d)]
-                                } ?? 0
-                                let isSelected = date.map { cal.isDate($0, inSameDayAs: selectedDate) } ?? false
-
-                                DayCell(
-                                    day: inMonth ? dayNum : nil,
-                                    count: count,
-                                    isSelected: isSelected,
-                                    onTap: { if let d = date { onSelect(d) } }
-                                )
-                            }
-                        }
-                    }
-                    .padding(.bottom, 8)
-
-                    Text("점이 많을수록 일정 밀도가 높은 날이에요.")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .padding(.bottom, 10)
                 }
-                .padding(.horizontal, 8)
-            )
-    }
-}
-
-private struct DayCell: View {
-    let day: Int?
-    let count: Int
-    let isSelected: Bool
-    let onTap: () -> Void
-
-    var body: some View {
-        Button(action: { if day != nil { onTap() } }) {
-            VStack(spacing: 2) {
-                Text(day.map { "\($0)" } ?? "")
-                    .font(.caption2)
-                    .foregroundColor(isSelected ? .accentColor : .primary)
-                Text(count > 0 ? String(repeating: "●", count: min(3, count)) : " ")
-                    .font(.system(size: 6))
-                    .foregroundColor(.accentColor)
+                .frame(height: 1280)
+                .padding(.top, 112)
+                .padding(.bottom, 90)
             }
-            .frame(maxWidth: .infinity)
-            .aspectRatio(1, contentMode: .fit)
-            .background(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
-            .cornerRadius(6)
+            DayHeader()
         }
-        .buttonStyle(.plain)
-        .disabled(day == nil)
     }
 }
 
-private struct DayContent: View {
-    let state: DayViewModel.DayState
-
+private struct DayHeader: View {
     var body: some View {
-        switch state {
-        case .idle, .loading:
-            HStack(spacing: 12) {
-                ProgressView().scaleEffect(0.8)
-                Text("일정을 불러오는 중이에요...").font(.subheadline).foregroundColor(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("오늘의 라인")
+                    .font(AriaTheme.label())
+                    .tracking(1.5)
+                    .foregroundColor(AriaTheme.mint)
+                Spacer()
+                Text("06:00 → 지금")
+                    .font(AriaTheme.mono(10))
+                    .tracking(1.4)
+                    .foregroundColor(AriaTheme.textDim)
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text("5월 12일")
+                    .font(AriaTheme.editorial(32))
+                    .foregroundColor(AriaTheme.textPrimary)
+                Text("· 화")
+                    .font(AriaTheme.editorial(30))
+                    .foregroundColor(AriaTheme.textDim)
+            }
+            .padding(.top, 6)
+            HStack(spacing: 18) {
+                Legend(label: "Body", color: AriaTheme.mint)
+                Legend(label: "Mind", color: AriaTheme.gold)
+                Spacer()
+                Text("13개 기억됨")
+                    .font(AriaTheme.label())
+                    .tracking(1.2)
+                    .foregroundColor(AriaTheme.textDim)
             }
             .padding(.top, 14)
+        }
+        .padding(.horizontal, 28)
+        .padding(.top, 12)
+        .padding(.bottom, 18)
+        .background(LinearGradient(colors: [AriaTheme.bg, AriaTheme.bg.opacity(0.88), .clear], startPoint: .top, endPoint: .bottom))
+    }
+}
 
-        case .error(let msg):
-            RoundedRectangle(cornerRadius: 16)
-                .fill(Color.red.opacity(0.12))
-                .overlay(
-                    Text(msg).font(.subheadline).foregroundColor(.red).padding(16)
-                )
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 12)
+private struct Legend: View {
+    let label: String
+    let color: Color
 
-        case .success(let events, _):
-            if events.isEmpty {
-                EmptyTimelineCard().padding(.top, 16)
-            } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(events.enumerated()), id: \.offset) { idx, ev in
-                        TimelineRow(event: ev, isLast: idx == events.count - 1)
-                    }
-                }
-                .padding(.top, 14)
-            }
+    var body: some View {
+        HStack(spacing: 8) {
+            Capsule().fill(color).frame(width: 18, height: 3)
+            Text(label).font(AriaTheme.label()).foregroundColor(AriaTheme.textDim)
         }
     }
 }
 
-private struct TimelineRow: View {
-    let event: [String: Any]
-    let isLast: Bool
+private struct DayCanvas: View {
+    var body: some View {
+        Canvas { context, size in
+            let xBody = size.width * 0.28
+            let xMind = size.width * 0.68
+            for (label, y) in [("06:00", 70), ("09:00", 230), ("12:00", 430), ("15:00", 630), ("18:00", 840), ("21:00", 1040)] {
+                var rule = Path()
+                rule.move(to: CGPoint(x: 0, y: CGFloat(y)))
+                rule.addLine(to: CGPoint(x: size.width, y: CGFloat(y)))
+                context.stroke(rule, with: .color(AriaTheme.hairline), lineWidth: 1)
+                context.draw(Text(label).font(AriaTheme.mono(9)).foregroundColor(AriaTheme.textDim), at: CGPoint(x: 38, y: CGFloat(y) - 9))
+            }
+            var bodyLine = Path()
+            bodyLine.move(to: CGPoint(x: xBody, y: 112))
+            bodyLine.addLine(to: CGPoint(x: xBody, y: 1100))
+            context.stroke(bodyLine, with: .color(AriaTheme.mint), style: StrokeStyle(lineWidth: 3, lineCap: .round))
 
-    var title:     String { event["title"] as? String ?? "" }
-    var timeLabel: String { (event["start_at"] as? String).map { String($0.dropFirst(11).prefix(5)) } ?? "" }
-    var startAt:   String { (event["start_at"] as? String).map { String($0.prefix(16)) } ?? "" }
-    var endAt:     String { (event["end_at"] as? String).map { String($0.prefix(16)) } ?? "" }
+            var mindLine = Path()
+            mindLine.move(to: CGPoint(x: xMind, y: 198))
+            mindLine.addLine(to: CGPoint(x: xMind, y: 955))
+            context.stroke(mindLine, with: .color(AriaTheme.gold.opacity(0.9)), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+
+            var now = Path()
+            now.move(to: CGPoint(x: 0, y: 990))
+            now.addLine(to: CGPoint(x: size.width, y: 990))
+            context.stroke(now, with: .color(AriaTheme.mint.opacity(0.35)), style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
+            context.draw(Text("NOW").font(AriaTheme.mono(10)).foregroundColor(AriaTheme.mint), at: CGPoint(x: size.width - 38, y: 980))
+        }
+    }
+}
+
+private struct LineStopView: View {
+    let stop: LineStop
+
+    private var x: CGFloat { stop.side == .left ? 0.28 : 0.68 }
+    private var labelX: CGFloat { stop.side == .left ? 0.15 : 0.82 }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Text(timeLabel)
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .frame(width: 40, alignment: .trailing)
-
-            VStack(spacing: 0) {
+        GeometryReader { proxy in
+            let lineX = proxy.size.width * x
+            let textX = proxy.size.width * labelX
+            ZStack {
                 Circle()
-                    .fill(Color.accentColor)
-                    .frame(width: 10, height: 10)
-                if !isLast {
-                    Rectangle()
-                        .fill(Color.secondary.opacity(0.3))
-                        .frame(width: 2, height: 44)
+                    .fill(stop.highlight ? stop.color : AriaTheme.bg)
+                    .overlay(Circle().strokeBorder(stop.color, lineWidth: 2))
+                    .shadow(color: stop.color.opacity(stop.highlight ? 0.8 : 0.25), radius: stop.highlight ? 18 : 8)
+                    .frame(width: stop.highlight ? 14 : 8, height: stop.highlight ? 14 : 8)
+                    .position(x: lineX, y: stop.y)
+                VStack(alignment: stop.side == .left ? .trailing : .leading, spacing: 2) {
+                    Text(stop.time)
+                        .font(AriaTheme.mono(10))
+                        .tracking(0.8)
+                        .foregroundColor(stop.color)
+                    Text(stop.title)
+                        .font(stop.soft ? AriaTheme.editorial(13) : .system(size: 13, weight: stop.highlight ? .medium : .regular))
+                        .foregroundColor(stop.soft ? AriaTheme.textDim : AriaTheme.textPrimary)
+                    Text(stop.meta)
+                        .font(.system(size: 10))
+                        .foregroundColor(AriaTheme.textDim)
                 }
+                .frame(width: 118, alignment: stop.side == .left ? .trailing : .leading)
+                .position(x: textX, y: stop.y + 4)
             }
-
-            RoundedRectangle(cornerRadius: 16)
-                .fill(Color(white: 0.12))
-                .overlay(
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(title).font(.body)
-                        Text("\(startAt) ~ \(endAt)")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                )
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
 
-private struct EmptyTimelineCard: View {
-    var body: some View {
-        RoundedRectangle(cornerRadius: 20)
-            .fill(Color(white: 0.12).opacity(0.4))
-            .overlay(
-                VStack(spacing: 12) {
-                    Image(systemName: "calendar.badge.checkmark")
-                        .font(.system(size: 40))
-                        .foregroundColor(.accentColor.opacity(0.85))
-                    Text("오늘은 비어 있어요.").font(.headline)
-                    Text("일정이 생기면 여기에 타임라인으로 보여드릴게요.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .padding(28)
-            )
-            .fixedSize(horizontal: false, vertical: true)
-    }
+private struct LineStop: Identifiable {
+    enum Side { case left, right }
+    let id = UUID()
+    let time: String
+    let title: String
+    let meta: String
+    let y: CGFloat
+    let side: Side
+    let color: Color
+    var highlight = false
+    var soft = false
 }

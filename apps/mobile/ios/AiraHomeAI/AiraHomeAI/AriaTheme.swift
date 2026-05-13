@@ -12,6 +12,9 @@ enum AriaTheme {
     static let mintDim  = Color(red: 0.0, green: 0.824, blue: 0.725).opacity(0.15)
     static let purple   = Color(red: 0.627, green: 0.392, blue: 1.0)
     static let amber    = Color(red: 1.0, green: 0.706, blue: 0.196)
+    static let gold     = Color(red: 0.93, green: 0.76, blue: 0.42)
+    static let rose     = Color(red: 1.0, green: 0.43, blue: 0.50)
+    static let sage     = Color(red: 0.54, green: 0.66, blue: 0.53)
 
     // Urgency
     static let urgent   = Color(red: 1.0,   green: 0.278, blue: 0.341)   // #FF4757
@@ -30,6 +33,12 @@ enum AriaTheme {
     static func body()     -> Font { .system(size: 14, weight: .regular) }
     static func caption()  -> Font { .system(size: 11, weight: .medium) }
     static func label()    -> Font { .system(size: 10, weight: .semibold) }
+    static func editorial(_ size: CGFloat, weight: Font.Weight = .light) -> Font {
+        .system(size: size, weight: weight, design: .serif)
+    }
+    static func mono(_ size: CGFloat, weight: Font.Weight = .medium) -> Font {
+        .system(size: size, weight: weight, design: .monospaced)
+    }
 }
 
 // MARK: - Reusable Card
