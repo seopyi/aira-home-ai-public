@@ -2,33 +2,48 @@ import SwiftUI
 import Combine
 
 struct ScheduleView: View {
-    @State private var selectedDay = 12
+    @StateObject private var vm = DayViewModel()
+    @State private var displayMonth = ScheduleDateTools.startOfMonth(Date())
 
     var body: some View {
         ZStack {
             AriaTheme.bg.ignoresSafeArea()
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
-                    ScheduleHeader()
+                    ScheduleHeader(displayMonth: $displayMonth)
                         .padding(.horizontal, 28)
                         .padding(.top, 20)
-                    MonthFlowCalendar(selectedDay: $selectedDay)
-                        .padding(.horizontal, 22)
-                        .padding(.top, 18)
-                    SelectedDaySummary()
+                    MonthFlowCalendar(
+                        displayMonth: displayMonth,
+                        selectedDate: vm.selectedDate,
+                        counts: vm.monthEventCounts,
+                        onSelect: { date in vm.selectDate(date) }
+                    )
+                    .padding(.horizontal, 22)
+                    .padding(.top, 18)
+                    SelectedDaySummary(date: vm.selectedDate, state: vm.dayState)
                         .padding(.horizontal, 28)
                         .padding(.top, 28)
-                    MiniAgenda()
+                    MiniAgenda(state: vm.dayState, selectedDate: vm.selectedDate)
                         .padding(.horizontal, 28)
                         .padding(.top, 18)
                     Spacer().frame(height: 110)
                 }
             }
         }
+        .onAppear {
+            vm.loadMonth(ScheduleDateTools.year(displayMonth), ScheduleDateTools.month(displayMonth))
+            vm.loadDay(vm.selectedDate)
+        }
+        .onChange(of: displayMonth) { _, newMonth in
+            vm.loadMonth(ScheduleDateTools.year(newMonth), ScheduleDateTools.month(newMonth))
+        }
     }
 }
 
 private struct ScheduleHeader: View {
+    @Binding var displayMonth: Date
+
     var body: some View {
         HStack(alignment: .bottom) {
             VStack(alignment: .leading, spacing: 6) {
@@ -37,33 +52,39 @@ private struct ScheduleHeader: View {
                     .tracking(1.5)
                     .foregroundColor(AriaTheme.mint)
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text("5월").font(AriaTheme.editorial(40)).foregroundColor(AriaTheme.textPrimary)
-                    Text("2026").font(AriaTheme.editorial(34)).foregroundColor(AriaTheme.textDim)
+                    Text(ScheduleDateTools.monthTitle(displayMonth))
+                        .font(AriaTheme.editorial(40))
+                        .foregroundColor(AriaTheme.textPrimary)
+                    Text(ScheduleDateTools.yearTitle(displayMonth))
+                        .font(AriaTheme.editorial(34))
+                        .foregroundColor(AriaTheme.textDim)
                 }
             }
             Spacer()
             HStack(spacing: 10) {
-                Image(systemName: "chevron.left")
-                Image(systemName: "chevron.right")
+                Button(action: { displayMonth = ScheduleDateTools.addMonths(displayMonth, -1) }) {
+                    Image(systemName: "chevron.left")
+                }
+                Button(action: { displayMonth = ScheduleDateTools.addMonths(displayMonth, 1) }) {
+                    Image(systemName: "chevron.right")
+                }
             }
             .font(.system(size: 16, weight: .medium))
             .foregroundColor(AriaTheme.textSecondary)
+            .buttonStyle(.plain)
         }
     }
 }
 
 private struct MonthFlowCalendar: View {
-    @Binding var selectedDay: Int
+    let displayMonth: Date
+    let selectedDate: Date
+    let counts: [String: Int]
+    let onSelect: (Date) -> Void
     private let dayLabels = ["일", "월", "화", "수", "목", "금", "토"]
-    private let density = [1: 1, 2: 2, 5: 1, 6: 3, 8: 1, 9: 4, 11: 2, 12: 4, 13: 2, 14: 1, 15: 5, 18: 1, 19: 2, 21: 1, 22: 3, 26: 2, 28: 1, 30: 1]
 
     private var cells: [CalendarCell] {
-        var result = (0..<5).map { CalendarCell(day: 27 + $0, inMonth: false) }
-        result += (1...31).map { CalendarCell(day: $0, inMonth: true) }
-        while result.count % 7 != 0 {
-            result.append(CalendarCell(day: result.count - 35, inMonth: false))
-        }
-        return result
+        ScheduleDateTools.cells(for: displayMonth)
     }
 
     var body: some View {
@@ -82,26 +103,28 @@ private struct MonthFlowCalendar: View {
                     MonthFlowCell(
                         day: cell.day,
                         inMonth: cell.inMonth,
-                        count: density[cell.day] ?? 0,
-                        selected: cell.inMonth && cell.day == selectedDay,
-                        tint: tint(for: cell.day),
-                        onTap: { if cell.inMonth { selectedDay = cell.day } }
+                        count: counts[cell.key] ?? 0,
+                        selected: ScheduleDateTools.isSameDay(cell.date, selectedDate),
+                        tint: tint(for: counts[cell.key] ?? 0),
+                        onTap: { if cell.inMonth { onSelect(cell.date) } }
                     )
                 }
             }
         }
     }
 
-    private func tint(for day: Int) -> Color {
-        if day == 15 || day == 22 { return AriaTheme.rose }
-        if day == 9 { return AriaTheme.sage }
-        return AriaTheme.gold
+    private func tint(for count: Int) -> Color {
+        if count >= 4 { return AriaTheme.rose }
+        if count >= 2 { return AriaTheme.gold }
+        return AriaTheme.mint
     }
 }
 
 private struct CalendarCell: Identifiable {
-    let id = UUID()
+    let id: String
+    let key: String
     let day: Int
+    let date: Date
     let inMonth: Bool
 }
 
@@ -138,54 +161,153 @@ private struct MonthFlowCell: View {
             .opacity(inMonth ? 1 : 0.18)
         }
         .buttonStyle(.plain)
+        .disabled(!inMonth)
     }
 }
 
 private struct SelectedDaySummary: View {
+    let date: Date
+    let state: DayViewModel.DayState
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                Text("화요일 · 오늘")
+                Text(ScheduleDateTools.dayCaption(date))
                     .font(AriaTheme.label())
                     .tracking(1.2)
                     .foregroundColor(AriaTheme.mint)
                 Rectangle().fill(AriaTheme.hairline).frame(height: 1)
-                Text("4개 기억됨")
+                Text(rightLabel)
                     .font(AriaTheme.mono(10))
                     .tracking(0.8)
                     .foregroundColor(AriaTheme.textDim)
             }
-            Text("잔잔한 하루.\n한 번 옮긴 일정, 한 번 지킨 습관.")
+            Text(headline)
                 .font(AriaTheme.editorial(22))
                 .foregroundColor(AriaTheme.textPrimary)
                 .lineSpacing(7)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var rightLabel: String {
+        switch state {
+        case .loading:
+            return "불러오는 중"
+        case .success(let events, let summary):
+            let tasks = ScheduleDateTools.list(summary?["tasks"])
+            let alarms = ScheduleDateTools.list(summary?["alarms"])
+            return "\(events.count + tasks.count + alarms.count)개 연결됨"
+        case .error:
+            return "연결 확인"
+        case .idle:
+            return "대기"
+        }
+    }
+
+    private var headline: String {
+        switch state {
+        case .loading:
+            return "오늘 흐름을\n불러오고 있어."
+        case .success(let events, let summary):
+            let tasks = ScheduleDateTools.list(summary?["tasks"])
+            if events.isEmpty && tasks.isEmpty {
+                return "비어 있는 하루.\n필요한 것만 조용히 챙기면 돼."
+            }
+            if let first = events.first, let title = ScheduleDateTools.title(first) {
+                return "\(ScheduleDateTools.shortTime(first["start_at"] as? String) ?? "오늘") \(title)\n그리고 \(max(events.count + tasks.count - 1, 0))개가 더 있어."
+            }
+            return "일정 \(events.count)개,\n할 일 \(tasks.count)개가 이어져 있어."
+        case .error(let message):
+            return "서버 연결을 확인해줘.\n\(message)"
+        case .idle:
+            return "날짜를 고르면\nARIA가 흐름을 펼쳐줄게."
         }
     }
 }
 
 private struct MiniAgenda: View {
-    private let items: [(String, String, Bool)] = [
-        ("10:30", "엄마와 통화", false),
-        ("14:00", "집중 시간 · 디자인", false),
-        ("15:02", "치과 일정 이동 → 금요일", true),
-        ("19:46", "저녁 브리핑", false)
-    ]
+    let state: DayViewModel.DayState
+    let selectedDate: Date
 
     var body: some View {
         VStack(spacing: 0) {
-            ForEach(Array(items.enumerated()), id: \.offset) { index, item in
-                HStack(spacing: 16) {
-                    Text(item.0).font(AriaTheme.mono(11)).foregroundColor(AriaTheme.textDim).frame(width: 44, alignment: .leading)
-                    Circle().fill(item.2 ? AriaTheme.rose : AriaTheme.mint).frame(width: 6, height: 6)
-                    Text(item.1).font(.system(size: 14)).foregroundColor(AriaTheme.textPrimary)
-                    Spacer()
-                    Image(systemName: "chevron.right").font(.system(size: 12)).foregroundColor(AriaTheme.textDim)
+            switch state {
+            case .loading:
+                LoadingRow()
+            case .error(let message):
+                ErrorRow(message: message)
+            case .success(let events, let summary):
+                let rows = agendaRows(events: events, summary: summary)
+                if rows.isEmpty {
+                    EmptyState(icon: "moon", title: "기록된 일정이 없어요", subtitle: "이 날은 아직 조용해요.")
+                        .padding(.top, 24)
+                } else {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
+                        AgendaRow(item: item, showDivider: index < rows.count - 1)
+                    }
                 }
-                .padding(.vertical, 14)
-                .overlay(index < items.count - 1 ? Rectangle().fill(AriaTheme.hairline).frame(height: 1) : nil, alignment: .bottom)
+            case .idle:
+                EmptyState(icon: "calendar", title: "날짜를 선택해줘", subtitle: "월간 흐름에서 하루를 눌러보세요.")
+                    .padding(.top, 24)
             }
         }
     }
+
+    private func agendaRows(events: [[String: Any]], summary: [String: Any]?) -> [AgendaItem] {
+        var rows = events.map {
+            AgendaItem(
+                time: ScheduleDateTools.shortTime($0["start_at"] as? String) ?? "종일",
+                title: ScheduleDateTools.title($0) ?? "일정",
+                tint: AriaTheme.mint
+            )
+        }
+
+        if ScheduleDateTools.isSameDay(selectedDate, Date()) {
+            rows += ScheduleDateTools.list(summary?["tasks"]).prefix(4).map {
+                AgendaItem(time: "할 일", title: ScheduleDateTools.title($0) ?? "미완료 항목", tint: AriaTheme.gold)
+            }
+            rows += ScheduleDateTools.list(summary?["alarms"]).prefix(3).map {
+                AgendaItem(time: ScheduleDateTools.shortTime($0["trigger_at"] as? String) ?? "알림", title: ScheduleDateTools.title($0) ?? "알림", tint: AriaTheme.rose)
+            }
+        }
+
+        return rows.prefix(10).map { $0 }
+    }
+}
+
+private struct AgendaRow: View {
+    let item: AgendaItem
+    let showDivider: Bool
+
+    var body: some View {
+        HStack(spacing: 16) {
+            Text(item.time)
+                .font(AriaTheme.mono(11))
+                .foregroundColor(AriaTheme.textDim)
+                .frame(width: 44, alignment: .leading)
+            Circle()
+                .fill(item.tint)
+                .frame(width: 6, height: 6)
+            Text(item.title)
+                .font(.system(size: 14))
+                .foregroundColor(AriaTheme.textPrimary)
+                .lineLimit(2)
+            Spacer()
+            Image(systemName: "chevron.right")
+                .font(.system(size: 12))
+                .foregroundColor(AriaTheme.textDim)
+        }
+        .padding(.vertical, 14)
+        .overlay(showDivider ? Rectangle().fill(AriaTheme.hairline).frame(height: 1) : nil, alignment: .bottom)
+    }
+}
+
+private struct AgendaItem: Identifiable {
+    let id = UUID()
+    let time: String
+    let title: String
+    let tint: Color
 }
 
 struct EmptyState: View {
@@ -220,5 +342,87 @@ struct ErrorRow: View {
 
     var body: some View {
         Text(message).font(AriaTheme.body()).foregroundColor(AriaTheme.urgent.opacity(0.8)).padding(.top, 24)
+    }
+}
+
+private enum ScheduleDateTools {
+    static let calendar = Calendar.current
+
+    static func startOfMonth(_ date: Date) -> Date {
+        let comps = calendar.dateComponents([.year, .month], from: date)
+        return calendar.date(from: comps) ?? date
+    }
+
+    static func addMonths(_ date: Date, _ value: Int) -> Date {
+        calendar.date(byAdding: .month, value: value, to: date) ?? date
+    }
+
+    static func year(_ date: Date) -> Int {
+        calendar.component(.year, from: date)
+    }
+
+    static func month(_ date: Date) -> Int {
+        calendar.component(.month, from: date)
+    }
+
+    static func cells(for month: Date) -> [CalendarCell] {
+        let first = startOfMonth(month)
+        let weekday = calendar.component(.weekday, from: first) - 1
+        let days = calendar.range(of: .day, in: .month, for: first)?.count ?? 30
+        let total = Int(ceil(Double(weekday + days) / 7.0)) * 7
+
+        return (0..<total).compactMap { offset in
+            guard let date = calendar.date(byAdding: .day, value: offset - weekday, to: first) else { return nil }
+            let inMonth = calendar.component(.month, from: date) == calendar.component(.month, from: first)
+            let day = calendar.component(.day, from: date)
+            let key = isoDate(date)
+            return CalendarCell(id: key, key: key, day: day, date: date, inMonth: inMonth)
+        }
+    }
+
+    static func isSameDay(_ lhs: Date, _ rhs: Date) -> Bool {
+        calendar.isDate(lhs, inSameDayAs: rhs)
+    }
+
+    static func monthTitle(_ date: Date) -> String {
+        "\(month(date))월"
+    }
+
+    static func yearTitle(_ date: Date) -> String {
+        "\(year(date))"
+    }
+
+    static func dayCaption(_ date: Date) -> String {
+        let weekday = DateFormatter()
+        weekday.locale = Locale(identifier: "ko_KR")
+        weekday.dateFormat = "EEEE"
+        let today = calendar.isDateInToday(date) ? " · 오늘" : ""
+        return "\(weekday.string(from: date))\(today)"
+    }
+
+    static func isoDate(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: date)
+    }
+
+    static func shortTime(_ iso: String?) -> String? {
+        guard let iso, iso.count >= 16 else { return nil }
+        let start = iso.index(iso.startIndex, offsetBy: 11)
+        let end = iso.index(start, offsetBy: 5, limitedBy: iso.endIndex) ?? iso.endIndex
+        return String(iso[start..<end])
+    }
+
+    static func title(_ item: [String: Any]) -> String? {
+        for key in ["title", "label", "name", "text"] {
+            if let value = item[key] as? String, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return value
+            }
+        }
+        return nil
+    }
+
+    static func list(_ value: Any?) -> [[String: Any]] {
+        value as? [[String: Any]] ?? []
     }
 }

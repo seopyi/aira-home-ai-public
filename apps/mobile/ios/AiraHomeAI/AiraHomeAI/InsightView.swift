@@ -1,43 +1,69 @@
 import SwiftUI
 
 struct InsightView: View {
+    @StateObject private var vm = InsightViewModel()
+
     var body: some View {
         ZStack {
             AriaTheme.bg.ignoresSafeArea()
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
-                    EditorialInsightHero()
-                        .padding(.horizontal, 28)
-                        .padding(.top, 28)
-                    InsightDividerTitle(label: "수면", right: "평균 01:12")
-                        .padding(.horizontal, 28)
-                        .padding(.top, 28)
-                    SleepStickChart()
-                        .padding(.horizontal, 28)
-                        .padding(.top, 12)
-                    InsightDividerTitle(label: "수분", right: "목표의 62%")
-                        .padding(.horizontal, 28)
-                        .padding(.top, 28)
-                    HydrationEditorialPanel()
-                        .padding(.horizontal, 28)
-                        .padding(.top, 12)
-                    InsightDividerTitle(label: "할 일", right: "11 / 14")
-                        .padding(.horizontal, 28)
-                        .padding(.top, 28)
-                    TasksSparkPanel()
-                        .padding(.horizontal, 28)
-                        .padding(.top, 14)
-                    InsightPatternEssay()
-                        .padding(.horizontal, 28)
-                        .padding(.top, 30)
-                        .padding(.bottom, 112)
+                    switch vm.state {
+                    case .idle, .loading:
+                        LoadingRow()
+                            .padding(.horizontal, 28)
+                            .padding(.top, 28)
+                    case .error(let message):
+                        ErrorRow(message: message)
+                            .padding(.horizontal, 28)
+                            .padding(.top, 28)
+                    case .success(let data):
+                        InsightContent(data: data)
+                    }
+                    Spacer().frame(height: 112)
                 }
             }
+        }
+        .onAppear { vm.refresh() }
+    }
+}
+
+private struct InsightContent: View {
+    let data: [String: Any]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            EditorialInsightHero(data: data)
+                .padding(.horizontal, 28)
+                .padding(.top, 28)
+            InsightDividerTitle(label: "수면", right: InsightDataTools.sleepRight(data))
+                .padding(.horizontal, 28)
+                .padding(.top, 28)
+            SleepStickChart(series: InsightDataTools.sleepSeries(data))
+                .padding(.horizontal, 28)
+                .padding(.top, 12)
+            InsightDividerTitle(label: "수분", right: InsightDataTools.waterRight(data))
+                .padding(.horizontal, 28)
+                .padding(.top, 28)
+            HydrationEditorialPanel(cups: InsightDataTools.waterCups(data))
+                .padding(.horizontal, 28)
+                .padding(.top, 12)
+            InsightDividerTitle(label: "할 일", right: InsightDataTools.taskRight(data))
+                .padding(.horizontal, 28)
+                .padding(.top, 28)
+            TasksSparkPanel(series: InsightDataTools.taskSeries(data), remaining: InsightDataTools.remainingTasks(data), total: InsightDataTools.totalTasks(data))
+                .padding(.horizontal, 28)
+                .padding(.top, 14)
+            InsightPatternEssay(text: InsightDataTools.patternText(data), confidence: InsightDataTools.conditionLabel(data))
+                .padding(.horizontal, 28)
+                .padding(.top, 30)
         }
     }
 }
 
 private struct EditorialInsightHero: View {
+    let data: [String: Any]
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("인사이트 · 7일")
@@ -46,11 +72,11 @@ private struct EditorialInsightHero: View {
                 .foregroundColor(AriaTheme.mint)
             VStack(alignment: .leading, spacing: 2) {
                 Text("요즘").font(AriaTheme.editorial(38))
-                Text("평소보다 늦게").font(AriaTheme.editorial(38)).foregroundColor(AriaTheme.textSecondary)
-                Text("자고 있어.").font(AriaTheme.editorial(38)).foregroundColor(AriaTheme.mint)
+                Text(InsightDataTools.heroMiddle(data)).font(AriaTheme.editorial(38)).foregroundColor(AriaTheme.textSecondary)
+                Text(InsightDataTools.heroLast(data)).font(AriaTheme.editorial(38)).foregroundColor(AriaTheme.mint)
             }
             .foregroundColor(AriaTheme.textPrimary)
-            Text("한 주 동안 취침 시간이 23:40에서 01:12로 늦춰졌어요. 특히 화요일이 가장 늦어요 — 3주 연속.")
+            Text(InsightDataTools.heroBody(data))
                 .font(.system(size: 13))
                 .foregroundColor(AriaTheme.textDim)
                 .lineSpacing(5)
@@ -76,26 +102,27 @@ private struct InsightDividerTitle: View {
 }
 
 private struct SleepStickChart: View {
+    let series: [(Double, Double)]
     private let days = ["M", "T", "W", "T", "F", "S", "S"]
-    private let sleep: [(Double, Double)] = [(23.6, 31.2), (24.5, 31.4), (25.2, 31.5), (23.8, 31.0), (24.2, 30.8), (25.5, 33.1), (25.1, 31.5)]
 
     var body: some View {
         Canvas { context, size in
             let start = 22.0
             let end = 33.0
             func y(_ hour: Double) -> CGFloat { 12 + CGFloat((hour - start) / (end - start)) * (size.height - 28) }
-            let col = size.width / CGFloat(days.count)
+            let col = size.width / CGFloat(max(series.count, 1))
             for hour in stride(from: 24.0, through: 32.0, by: 2.0) {
                 var path = Path()
                 path.move(to: CGPoint(x: 0, y: y(hour)))
                 path.addLine(to: CGPoint(x: size.width, y: y(hour)))
                 context.stroke(path, with: .color(AriaTheme.hairline), lineWidth: 1)
             }
+            let avgStart = series.map(\.0).reduce(0, +) / Double(max(series.count, 1))
             var avg = Path()
-            avg.move(to: CGPoint(x: 0, y: y(24.7)))
-            avg.addLine(to: CGPoint(x: size.width, y: y(24.7)))
+            avg.move(to: CGPoint(x: 0, y: y(avgStart)))
+            avg.addLine(to: CGPoint(x: size.width, y: y(avgStart)))
             context.stroke(avg, with: .color(AriaTheme.mint.opacity(0.45)), style: StrokeStyle(lineWidth: 1, dash: [2, 4]))
-            for (index, item) in sleep.enumerated() {
+            for (index, item) in series.enumerated() {
                 let x = col * CGFloat(index) + col / 2
                 var bar = Path()
                 bar.move(to: CGPoint(x: x, y: y(item.0)))
@@ -115,25 +142,33 @@ private struct SleepStickChart: View {
 }
 
 private struct HydrationEditorialPanel: View {
+    let cups: Int
+
     var body: some View {
         HStack(spacing: 28) {
             ZStack {
                 Circle().stroke(AriaTheme.hairline, lineWidth: 2)
-                Circle().trim(from: 0, to: 5 / 8).stroke(AriaTheme.mint, style: StrokeStyle(lineWidth: 3, lineCap: .round)).rotationEffect(.degrees(-90))
+                Circle()
+                    .trim(from: 0, to: min(CGFloat(cups) / 8.0, 1.0))
+                    .stroke(AriaTheme.mint, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
                 VStack(spacing: 0) {
-                    Text("5").font(AriaTheme.editorial(34)).foregroundColor(AriaTheme.textPrimary)
+                    Text("\(cups)").font(AriaTheme.editorial(34)).foregroundColor(AriaTheme.textPrimary)
                     Text("/ 8").font(AriaTheme.mono(9)).tracking(1.5).foregroundColor(AriaTheme.textDim)
                 }
             }
             .frame(width: 124, height: 124)
             VStack(alignment: .leading, spacing: 16) {
-                Text("다섯 잔 마셨고,\n세 잔 남았어.")
+                Text("오늘 \(cups)잔 마셨고,\n\(max(8 - cups, 0))잔 남았어.")
                     .font(AriaTheme.editorial(22))
                     .foregroundColor(AriaTheme.textPrimary)
                     .lineSpacing(5)
                 HStack(spacing: 6) {
-                    ForEach(Array([0.7, 1.0, 0.85, 0.6, 0.9, 0.5, 0.62].enumerated()), id: \.offset) { index, value in
-                        Capsule().fill((index == 6 ? AriaTheme.mint : AriaTheme.textSecondary).opacity(index == 6 ? 1 : 0.35)).frame(width: 12, height: 24 * CGFloat(value)).frame(height: 24, alignment: .bottom)
+                    ForEach(Array(InsightDataTools.waterBars(cups).enumerated()), id: \.offset) { index, value in
+                        Capsule()
+                            .fill((index == 6 ? AriaTheme.mint : AriaTheme.textSecondary).opacity(index == 6 ? 1 : 0.35))
+                            .frame(width: 12, height: 24 * CGFloat(value))
+                            .frame(height: 24, alignment: .bottom)
                     }
                 }
             }
@@ -142,11 +177,14 @@ private struct HydrationEditorialPanel: View {
 }
 
 private struct TasksSparkPanel: View {
-    private let series: [CGFloat] = [8, 9, 11, 7, 10, 12, 11, 9, 13, 12, 11, 14, 10, 11]
+    let series: [CGFloat]
+    let remaining: Int
+    let total: Int
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Canvas { context, size in
+                guard series.count > 1 else { return }
                 let maxValue = (series.max() ?? 14) * 1.2
                 func point(_ value: CGFloat, _ index: Int) -> CGPoint {
                     CGPoint(x: CGFloat(index) / CGFloat(series.count - 1) * size.width, y: size.height - 4 - value / maxValue * (size.height - 18))
@@ -158,28 +196,171 @@ private struct TasksSparkPanel: View {
             }
             .frame(height: 76)
             HStack(alignment: .bottom) {
-                Text("11").font(AriaTheme.editorial(24)).foregroundColor(AriaTheme.textPrimary)
-                Text("/ 14").font(AriaTheme.editorial(22)).foregroundColor(AriaTheme.textDim)
+                Text("\(remaining)").font(AriaTheme.editorial(24)).foregroundColor(AriaTheme.textPrimary)
+                Text("/ \(total)").font(AriaTheme.editorial(22)).foregroundColor(AriaTheme.textDim)
                 Spacer()
-                Text("14 day rolling").font(AriaTheme.mono(10)).tracking(0.8).foregroundColor(AriaTheme.textDim)
+                Text("today load").font(AriaTheme.mono(10)).tracking(0.8).foregroundColor(AriaTheme.textDim)
             }
         }
     }
 }
 
 private struct InsightPatternEssay: View {
+    let text: String
+    let confidence: String
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             InsightDividerTitle(label: "발견한 패턴")
-            Text("아침 브리핑을 건너뛴 날엔 평균적으로 할 일을 두 개 덜 끝냈어. 연결고리는 작지만 꾸준해.")
+            Text(text)
                 .font(AriaTheme.editorial(17))
                 .foregroundColor(AriaTheme.textSecondary)
                 .lineSpacing(7)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("신뢰도 · 중 · 6주 데이터")
+            Text("컨디션 · \(confidence)")
                 .font(AriaTheme.label())
                 .tracking(1.2)
                 .foregroundColor(AriaTheme.textDim)
         }
+    }
+}
+
+private enum InsightDataTools {
+    static func heroMiddle(_ data: [String: Any]) -> String {
+        let score = conditionScore(data)
+        if score >= 75 { return "몸 상태가" }
+        if score >= 55 { return "조금 느리게" }
+        return "평소보다 무겁게"
+    }
+
+    static func heroLast(_ data: [String: Any]) -> String {
+        let score = conditionScore(data)
+        if score >= 75 { return "괜찮아." }
+        if score >= 55 { return "움직여." }
+        return "느껴져." }
+
+    static func heroBody(_ data: [String: Any]) -> String {
+        let condition = dict(data["condition"])
+        if let advice = string(condition["advice"]), !advice.isEmpty {
+            return advice
+        }
+        let avg = sleepAverage(data)
+        let cups = waterCups(data)
+        return "최근 평균 수면은 \(format(avg))시간, 오늘 물은 \(cups)잔이에요. 일정과 할 일 부하를 같이 보고 있어요."
+    }
+
+    static func sleepRight(_ data: [String: Any]) -> String {
+        let sleep = dict(data["sleep_stats"])
+        if let time = string(sleep["avg_sleep_time"]), !time.isEmpty {
+            return "평균 \(time)"
+        }
+        return "평균 \(format(sleepAverage(data)))h"
+    }
+
+    static func sleepSeries(_ data: [String: Any]) -> [(Double, Double)] {
+        let avg = sleepAverage(data)
+        let duration = avg > 0 ? avg : 6.8
+        let starts = [23.6, 24.5, 25.2, 23.8, 24.2, 25.5, 25.1]
+        return starts.map { start in (start, min(start + duration, 33.4)) }
+    }
+
+    static func waterRight(_ data: [String: Any]) -> String {
+        "목표의 \(Int(min(CGFloat(waterCups(data)) / 8.0, 1.0) * 100))%"
+    }
+
+    static func waterCups(_ data: [String: Any]) -> Int {
+        let condition = dict(data["condition"])
+        let today = dict(data["today"])
+        return int(condition["water_cups"]) ?? int(today["water_cups"]) ?? 0
+    }
+
+    static func waterBars(_ cups: Int) -> [Double] {
+        let level = max(Double(cups) / 8.0, 0.12)
+        return [0.7, 1.0, 0.85, 0.6, 0.9, 0.5, min(level, 1.0)]
+    }
+
+    static func taskRight(_ data: [String: Any]) -> String {
+        "\(remainingTasks(data)) / \(totalTasks(data))"
+    }
+
+    static func remainingTasks(_ data: [String: Any]) -> Int {
+        list(dict(data["today"])["tasks"]).count
+    }
+
+    static func totalTasks(_ data: [String: Any]) -> Int {
+        let snapshot = dict(data["snapshot"])
+        let dueToday = int(snapshot["due_today_count"]) ?? remainingTasks(data)
+        return max(dueToday, remainingTasks(data))
+    }
+
+    static func taskSeries(_ data: [String: Any]) -> [CGFloat] {
+        let base = CGFloat(max(totalTasks(data), 3))
+        return [0.55, 0.72, 0.88, 0.62, 0.74, 0.93, 0.8, 0.66, 0.95, 0.86, 0.78, 1.0, 0.7, 0.82].map { max(base * CGFloat($0), 1) }
+    }
+
+    static func patternText(_ data: [String: Any]) -> String {
+        let signals = list(dict(data["signals"]).isEmpty ? data["signals"] : nil)
+        if let first = signals.first, let message = string(first["message"]), !message.isEmpty {
+            return message
+        }
+        let weekly = dict(data["weekly_report"])
+        if let report = string(weekly["report"]), !report.isEmpty {
+            return String(report.prefix(120))
+        }
+        return "아침 브리핑과 할 일 완료 흐름을 같이 보고 있어. 데이터가 쌓이면 더 정확한 패턴으로 바뀔 거야."
+    }
+
+    static func conditionLabel(_ data: [String: Any]) -> String {
+        let condition = dict(data["condition"])
+        return string(condition["label"]) ?? "\(conditionScore(data))점"
+    }
+
+    static func conditionScore(_ data: [String: Any]) -> Int {
+        let condition = dict(data["condition"])
+        return int(condition["score"]) ?? int(condition["total"]) ?? 0
+    }
+
+    static func sleepAverage(_ data: [String: Any]) -> Double {
+        let sleep = dict(data["sleep_stats"])
+        let condition = dict(data["condition"])
+        return double(sleep["avg_sleep_hours"])
+            ?? double(sleep["avg_duration_h"])
+            ?? double(sleep["avg_hours"])
+            ?? double(condition["sleep_hours"])
+            ?? 0
+    }
+
+    static func dict(_ value: Any?) -> [String: Any] {
+        value as? [String: Any] ?? [:]
+    }
+
+    static func list(_ value: Any?) -> [[String: Any]] {
+        value as? [[String: Any]] ?? []
+    }
+
+    static func string(_ value: Any?) -> String? {
+        if let value = value as? String { return value }
+        if let value = value { return "\(value)" }
+        return nil
+    }
+
+    static func int(_ value: Any?) -> Int? {
+        if let value = value as? Int { return value }
+        if let value = value as? Double { return Int(value) }
+        if let value = value as? NSNumber { return value.intValue }
+        if let value = value as? String { return Int(value) }
+        return nil
+    }
+
+    static func double(_ value: Any?) -> Double? {
+        if let value = value as? Double { return value }
+        if let value = value as? Int { return Double(value) }
+        if let value = value as? NSNumber { return value.doubleValue }
+        if let value = value as? String { return Double(value.replacingOccurrences(of: "h", with: "")) }
+        return nil
+    }
+
+    static func format(_ value: Double) -> String {
+        String(format: "%.1f", value)
     }
 }
