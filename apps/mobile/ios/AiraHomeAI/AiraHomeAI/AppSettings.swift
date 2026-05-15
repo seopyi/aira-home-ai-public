@@ -42,4 +42,9 @@ class AppSettings: ObservableObject {
         if !s.hasSuffix("/") { s += "/" }
         return s
     }
+
+    static func isLocalhost(_ raw: String) -> Bool {
+        guard let host = URL(string: normalize(raw))?.host?.lowercased() else { return false }
+        return host == "localhost" || host == "127.0.0.1" || host == "::1"
+    }
 }

@@ -27,6 +27,10 @@ struct SettingsView: View {
                             onTest: testConnection
                         )
 
+                        if shouldWarnAboutLocalhost {
+                            DeviceWarningCard()
+                        }
+
                         SettingsGroup {
                             SettingsInfoRow(icon: "mic", tint: AriaTheme.mint, label: "웨이크워드", value: "ARIA")
                             SettingsInfoRow(icon: "waveform", tint: AriaTheme.purple, label: "노이즈 필터", value: "중간")
@@ -122,7 +126,7 @@ struct SettingsView: View {
                         }
                         .padding(.top, 4)
 
-                        Text("같은 Wi-Fi에서는 Mac mini IP를, 시뮬레이터에서는 localhost를 사용하세요.")
+                        Text("실제 iPhone에서는 localhost가 아니라 Mac mini의 Wi-Fi IP를 사용하세요. 예: http://192.168.0.10:8000/")
                             .font(AriaTheme.caption())
                             .foregroundColor(AriaTheme.textDim)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -148,6 +152,10 @@ struct SettingsView: View {
 
     private func testConnection() {
         let url = AppSettings.normalize(urlInput)
+        if isPhysicalDevice && AppSettings.isLocalhost(url) {
+            statusMessage = "실기기에서는 localhost 대신 Mac mini IP를 입력해야 해요."
+            return
+        }
         isTesting = true
         Task {
             defer { isTesting = false }
@@ -164,6 +172,45 @@ struct SettingsView: View {
         settings.updateServerUrl(urlInput)
         statusMessage = "저장 완료: \(settings.serverUrl)"
     }
+
+    private var shouldWarnAboutLocalhost: Bool {
+        isPhysicalDevice && AppSettings.isLocalhost(urlInput.isEmpty ? settings.serverUrl : urlInput)
+    }
+
+    private var isPhysicalDevice: Bool {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        return true
+        #endif
+    }
+}
+
+private struct DeviceWarningCard: View {
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(AriaTheme.amber)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("iPhone에서는 localhost로 서버에 연결할 수 없어요.")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(AriaTheme.textPrimary)
+                Text("Mac mini와 같은 Wi-Fi에 연결한 뒤 Mac mini IP 주소를 서버 주소에 넣어주세요.")
+                    .font(AriaTheme.caption())
+                    .foregroundColor(AriaTheme.textDim)
+                    .lineSpacing(3)
+            }
+            Spacer()
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(AriaTheme.amber.opacity(0.07))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(AriaTheme.amber.opacity(0.16), lineWidth: 1))
+        )
+    }
 }
 
 private struct ServerStatusCard: View {
@@ -173,7 +220,7 @@ private struct ServerStatusCard: View {
     let onTest: () -> Void
 
     var connected: Bool {
-        statusMessage.contains("성공") || (statusMessage.isEmpty && !serverUrl.isEmpty)
+        statusMessage.contains("성공")
     }
 
     var body: some View {

@@ -17,7 +17,7 @@ struct AiraHomeAIApp: App {
     }
 }
 
-// MARK: - AppDelegate (푸시 알림 + FCM)
+// MARK: - AppDelegate
 
 #if os(iOS)
 class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
@@ -27,30 +27,16 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
-
-        // 알림 권한 요청
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
-            guard granted else { return }
-            DispatchQueue.main.async {
-                UIApplication.shared.registerForRemoteNotifications()
-            }
-        }
-
-        // Firebase 사용 시 아래 주석 해제 (FirebaseApp.configure())
-        // FirebaseApp.configure()
-
         return true
     }
 
-    // APNs 토큰 수신 → 서버에 등록
+    // Enable this after adding the Push Notifications capability with a paid
+    // Apple Developer account. Personal Team builds cannot use APNs reliably.
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
         let tokenStr = deviceToken.map { String(format: "%02x", $0) }.joined()
         Task {
             try? await AriaAPI(baseUrl: AppSettings.shared.serverUrl).registerFCMToken(tokenStr)
         }
-
-        // Firebase 사용 시 아래 주석 해제
-        // Messaging.messaging().apnsToken = deviceToken
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
