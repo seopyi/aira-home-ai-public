@@ -42,6 +42,7 @@ from route_calculator import calculate_departure_time, get_route_times, parse_tr
 from time_utils import now_iso, now_local  # noqa: E402
 from wake_planner import generate_wake_message, recommend_wake_time  # noqa: E402
 from weather_client import get_weather_report  # noqa: E402
+from stt_corrections import correct_stt_text  # noqa: E402
 from db.calendar import (  # noqa: E402
     add_alarm, add_event, add_task, complete_task,
     delete_event, delete_task, list_alarms, list_events, list_tasks, update_event,
@@ -1385,6 +1386,147 @@ def _dispatch_nlp_intent(
     return "", False
 
 
+def _handle_music_play(text: str, user_id: str) -> tuple[str, bool]:
+    query = re.sub(
+        r"(틀어줘|틀어|재생해줘|재생해|켜줘|켜|플레이해줘|노래\s*틀어|음악\s*틀어)",
+        "", text,
+    ).strip(" ,.?")
+    query = re.sub(r"\s+", " ", query).strip()
+    if not query:
+        return "어떤 노래를 틀까요?", False
+    try:
+        from music_player import play
+        ok, msg = play(query)
+        return msg, ok
+    except Exception as e:
+        return f"음악 재생 중 오류가 생겼어요: {e}", False
+
+
+def _handle_music_pause(_: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from music_player import pause
+        _, msg = pause()
+        return msg, False
+    except Exception:
+        return "일시정지 중 오류가 생겼어요.", False
+
+
+def _handle_music_resume(_: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from music_player import resume
+        _, msg = resume()
+        return msg, False
+    except Exception:
+        return "재생 재개 중 오류가 생겼어요.", False
+
+
+def _handle_music_stop(_: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from music_player import stop
+        _, msg = stop()
+        return msg, False
+    except Exception:
+        return "음악 종료 중 오류가 생겼어요.", False
+
+
+def _handle_volume(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from music_player import volume_up, volume_down, volume as set_volume
+        if "올려" in text or "높여" in text or "크게" in text:
+            m = re.search(r"(\d+)", text)
+            step = int(m.group(1)) if m else 10
+            _, msg = volume_up(step)
+        elif "내려" in text or "낮춰" in text or "작게" in text:
+            m = re.search(r"(\d+)", text)
+            step = int(m.group(1)) if m else 10
+            _, msg = volume_down(step)
+        else:
+            m = re.search(r"(\d+)", text)
+            level = int(m.group(1)) if m else 50
+            _, msg = set_volume(level)
+        return msg, False
+    except Exception:
+        return "볼륨 조절 중 오류가 생겼어요.", False
+
+
+def _extract_routine_time(text: str) -> str | None:
+    """루틴 명령에서 'HH:MM' 형식 시간 추출."""
+    from .nlp.date_parser import parse_datetime
+    dt = parse_datetime(text, now=now_local())
+    if dt:
+        return dt.strftime("%H:%M")
+    return None
+
+
+def _extract_routine_title(text: str) -> str:
+    """루틴 명령에서 활동 제목 추출."""
+    result = text
+    for pattern in [
+        r"\d{1,2}\s*시\s*(\d{1,2}\s*분)?",
+        r"오전|오후|아침|저녁|점심|새벽|밤",
+        r"매일|평일|주말|루틴|일정",
+        r"추가해줘|넣어줘|등록해줘|기억해줘|저장해줘|설정해줘|알려줘|보여줘|보여|알려|확인|지워줘|삭제해줘",
+        r"에\s*$|을\s*$|를\s*$",
+    ]:
+        result = re.sub(pattern, " ", result)
+    result = re.sub(r"\s+", " ", result).strip(" ,.?")
+    return result or "루틴"
+
+
+def _handle_routine_add(text: str, user_id: str) -> tuple[str, bool]:
+    time_str = _extract_routine_time(text)
+    if not time_str:
+        return "몇 시 루틴으로 넣을까요? 예) '매일 9시에 운동 루틴 넣어줘'", False
+
+    title = _extract_routine_title(text)
+
+    days = "all"
+    if "평일" in text:
+        days = "0,1,2,3,4"
+    elif "주말" in text:
+        days = "5,6"
+
+    try:
+        from db.routines import add_routine
+        add_routine(user_id=user_id, title=title, scheduled_time=time_str, days_of_week=days)
+    except Exception as e:
+        return f"루틴 저장 중 오류가 생겼어요: {e}", False
+
+    days_label = {"all": "매일", "0,1,2,3,4": "평일마다", "5,6": "주말마다"}.get(days, "매일")
+    return f"'{title}' 루틴을 {days_label} {time_str}에 추가했어요. 그 시간이 되면 제가 먼저 알려드릴게요! 💪", True
+
+
+def _handle_routine_query(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from db.routines import list_routines
+        routines = list_routines(user_id)
+    except Exception:
+        return "루틴 목록을 불러오지 못했어요.", False
+
+    if not routines:
+        return "아직 등록된 루틴이 없어요. '매일 9시에 운동 루틴 넣어줘'처럼 말하면 추가할게요.", False
+
+    days_label = {"all": "매일", "0,1,2,3,4": "평일", "5,6": "주말"}
+    lines = []
+    for r in routines:
+        d = days_label.get(r.get("days_of_week", "all"), "매일")
+        lines.append(f"• {r['scheduled_time']} {r['title']} ({d})")
+    return f"등록된 루틴 {len(routines)}개:\n" + "\n".join(lines), False
+
+
+def _handle_routine_delete(text: str, user_id: str) -> tuple[str, bool]:
+    title = _extract_routine_title(text)
+    try:
+        from db.routines import delete_routine_by_title
+        count = delete_routine_by_title(user_id=user_id, title_hint=title)
+    except Exception:
+        return "루틴 삭제 중 오류가 생겼어요.", False
+
+    if count == 0:
+        return f"'{title}'와 맞는 루틴을 찾지 못했어요. '루틴 보여줘'로 목록 확인해봐요.", False
+    return f"'{title}' 루틴을 삭제했어요.", True
+
+
 def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] | None]:
     diagnostics_keywords = (
         "서버 진단",
@@ -1400,6 +1542,14 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         return "server_diagnostics", _handle_server_diagnostics(text, user_id)
 
     rules: list[tuple[str, str, Any, tuple[str, ...]]] = [
+        ("music_play",   r".+(틀어줘|틀어|재생해줘|켜줘|플레이해줘)$|노래\s*(틀어|켜|재생)|음악\s*(틀어|켜|재생)", _handle_music_play, ()),
+        ("music_pause",  r"(음악|노래).*(멈춰|일시정지|pause)|멈춰줘$|잠깐\s*멈춰", _handle_music_pause, ()),
+        ("music_resume", r"(음악|노래).*(다시|계속|resume)|다시\s*(틀어|재생)", _handle_music_resume, ()),
+        ("music_stop",   r"(음악|노래).*(꺼|종료|stop|그만)|음악\s*꺼줘", _handle_music_stop, ()),
+        ("volume",       r"볼륨.*(올려|내려|높여|낮춰|크게|작게|\d+)|소리.*(올려|내려|키워|줄여|크게|작게)", _handle_volume, ()),
+        ("routine_add",    r"(매일|평일|주말)?.*(루틴|습관).*(추가|넣어|등록|기억|저장)|.*(시|시간).*루틴.*(넣어|추가|등록)", _handle_routine_add, ()),
+        ("routine_query",  r"루틴.*(뭐|목록|보여|알려|확인|있어)|내\s*루틴|등록된\s*루틴", _handle_routine_query, ()),
+        ("routine_delete", r"루틴.*(지워|삭제|없애|빼줘)|.*(루틴)\s*(취소|삭제|지워)", _handle_routine_delete, ()),
         ("server_runtime_status", r"(서버|시스템|런타임).*(상태|헬스|health)|알람\s*워커.*상태|watchdog.*상태", _handle_server_runtime_status, ()),
         ("server_diagnostics", r"서버\s*진단|시스템\s*진단|서버\s*점검|시스템\s*점검|맥\s*미니\s*진단|맥\s*미니\s*점검|전체\s*상태|종합\s*진단", _handle_server_diagnostics, ()), 
         ("backup_now", r"(지금|수동|바로)?\s*백업.*(해줘|실행|만들|저장)|백업\s*(돌려|해)", _handle_backup_now, ()),
@@ -1439,7 +1589,7 @@ def respond_to_user_text(
     session_id: str | None = None,
     _no_split: bool = False,
 ) -> dict[str, Any]:
-    text = (user_text or "").strip()
+    text = correct_stt_text((user_text or "").strip())
     if not text:
         return {
             "handled": False,
@@ -1749,5 +1899,4 @@ def stream_assistant_response(
             save_qa(text, clean_answer)
         except Exception:
             pass
-
 

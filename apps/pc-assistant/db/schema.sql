@@ -181,6 +181,21 @@ CREATE TABLE IF NOT EXISTS routine_patterns (
     FOREIGN KEY (user_id) REFERENCES users(id)
 );
 
+-- 사용자 정의 일일 루틴 (시간대별 할 일 + 자동 격려 브리핑)
+CREATE TABLE IF NOT EXISTS daily_routines (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    title TEXT NOT NULL,             -- "운동", "공부", "영어 공부"
+    scheduled_time TEXT NOT NULL,    -- "HH:MM" 형식
+    days_of_week TEXT DEFAULT 'all', -- 'all' | '0,1,2,3,4' (평일) | '5,6' (주말) | '0,2,4' 등
+    enabled INTEGER DEFAULT 1,
+    last_triggered TEXT,             -- 마지막 트리거 ISO timestamp (중복 방지)
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_routines_user ON daily_routines(user_id, scheduled_time);
+
 -- 대화 기록 (세션 간 GPT 히스토리 영속화)
 CREATE TABLE IF NOT EXISTS chat_history (
     id TEXT PRIMARY KEY,

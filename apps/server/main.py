@@ -32,6 +32,8 @@ from weather_client import get_weather_report  # noqa: E402
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     start_runtime_services()
+    from .routine_scheduler import start as start_routine_scheduler
+    start_routine_scheduler()
     yield
 
 
@@ -362,3 +364,49 @@ def server_capture(payload: dict[str, object] = Body(...)) -> dict[str, object]:
         "confidence": nlp.confidence,
         "parsed": nlp.to_dict(),
     }
+
+
+# ── 루틴 API ────────────────────────────────────────────────────────────────
+
+@app.get("/server/routines")
+def get_routines(user_id: str = "default") -> list[dict[str, object]]:
+    try:
+        from db.routines import list_routines
+        return list_routines(user_id)
+    except Exception:
+        return []
+
+
+@app.post("/server/routines")
+def add_routine(payload: dict[str, object] = Body(...)) -> dict[str, object]:
+    user_id = str(payload.get("user_id") or "default")
+    title = str(payload.get("title") or "").strip()
+    scheduled_time = str(payload.get("scheduled_time") or "").strip()
+    days_of_week = str(payload.get("days_of_week") or "all")
+    if not title or not scheduled_time:
+        return {"ok": False, "reason": "title and scheduled_time required"}
+    try:
+        from db.routines import add_routine as _add
+        rid = _add(user_id=user_id, title=title, scheduled_time=scheduled_time, days_of_week=days_of_week)
+        return {"ok": True, "id": rid}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.delete("/server/routines/{routine_id}")
+def delete_routine(routine_id: str) -> dict[str, object]:
+    try:
+        from db.connection import get_conn
+        conn = get_conn()
+        cur = conn.execute("DELETE FROM daily_routines WHERE id = ?", (routine_id,))
+        conn.commit()
+        conn.close()
+        return {"ok": cur.rowcount > 0}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.get("/server/routines/scheduler/status")
+def routine_scheduler_status() -> dict[str, object]:
+    from .routine_scheduler import is_alive
+    return {"alive": is_alive(), "checked_at": now_iso()}
