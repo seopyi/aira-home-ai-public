@@ -40,6 +40,8 @@ from openai import OpenAI
 from time_utils import now_local
 
 from audio_input import VAD_COMPATIBLE_SAMPLE_RATES, choose_input_stream_config, resample_audio
+from audio_enhancement import audio_quality_stats, enhance_for_stt
+from stt_corrections import correct_stt_text_with_flag
 from config import (
     CHANNELS,
     COMMAND_END_SILENCE_SEC,
@@ -173,41 +175,11 @@ def _acknowledge_wake() -> None:
     )
 
 
-def _prepare_audio_for_stt(audio_data: np.ndarray) -> np.ndarray:
+def _prepare_audio_for_stt(audio_data: np.ndarray, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
     """Lightweight cleanup so STT is more tolerant of weak or noisy input."""
     if audio_data is None:
         return audio_data
-
-    arr = np.asarray(audio_data, dtype=np.float32)
-    if arr.ndim > 1:
-        arr = arr.mean(axis=1)
-
-    if arr.size == 0:
-        return arr
-
-    # Remove DC offset.
-    arr = arr - float(np.mean(arr))
-
-    # Gentle noise gate based on signal level.
-    rms = float(np.sqrt(np.mean(arr ** 2))) if arr.size else 0.0
-    gate = max(0.003, rms * 0.15)
-    arr = np.where(np.abs(arr) < gate, arr * 0.35, arr)
-
-    # Normalize to a consistent peak without overdriving.
-    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
-    if peak > 1e-6:
-        target_peak = 0.82
-        gain = min(4.0, target_peak / peak)
-        arr = arr * gain
-
-    # Tiny fade to avoid clicks at segment boundaries.
-    fade = min(160, arr.size // 8)
-    if fade > 1:
-        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
-        arr[:fade] *= ramp
-        arr[-fade:] *= ramp[::-1]
-
-    return np.clip(arr, -1.0, 1.0)
+    return enhance_for_stt(audio_data, sample_rate)
 
 
 _NATIVE_HOUR_WORDS = {
@@ -300,6 +272,10 @@ def _normalize_domain_text(text: str) -> str:
     if not normalized:
         return normalized
 
+    normalized, corrected = correct_stt_text_with_flag(normalized)
+    if corrected:
+        logger.info("STT correction applied: %r -> %r", text, normalized)
+
     normalized = normalized.replace('"', "").replace("'", "")
     normalized = re.sub(r"\s+", " ", normalized).strip()
     normalized = re.sub(r"^(아리아|aria)[,.\s]*(야|아|야아)?\s*", "", normalized, flags=re.IGNORECASE).strip()
@@ -364,7 +340,10 @@ def record_audio(duration_sec: int = RECORD_SECONDS) -> Path:
     sd.wait()
     print("   ✓ 녹음 완료. 처리 중...")
 
-    audio_data = _prepare_audio_for_stt(audio_data)
+    before_stats = audio_quality_stats(audio_data, int(stream_config.samplerate))
+    audio_data = _prepare_audio_for_stt(audio_data, int(stream_config.samplerate))
+    after_stats = audio_quality_stats(audio_data, int(stream_config.samplerate))
+    logger.info("Audio quality fixed-record before=%r after=%r", before_stats, after_stats)
     tmp_file = Path(tempfile.gettempdir()) / TEMP_FILENAME
     sf.write(tmp_file, audio_data, stream_config.samplerate)
     return tmp_file
@@ -480,7 +459,10 @@ def record_audio_vad(
     audio_data = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32767.0
     if actual_sample_rate != SAMPLE_RATE:
         audio_data = resample_audio(audio_data, actual_sample_rate, SAMPLE_RATE)
-    audio_data = _prepare_audio_for_stt(audio_data)
+    before_stats = audio_quality_stats(audio_data, SAMPLE_RATE)
+    audio_data = _prepare_audio_for_stt(audio_data, SAMPLE_RATE)
+    after_stats = audio_quality_stats(audio_data, SAMPLE_RATE)
+    logger.info("Audio quality vad-record before=%r after=%r", before_stats, after_stats)
     print("   ✓ 녹음 종료. 처리 중...")
 
     tmp_file = Path(tempfile.gettempdir()) / TEMP_FILENAME
@@ -855,7 +837,7 @@ def _needs_calendar_context(user_text: str) -> bool:
 _PROFILE_KEYWORDS = (
     "넌", "너는", "이름은", "이름이", "불러줘", "불러",
     "반말", "존댓말", "말투", "설정", "커스텀",
-    "앞으로", "지시사항", "규칙", "취소해줘",
+    "앞으로", "지시사항", "규칙",
 )
 
 _LIFELOG_KEYWORDS = (
@@ -870,10 +852,23 @@ _LIFELOG_KEYWORDS = (
 def _select_tools(user_text: str):
     """요청 유형에 따라 필요한 도구만 보냄."""
     text = user_text.strip()
-    has_add = any(k in text for k in ("추가", "등록", "잡아", "넣어"))
-    has_del = any(k in text for k in ("삭제", "제거", "취소", "없애"))
-    has_done = any(k in text for k in ("완료", "끝냈", "끝냄", "끝났"))
-    has_profile = any(k in text for k in _PROFILE_KEYWORDS)
+    compact = re.sub(r"\s+", "", text)
+    has_calendar_word = any(k in text for k in ("일정", "스케줄", "약속", "회의", "미팅", "병원", "예약"))
+    has_task_word = any(k in text for k in ("할 일", "할일", "해야", "해야 돼", "해야해", "체크리스트", "todo"))
+    has_time_hint = bool(re.search(r"\d|오늘|내일|모레|오전|오후|새벽|저녁|밤|시|분|다음\s*주|이번\s*주", text))
+    has_query = any(k in text for k in ("보여", "알려", "확인", "뭐", "언제", "목록", "리스트", "있어"))
+    has_add_action = any(k in text for k in ("추가", "등록", "잡아", "넣어", "예약", "기억", "적어", "메모", "저장"))
+    has_del = any(k in text for k in ("삭제", "제거", "취소", "없애", "지워", "빼"))
+    has_done = any(k in text for k in ("완료", "끝냈", "끝냄", "끝났", "했어", "처리했"))
+    has_add = (
+        has_add_action
+        or (has_calendar_word and has_time_hint and not has_query and not has_del)
+        or (has_task_word and not has_query and not has_del and not has_done)
+        or bool(re.search(r"(해야|챙겨|잊지|기억해)", compact))
+    )
+    has_profile = any(k in text for k in _PROFILE_KEYWORDS) and not (
+        (has_calendar_word or has_task_word) and (has_add or has_del or has_done or has_query)
+    )
     has_lifelog = any(k in text for k in _LIFELOG_KEYWORDS)
 
     tools = []
@@ -881,6 +876,8 @@ def _select_tools(user_text: str):
         tools.append(PROFILE_TOOL)
     if has_add:
         tools.extend([CALENDAR_TOOLS[0], CALENDAR_TOOLS[1]])
+    if has_query and (has_calendar_word or has_task_word):
+        tools.extend([CALENDAR_TOOLS[2], CALENDAR_TOOLS[5]])
     if has_del:
         tools.extend([CALENDAR_TOOLS[2], CALENDAR_TOOLS[3], CALENDAR_TOOLS[4], CALENDAR_TOOLS[5]])
     if has_done:
@@ -1874,6 +1871,30 @@ def main():
                 print(f'   ⚠ TTS 실행 실패: {tts_err}')
                 error_logger.exception('TTS error')
                 return True
+
+        # ── 로컬 PC 제어 (서버 왕복 없이 즉시 처리) ──────────────────────────
+        try:
+            from pc_controller import handle_pc_command
+            pc_result = handle_pc_command(normalized_text)
+            if pc_result is not None:
+                _, pc_msg = pc_result
+                print(f'\n   🖥️  PC 제어:\n   {pc_msg}\n')
+                if TTS_ENABLED and pc_msg:
+                    try:
+                        _speak_tts_interruptible(pc_msg, session_id=session_id)
+                    except Exception:
+                        pass
+                history = history + [
+                    {'role': 'user', 'content': normalized_text},
+                    {'role': 'assistant', 'content': pc_msg},
+                ]
+                try:
+                    save_turn(normalized_text, pc_msg)
+                except Exception:
+                    pass
+                return
+        except Exception:
+            pass
 
         answer, history = get_gpt_response_streaming(
             client, history, normalized_text,
