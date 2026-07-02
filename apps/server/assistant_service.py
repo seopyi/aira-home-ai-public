@@ -583,11 +583,36 @@ def _handle_today_briefing(_: str, user_id: str) -> tuple[str, bool]:
     return build_today_briefing_text(user_id=user_id), False
 
 
+def _tapo_trigger_async(mode: str) -> None:
+    """외출/취침 시 Tapo 기기 백그라운드 제어."""
+    import threading
+    def _run():
+        try:
+            ensure_pc_assistant_on_path()
+            from tapo_controller import get_controller
+            ctrl = get_controller()
+            if not ctrl.is_available:
+                return
+            if mode == "away":
+                ctrl.away_mode()
+            elif mode == "sleep":
+                ctrl.sleep_mode()
+            elif mode == "home":
+                ctrl.home_mode()
+            elif mode == "wake":
+                ctrl.wake_mode()
+        except Exception:
+            pass
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def _handle_leave_briefing(_: str, user_id: str) -> tuple[str, bool]:
+    _tapo_trigger_async("away")
     return build_leave_briefing_text(user_id=user_id), False
 
 
 def _handle_sleep_briefing(_: str, user_id: str) -> tuple[str, bool]:
+    _tapo_trigger_async("sleep")
     return build_sleep_briefing_text(user_id=user_id), False
 
 
@@ -1527,6 +1552,64 @@ def _handle_routine_delete(text: str, user_id: str) -> tuple[str, bool]:
     return f"'{title}' 루틴을 삭제했어요.", True
 
 
+def _handle_tapo_on(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        ensure_pc_assistant_on_path()
+        from tapo_controller import get_controller
+        ctrl = get_controller()
+        if not ctrl.is_available:
+            return "Tapo 설정이 없어요. .env에 TAPO_EMAIL, TAPO_PASSWORD, TAPO_DEVICE_IP_기기명을 추가해주세요.", False
+        device_names = [d.name for d in ctrl._devices]
+        matched = next((n for n in device_names if n in text), None)
+        if matched:
+            ok = ctrl.toggle(matched, on=True)
+            return (f"{matched} 켰어요! 💡", True) if ok else (f"{matched} 제어에 실패했어요.", False)
+        ctrl.home_mode()
+        names = ", ".join(device_names) if device_names else "기기"
+        return f"{names} 켰어요! 💡", True
+    except Exception as e:
+        return f"스마트 플러그 제어 중 오류: {e}", False
+
+
+def _handle_tapo_off(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        ensure_pc_assistant_on_path()
+        from tapo_controller import get_controller
+        ctrl = get_controller()
+        if not ctrl.is_available:
+            return "Tapo 설정이 없어요. .env에 TAPO_EMAIL, TAPO_PASSWORD, TAPO_DEVICE_IP_기기명을 추가해주세요.", False
+        device_names = [d.name for d in ctrl._devices]
+        matched = next((n for n in device_names if n in text), None)
+        if matched:
+            ok = ctrl.toggle(matched, on=False)
+            return (f"{matched} 껐어요.", True) if ok else (f"{matched} 제어에 실패했어요.", False)
+        ctrl.away_mode()
+        names = ", ".join(device_names) if device_names else "기기"
+        return f"{names} 껐어요.", True
+    except Exception as e:
+        return f"스마트 플러그 제어 중 오류: {e}", False
+
+
+def _handle_tapo_status(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        ensure_pc_assistant_on_path()
+        from tapo_controller import get_controller
+        ctrl = get_controller()
+        if not ctrl.is_available:
+            return "Tapo 설정이 없어요. .env에 TAPO_EMAIL, TAPO_PASSWORD, TAPO_DEVICE_IP_기기명을 추가해주세요.", False
+        statuses = ctrl.get_status()
+        if not statuses:
+            return "등록된 기기가 없어요. .env에 TAPO_DEVICE_IP_기기명을 추가해주세요.", False
+        lines = []
+        for s in statuses:
+            state = "켜짐 💡" if s.get("on") else "꺼짐"
+            err = s.get("error")
+            lines.append(f"• {s['name']}: {state}" + (f" (오류: {err})" if err else ""))
+        return "스마트 플러그 상태:\n" + "\n".join(lines), False
+    except Exception as e:
+        return f"상태 조회 중 오류: {e}", False
+
+
 def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] | None]:
     diagnostics_keywords = (
         "서버 진단",
@@ -1547,6 +1630,9 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         ("music_resume", r"(음악|노래).*(다시|계속|resume)|다시\s*(틀어|재생)", _handle_music_resume, ()),
         ("music_stop",   r"(음악|노래).*(꺼|종료|stop|그만)|음악\s*꺼줘", _handle_music_stop, ()),
         ("volume",       r"볼륨.*(올려|내려|높여|낮춰|크게|작게|\d+)|소리.*(올려|내려|키워|줄여|크게|작게)", _handle_volume, ()),
+        ("tapo_on",     r"(불|조명|전등|전기|스마트플러그|플러그|전자기기|전자제품|거실|모니터|선풍기|에어컨|전기장판|히터|공기청정기).*(켜줘|켜|on)|스마트\s*(홈|기기|플러그).*(켜줘|켜|on)", _handle_tapo_on, ()),
+        ("tapo_off",    r"(불|조명|전등|전기|스마트플러그|플러그|전자기기|전자제품|거실|모니터|선풍기|에어컨|전기장판|히터|공기청정기).*(꺼줘|꺼|off)|스마트\s*(홈|기기|플러그).*(꺼줘|꺼|off)|전자기기\s*다\s*꺼", _handle_tapo_off, ()),
+        ("tapo_status", r"(스마트|플러그|스마트홈|타포).*(상태|확인|목록|어때)|기기\s*(상태|확인|어때|뭐가)", _handle_tapo_status, ()),
         ("routine_add",    r"(매일|평일|주말)?.*(루틴|습관).*(추가|넣어|등록|기억|저장)|.*(시|시간).*루틴.*(넣어|추가|등록)", _handle_routine_add, ()),
         ("routine_query",  r"루틴.*(뭐|목록|보여|알려|확인|있어)|내\s*루틴|등록된\s*루틴", _handle_routine_query, ()),
         ("routine_delete", r"루틴.*(지워|삭제|없애|빼줘)|.*(루틴)\s*(취소|삭제|지워)", _handle_routine_delete, ()),
