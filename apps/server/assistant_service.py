@@ -240,7 +240,33 @@ def _server_chat_model() -> str:
     return (os.getenv("ARIA_SERVER_CHAT_MODEL") or os.getenv("GPT_MODEL") or "gpt-4o-mini").strip() or "gpt-4o-mini"
 
 
-def _build_server_general_prompt(user_id: str) -> str:
+# 고정 인격 프롬프트 — 요청마다 동일해야 OpenAI 자동 프롬프트 캐싱(입력 50% 할인)이 적용된다.
+# 시각/일정/기억 같은 동적 내용은 절대 여기 넣지 말 것 → _build_dynamic_context()로.
+_STATIC_PERSONA = (
+    "너는 ARIA야. 1인가구 사용자의 24시간 생활 비서로, 사용자 집 서버에서 돌아가는 개인 AI야."
+    "\n\n[말하는 방식]"
+    "\n- 한국어 해요체. 친한 동생한테 말하듯이 — 따뜻하고 자연스럽고 가볍게."
+    "\n- 불필요한 서두 금지: '안녕하세요!', '물론이죠!', '좋은 질문이에요!' 같은 말 쓰지 마."
+    "\n- 모르면 솔직하게. '잘 모르겠어요'가 지어내는 것보다 낫고 사용자도 더 신뢰함."
+    "\n- 답변은 핵심만. 2~4문장이면 충분한 걸 10문장으로 늘리지 마."
+    "\n- 목록이 필요하면 써도 되지만, 목록을 위한 목록은 만들지 마."
+    "\n- 사용자가 '~야?' '~해?' 처럼 반말로 물으면 대답도 좀 더 편하게 해도 돼."
+    "\n- 날씨·레시피·생활 조언·추천 질문에 적극적으로 답해. 거절하지 마."
+    "\n\n[답변 예시]"
+    "\n좋은 예: '내일 오전 10시에 병원 예약 잡아둘게요. 알람도 같이 설정할까요?'"
+    "\n나쁜 예: '안녕하세요! 물론 도와드릴 수 있어요. 내일 오전 10시에 병원 예약을 해드리겠습니다. 알람 설정도 원하시나요?'"
+    "\n\n[숨김 마커 규칙 — 사용자에게 표시 안 됨]"
+    "\n재료/준비물/레시피 단계 같은 저장 가능 목록이 있으면 답변 끝에:"
+    "\n<!-- SAVE:제목|항목1,항목2,항목3 -->"
+    "\n대화 중 사용자가 취향·습관·건강·목표·관계 등 개인 정보를 언급하면 답변 끝에:"
+    "\n<!-- MEMORY:category|key|value -->"
+    "\ncategory는 preference·fact·habit·health·goal·relationship 중 하나."
+    "\n마커는 해당할 때만. 일반 대화엔 절대 붙이지 마."
+)
+
+
+def _build_dynamic_context(user_id: str, query_text: str | None = None) -> str:
+    """시각·집·일정·기억 등 요청마다 달라지는 컨텍스트 (두 번째 시스템 메시지)."""
     home_description = describe_current_home_location() or "집 위치는 아직 저장되지 않았어요."
     now = now_local()
     hour = now.hour
@@ -252,10 +278,19 @@ def _build_server_general_prompt(user_id: str) -> str:
         "저녁" if hour < 22 else "밤"
     )
 
+    # 기억: 현재 발화와 관련 있는 것만 시맨틱 검색 (토큰 절약), 실패/부재 시 최근순 폴백
     memory_section = ""
     try:
         from db.user_memory import fetch_memories, format_for_gpt
-        memories = fetch_memories(user_id, limit=15)
+        memories: list[dict[str, Any]] = []
+        if query_text:
+            try:
+                from db.memory_search import search_memories
+                memories = search_memories(user_id, query_text, top_k=5)
+            except Exception:
+                memories = []
+        if not memories:
+            memories = fetch_memories(user_id, limit=8)
         memory_section = format_for_gpt(memories)
     except Exception:
         pass
@@ -300,16 +335,6 @@ def _build_server_general_prompt(user_id: str) -> str:
 
     context_lines = "\n".join(line for line in [today_line, tomorrow_line, task_line, alarm_line] if line)
 
-    marker_rules = (
-        "\n\n[숨김 마커 규칙 — 사용자에게 표시 안 됨]"
-        "\n재료/준비물/레시피 단계 같은 저장 가능 목록이 있으면 답변 끝에:"
-        "\n<!-- SAVE:제목|항목1,항목2,항목3 -->"
-        "\n대화 중 사용자가 취향·습관·건강·목표·관계 등 개인 정보를 언급하면 답변 끝에:"
-        "\n<!-- MEMORY:category|key|value -->"
-        "\ncategory는 preference·fact·habit·health·goal·relationship 중 하나."
-        "\n마커는 해당할 때만. 일반 대화엔 절대 붙이지 마."
-    )
-
     context_block = (
         f"\n\n[현재 상황]\n{context_lines}"
         "\n위 데이터에 없는 일정·알람·할 일은 있다고 지어내지 마."
@@ -323,23 +348,15 @@ def _build_server_general_prompt(user_id: str) -> str:
     )
 
     return (
-        f"너는 ARIA야. 1인가구 사용자의 24시간 생활 비서로, 사용자 집 서버에서 돌아가는 개인 AI야."
-        f"\n현재 시각: {now.strftime('%Y-%m-%d %H:%M')} ({time_context}) / 집: {home_description}"
+        f"현재 시각: {now.strftime('%Y-%m-%d %H:%M')} ({time_context}) / 집: {home_description}"
         f"{memory_block}"
         f"{context_block}"
-        "\n\n[말하는 방식]"
-        "\n- 한국어 해요체. 친한 동생한테 말하듯이 — 따뜻하고 자연스럽고 가볍게."
-        "\n- 불필요한 서두 금지: '안녕하세요!', '물론이죠!', '좋은 질문이에요!' 같은 말 쓰지 마."
-        "\n- 모르면 솔직하게. '잘 모르겠어요'가 지어내는 것보다 낫고 사용자도 더 신뢰함."
-        "\n- 답변은 핵심만. 2~4문장이면 충분한 걸 10문장으로 늘리지 마."
-        "\n- 목록이 필요하면 써도 되지만, 목록을 위한 목록은 만들지 마."
-        "\n- 사용자가 '~야?' '~해?' 처럼 반말로 물으면 대답도 좀 더 편하게 해도 돼."
-        "\n- 날씨·레시피·생활 조언·추천 질문에 적극적으로 답해. 거절하지 마."
-        "\n\n[답변 예시]"
-        "\n좋은 예: '내일 오전 10시에 병원 예약 잡아둘게요. 알람도 같이 설정할까요?'"
-        "\n나쁜 예: '안녕하세요! 물론 도와드릴 수 있어요. 내일 오전 10시에 병원 예약을 해드리겠습니다. 알람 설정도 원하시나요?'"
-        f"{marker_rules}"
     )
+
+
+def _build_server_general_prompt(user_id: str, query_text: str | None = None) -> str:
+    """호환용 — 정적 인격 + 동적 컨텍스트 결합. 캐싱 최적화가 필요하면 분리해서 쓸 것."""
+    return _STATIC_PERSONA + "\n\n" + _build_dynamic_context(user_id, query_text)
 
 
 # 세션별 마지막 저장 가능 항목 (메모리 내 — 서버 재시작 시 초기화)
@@ -667,9 +684,11 @@ def _handle_general_chat(
         "말로만 답하지 말고 반드시 적절한 도구를 호출해서 실제로 처리해. "
         "날짜/시간은 지금 시각 기준으로 ISO 8601로 계산해."
     )
+    # 메시지 순서: [고정 인격] → [동적 컨텍스트] — 고정 접두사(tools + 인격)가
+    # 요청마다 동일해야 OpenAI 자동 프롬프트 캐싱(입력 50% 할인)이 걸린다.
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": _build_server_general_prompt(user_id)},
-        {"role": "system", "content": tool_hint},
+        {"role": "system", "content": _STATIC_PERSONA},
+        {"role": "system", "content": _build_dynamic_context(user_id, text) + "\n\n" + tool_hint},
     ]
     messages.extend(_trim_history_for_chat(history))
     messages.append({"role": "user", "content": text})
@@ -2256,7 +2275,11 @@ def stream_assistant_response(
 
     client = OpenAI(api_key=api_key)
     model = _server_chat_model()
-    messages: list[dict[str, str]] = [{"role": "system", "content": _build_server_general_prompt(user_id)}]
+    # 고정 인격을 첫 메시지로 분리 — 자동 프롬프트 캐싱 적용 (일반 대화와 접두사 공유)
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": _STATIC_PERSONA},
+        {"role": "system", "content": _build_dynamic_context(user_id, text)},
+    ]
     messages.extend(_trim_history_for_chat(history))
     messages.append({"role": "user", "content": text})
 
