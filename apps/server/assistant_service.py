@@ -449,28 +449,228 @@ def _trim_history_for_chat(history: list[dict[str, Any]] | None) -> list[dict[st
     return messages
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# GPT 도구 라우터 — 정규식/NLP가 못 잡은 자연어 명령을 GPT function calling으로 실행.
+# 일반 대화 폴백과 같은 한 번의 호출에 도구를 얹으므로 순수 잡담 비용은 그대로다.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {"type": "function", "function": {
+        "name": "add_event",
+        "description": "일정/약속을 캘린더에 추가한다 (회의, 병원, 친구 약속 등 특정 시각에 일어나는 일).",
+        "parameters": {"type": "object", "properties": {
+            "title": {"type": "string", "description": "일정 제목 (짧게)"},
+            "start_datetime": {"type": "string", "description": "시작 시각 ISO 8601, 예: 2026-07-15T15:00:00"},
+            "duration_minutes": {"type": "integer", "description": "소요 시간(분), 모르면 60"},
+            "location": {"type": "string", "description": "장소 (없으면 생략)"},
+        }, "required": ["title", "start_datetime"]},
+    }},
+    {"type": "function", "function": {
+        "name": "add_task",
+        "description": "할일(투두)을 추가한다 (사야 할 것, 해야 할 것 등 기한만 있거나 기한 없는 일).",
+        "parameters": {"type": "object", "properties": {
+            "title": {"type": "string", "description": "할일 제목"},
+            "due_datetime": {"type": "string", "description": "기한 ISO 8601 (없으면 생략)"},
+        }, "required": ["title"]},
+    }},
+    {"type": "function", "function": {
+        "name": "set_alarm",
+        "description": "알람/리마인더를 맞춘다 (특정 시각에 소리와 알림으로 깨우거나 상기시킴).",
+        "parameters": {"type": "object", "properties": {
+            "trigger_datetime": {"type": "string", "description": "울릴 시각 ISO 8601"},
+            "title": {"type": "string", "description": "알람 제목 (예: 기상, 약 먹기)"},
+        }, "required": ["trigger_datetime"]},
+    }},
+    {"type": "function", "function": {
+        "name": "play_music",
+        "description": "노래를 검색해서 재생한다.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "곡명/가수 검색어, 예: 소주한잔 임창정"},
+        }, "required": ["query"]},
+    }},
+    {"type": "function", "function": {
+        "name": "music_control",
+        "description": "재생 중인 음악을 제어한다.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["pause", "resume", "stop"]},
+        }, "required": ["action"]},
+    }},
+    {"type": "function", "function": {
+        "name": "set_volume",
+        "description": "음악 볼륨을 조절한다.",
+        "parameters": {"type": "object", "properties": {
+            "level": {"type": "integer", "description": "0~100 절대값 (직접 지정 시)"},
+            "direction": {"type": "string", "enum": ["up", "down"], "description": "올리기/내리기 (상대 조절 시)"},
+        }},
+    }},
+    {"type": "function", "function": {
+        "name": "smart_plug",
+        "description": "스마트 플러그(전등, 선풍기 등 연결된 전자기기)를 켜거나 끈다.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["on", "off", "status"]},
+            "device_name": {"type": "string", "description": "기기 이름 (전체 제어면 생략)"},
+        }, "required": ["action"]},
+    }},
+    {"type": "function", "function": {
+        "name": "add_routine",
+        "description": "매일/평일/주말 반복 루틴을 등록한다 (그 시간이 되면 ARIA가 먼저 알려줌).",
+        "parameters": {"type": "object", "properties": {
+            "title": {"type": "string", "description": "루틴 제목 (예: 운동, 공부)"},
+            "time": {"type": "string", "description": "HH:MM 형식 (예: 09:00)"},
+            "days": {"type": "string", "enum": ["all", "weekday", "weekend"], "description": "반복 요일"},
+        }, "required": ["title", "time"]},
+    }},
+    {"type": "function", "function": {
+        "name": "get_today_briefing",
+        "description": "오늘의 일정/할일/알람 브리핑을 가져온다.",
+        "parameters": {"type": "object", "properties": {}},
+    }},
+]
+
+
+def _parse_tool_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).strip().replace("Z", ""))
+    except Exception:
+        return None
+
+
+def _execute_tool(name: str, args: dict[str, Any], user_id: str) -> tuple[str, bool]:
+    """도구 실행. (결과 문장, mutated) 반환. 예외는 문장으로 흡수."""
+    try:
+        if name == "add_event":
+            start_dt = _parse_tool_datetime(args.get("start_datetime"))
+            title = str(args.get("title") or "새 일정").strip()
+            if not start_dt:
+                return "일정 시각을 이해하지 못했어요.", False
+            answer = _add_event_with_prealarm(
+                user_id=user_id, title=title, start_dt=start_dt,
+                duration_minutes=int(args.get("duration_minutes") or 60),
+                location=(str(args.get("location")).strip() or None) if args.get("location") else None,
+            )
+            return answer, True
+
+        if name == "add_task":
+            title = str(args.get("title") or "새 할일").strip()
+            due_dt = _parse_tool_datetime(args.get("due_datetime"))
+            add_task(user_id=user_id, title=title,
+                     due_at=due_dt.isoformat(timespec="seconds") if due_dt else None)
+            if due_dt:
+                return f"'{title}' 할일을 추가했어요. 기한: {_format_alarm_datetime(due_dt)}", True
+            return f"'{title}' 할일을 추가했어요.", True
+
+        if name == "set_alarm":
+            trigger_dt = _parse_tool_datetime(args.get("trigger_datetime"))
+            if not trigger_dt:
+                return "알람 시각을 이해하지 못했어요.", False
+            title = str(args.get("title") or "알림").strip()
+            add_alarm(user_id=user_id, trigger_at=trigger_dt.isoformat(timespec="seconds"),
+                      title=title, alarm_type="reminder")
+            return f"{_format_alarm_datetime(trigger_dt)}에 '{title}' 알람을 맞췄어요.", True
+
+        if name == "play_music":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return "무슨 노래를 틀지 알려주세요.", False
+            ensure_pc_assistant_on_path()
+            from music_player import play
+            ok, msg = play(query)
+            return msg, ok
+
+        if name == "music_control":
+            ensure_pc_assistant_on_path()
+            import music_player
+            action = str(args.get("action") or "")
+            fn = {"pause": music_player.pause, "resume": music_player.resume,
+                  "stop": music_player.stop}.get(action)
+            if not fn:
+                return "지원하지 않는 음악 제어예요.", False
+            ok, msg = fn()
+            return msg, ok
+
+        if name == "set_volume":
+            ensure_pc_assistant_on_path()
+            import music_player
+            if args.get("level") is not None:
+                ok, msg = music_player.volume(int(args["level"]))
+            elif args.get("direction") == "up":
+                ok, msg = music_player.volume_up()
+            elif args.get("direction") == "down":
+                ok, msg = music_player.volume_down()
+            else:
+                return "볼륨을 어떻게 바꿀지 알려주세요.", False
+            return msg, ok
+
+        if name == "smart_plug":
+            action = str(args.get("action") or "")
+            device = str(args.get("device_name") or "").strip()
+            if action == "on":
+                return _handle_tapo_on(device, user_id)
+            if action == "off":
+                return _handle_tapo_off(device, user_id)
+            return _handle_tapo_status(device, user_id)
+
+        if name == "add_routine":
+            title = str(args.get("title") or "루틴").strip()
+            time_str = str(args.get("time") or "").strip()
+            if not re.fullmatch(r"\d{2}:\d{2}", time_str):
+                return "루틴 시간은 HH:MM 형식으로 알려주세요.", False
+            days_map = {"all": "all", "weekday": "0,1,2,3,4", "weekend": "5,6"}
+            days = days_map.get(str(args.get("days") or "all"), "all")
+            from db.routines import add_routine
+            add_routine(user_id=user_id, title=title, scheduled_time=time_str, days_of_week=days)
+            label = {"all": "매일", "0,1,2,3,4": "평일마다", "5,6": "주말마다"}[days]
+            return f"'{title}' 루틴을 {label} {time_str}에 등록했어요.", True
+
+        if name == "get_today_briefing":
+            return build_today_briefing_text(user_id=user_id), False
+
+    except Exception as e:
+        return f"'{name}' 실행 중 오류가 생겼어요: {e}", False
+
+    return "알 수 없는 도구예요.", False
+
+
 def _handle_general_chat(
     text: str,
     user_id: str,
     history: list[dict[str, Any]] | None,
     session_id: str | None = None,
-) -> str | None:
+) -> tuple[str | None, bool]:
+    """
+    일반 대화 폴백 + GPT 도구 라우터.
+    규칙/NLP가 못 잡은 문장도 GPT가 도구(일정/알람/음악/플러그/루틴)를 직접 호출해 처리.
+    반환: (답변, mutated)
+    """
     # 1. QA 캐시 체크 — 비슷한 질문이 있으면 GPT 없이 반환
     try:
         from db.qa_cache import find_cached
         cached = find_cached(text)
         if cached:
-            return cached
+            return cached, False
     except Exception:
         pass
 
     api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
     if not api_key:
-        return None
+        return None, False
 
     client = OpenAI(api_key=api_key)
     model = _server_chat_model()
-    messages: list[dict[str, str]] = [{"role": "system", "content": _build_server_general_prompt(user_id)}]
+    now = now_local()
+    weekday_kr = "월화수목금토일"[now.weekday()]
+    tool_hint = (
+        f"지금 시각: {now.isoformat(timespec='minutes')} ({weekday_kr}요일). "
+        "사용자가 일정·할일·알람·루틴 등록이나 음악·볼륨·스마트플러그 제어를 원하면 "
+        "말로만 답하지 말고 반드시 적절한 도구를 호출해서 실제로 처리해. "
+        "날짜/시간은 지금 시각 기준으로 ISO 8601로 계산해."
+    )
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": _build_server_general_prompt(user_id)},
+        {"role": "system", "content": tool_hint},
+    ]
     messages.extend(_trim_history_for_chat(history))
     messages.append({"role": "user", "content": text})
 
@@ -479,6 +679,8 @@ def _handle_general_chat(
         response = client.chat.completions.create(
             model=model,
             messages=messages,
+            tools=_TOOL_SCHEMAS,
+            tool_choice="auto",
             temperature=0.85,
             max_tokens=700,
             presence_penalty=0.15,
@@ -504,9 +706,66 @@ def _handle_general_chat(
         latency_ms=latency_ms, request_status="success",
     )
 
-    raw = str(response.choices[0].message.content or "").strip()
+    msg = response.choices[0].message
+    used_tools = False
+    mutated = False
+
+    # ── 도구 호출 처리 ──────────────────────────────────────────────────────
+    if getattr(msg, "tool_calls", None):
+        used_tools = True
+        import json as _json
+        messages.append({
+            "role": "assistant",
+            "content": msg.content or "",
+            "tool_calls": [{
+                "id": tc.id,
+                "type": "function",
+                "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+            } for tc in msg.tool_calls],
+        })
+        tool_answers: list[str] = []
+        for tc in msg.tool_calls:
+            try:
+                args = _json.loads(tc.function.arguments or "{}")
+            except Exception:
+                args = {}
+            result_text, tool_mutated = _execute_tool(tc.function.name, args, user_id)
+            mutated = mutated or tool_mutated
+            tool_answers.append(result_text)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "content": result_text,
+            })
+
+        # 도구 결과를 자연스러운 한 문장으로 정리 (실패 시 결과 문장 그대로 사용)
+        try:
+            started2 = time.perf_counter()
+            followup = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=0.6,
+                max_tokens=300,
+            )
+            latency2 = int((time.perf_counter() - started2) * 1000)
+            usage2 = getattr(followup, "usage", None)
+            log_gpt_usage(
+                user_id=user_id, feature="server_tool_router", model=model,
+                input_tokens=int(getattr(usage2, "prompt_tokens", 0) or 0),
+                output_tokens=int(getattr(usage2, "completion_tokens", 0) or 0),
+                session_id=session_id, user_text=text,
+                latency_ms=latency2, request_status="success",
+            )
+            raw = str(followup.choices[0].message.content or "").strip()
+        except Exception:
+            raw = ""
+        if not raw:
+            raw = " ".join(tool_answers)
+    else:
+        raw = str(msg.content or "").strip()
+
     if not raw:
-        return None
+        return None, mutated
 
     # 2. SAVE 마커 파싱 — 저장 가능 항목이 있으면 세션에 기록
     clean_answer, saveable = _parse_save_marker(raw)
@@ -518,7 +777,7 @@ def _handle_general_chat(
     clean_answer = _parse_memory_markers(clean_answer, user_id)
 
     if not clean_answer:
-        return None
+        return None, mutated
 
     # 4. 채팅 히스토리 DB 저장 (다음 대화에서 맥락 유지)
     try:
@@ -527,14 +786,15 @@ def _handle_general_chat(
     except Exception:
         pass
 
-    # 5. QA 캐시에 저장 (다음 유사 질문에서 재사용)
-    try:
-        from db.qa_cache import save_qa
-        save_qa(text, clean_answer)
-    except Exception:
-        pass
+    # 5. QA 캐시에 저장 — 도구를 쓴 턴(실행 명령)은 캐시하지 않는다
+    if not used_tools:
+        try:
+            from db.qa_cache import save_qa
+            save_qa(text, clean_answer)
+        except Exception:
+            pass
 
-    return clean_answer
+    return clean_answer, mutated
 
 
 def _handle_backup_status(_: str, user_id: str) -> tuple[str, bool]:
@@ -1100,28 +1360,28 @@ def _handle_day_plan(text: str, user_id: str) -> tuple[str, bool]:
     return plan_from_text(client, text, base_date=base_date), True
 
 
-def _handle_nlp_event_add(result: ParseResult, user_id: str) -> tuple[str, bool]:
-    title = result.title or "새 일정"
-    if not result.datetime_:
-        return f"'{title}' 일정을 언제로 넣을까요? 날짜나 시간을 같이 말씀해 주세요.", False
-
-    start_dt = result.datetime_
-    duration = result.duration_minutes or 60
-    end_dt = start_dt + timedelta(minutes=duration)
-
+def _add_event_with_prealarm(
+    user_id: str,
+    title: str,
+    start_dt: datetime,
+    duration_minutes: int = 60,
+    location: str | None = None,
+) -> str:
+    """일정 추가 + 사전 알람 자동 생성. 응답 문장을 반환."""
+    end_dt = start_dt + timedelta(minutes=duration_minutes)
     event_id = add_event(
         user_id=user_id,
         title=title,
         start_at=start_dt.isoformat(timespec="seconds"),
         end_at=end_dt.isoformat(timespec="seconds"),
-        location=result.location,
+        location=location,
         is_all_day=0,
     )
 
     time_str = _format_alarm_datetime(start_dt)
     answer = f"'{title}' 일정을 {time_str}에 추가했어요."
 
-    # ── 사전 알람 자동 생성: 약속 N분 전에 미리 알려주는 비서 동작 ──────────
+    # 사전 알람 자동 생성: 약속 N분 전에 미리 알려주는 비서 동작
     lead_min = int(os.getenv("EVENT_PRE_ALARM_MINUTES", "30"))
     if lead_min > 0:
         pre_dt = start_dt - timedelta(minutes=lead_min)
@@ -1138,6 +1398,21 @@ def _handle_nlp_event_add(result: ParseResult, user_id: str) -> tuple[str, bool]
             except Exception:
                 pass
 
+    return answer
+
+
+def _handle_nlp_event_add(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    title = result.title or "새 일정"
+    if not result.datetime_:
+        return f"'{title}' 일정을 언제로 넣을까요? 날짜나 시간을 같이 말씀해 주세요.", False
+
+    answer = _add_event_with_prealarm(
+        user_id=user_id,
+        title=title,
+        start_dt=result.datetime_,
+        duration_minutes=result.duration_minutes or 60,
+        location=result.location,
+    )
     return answer, True
 
 
@@ -1693,6 +1968,7 @@ def respond_to_user_text(
     history: list[dict[str, Any]] | None = None,
     session_id: str | None = None,
     _no_split: bool = False,
+    _skip_general_chat: bool = False,
 ) -> dict[str, Any]:
     text = correct_stt_text((user_text or "").strip())
     if not text:
@@ -1720,6 +1996,7 @@ def respond_to_user_text(
                     history=history,
                     session_id=session_id,
                     _no_split=True,
+                    _skip_general_chat=_skip_general_chat,
                 )
                 if part_result.get("handled") and part_result.get("answer"):
                     answers.append(str(part_result["answer"]))
@@ -1881,7 +2158,14 @@ def respond_to_user_text(
                 _save_turn_safe(text, nlp_answer, user_id)
                 return payload
 
-        answer = _handle_general_chat(text, user_id=user_id, history=history, session_id=session_id)
+        if _skip_general_chat:
+            return {
+                "handled": False,
+                "checked_at": now_iso(),
+                "reason": "needs_general_chat",
+            }
+
+        answer, chat_mutated = _handle_general_chat(text, user_id=user_id, history=history, session_id=session_id)
         if answer:
             try:
                 if nlp_result.intent != NlpIntent.UNKNOWN and nlp_result.confidence > 0.3:
@@ -1889,15 +2173,21 @@ def respond_to_user_text(
                     add_sample(text, nlp_result.intent)
             except Exception:
                 pass
-            return {
+            payload = {
                 "handled": True,
-                "intent": "server_general_chat",
+                "intent": "gpt_tool_router" if chat_mutated else "server_general_chat",
                 "answer": answer,
-                "mutated": False,
+                "mutated": chat_mutated,
                 "checked_at": now_iso(),
                 "history_used": len(history or []),
                 "session_id": session_id,
             }
+            if chat_mutated:
+                try:
+                    payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
+                except Exception as exc:
+                    payload["post_sync_error"] = repr(exc)
+            return payload
 
         return {
             "handled": False,
@@ -1934,8 +2224,14 @@ def stream_assistant_response(
         return
 
     # 규칙·NLP 경로는 기존 respond_to_user_text로 빠르게 처리 후 단일 이벤트로 반환
-    result = respond_to_user_text(text, user_id=user_id, history=history, session_id=session_id)
-    if result.get("handled") and result.get("intent") != "server_general_chat":
+    result = respond_to_user_text(
+        text,
+        user_id=user_id,
+        history=history,
+        session_id=session_id,
+        _skip_general_chat=True,
+    )
+    if result.get("handled"):
         answer = result.get("answer") or ""
         yield f"data: {json.dumps({'delta': answer, 'done': True, 'intent': result.get('intent')}, ensure_ascii=False)}\n\n"
         yield "data: [DONE]\n\n"
@@ -1954,6 +2250,7 @@ def stream_assistant_response(
 
     api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
     if not api_key:
+        yield f"data: {json.dumps({'error': '서버의 일반 대화 모델이 아직 설정되지 않았어요.', 'done': True}, ensure_ascii=False)}\n\n"
         yield "data: [DONE]\n\n"
         return
 
@@ -1964,6 +2261,40 @@ def stream_assistant_response(
     messages.append({"role": "user", "content": text})
 
     collected: list[str] = []
+    visible_buffer = ""
+    inside_hidden_marker = False
+
+    def visible_chunks(raw_chunk: str) -> list[str]:
+        """Strip hidden HTML markers without leaking split marker fragments to SSE clients."""
+        nonlocal visible_buffer, inside_hidden_marker
+        visible_buffer += raw_chunk
+        output: list[str] = []
+
+        while visible_buffer:
+            if inside_hidden_marker:
+                marker_end = visible_buffer.find("-->")
+                if marker_end < 0:
+                    visible_buffer = visible_buffer[-2:]
+                    break
+                visible_buffer = visible_buffer[marker_end + 3:]
+                inside_hidden_marker = False
+                continue
+
+            marker_start = visible_buffer.find("<!--")
+            if marker_start >= 0:
+                if marker_start:
+                    output.append(visible_buffer[:marker_start])
+                visible_buffer = visible_buffer[marker_start + 4:]
+                inside_hidden_marker = True
+                continue
+
+            if len(visible_buffer) <= 3:
+                break
+            output.append(visible_buffer[:-3])
+            visible_buffer = visible_buffer[-3:]
+            break
+
+        return [chunk for chunk in output if chunk]
     try:
         stream = client.chat.completions.create(
             model=model,
@@ -1978,12 +2309,15 @@ def stream_assistant_response(
             delta_content = (chunk.choices[0].delta.content or "") if chunk.choices else ""
             if delta_content:
                 collected.append(delta_content)
-                yield f"data: {json.dumps({'delta': delta_content, 'done': False}, ensure_ascii=False)}\n\n"
+                for visible in visible_chunks(delta_content):
+                    yield f"data: {json.dumps({'delta': visible, 'done': False}, ensure_ascii=False)}\n\n"
     except Exception as exc:
         yield f"data: {json.dumps({'error': repr(exc), 'done': True}, ensure_ascii=False)}\n\n"
         yield "data: [DONE]\n\n"
         return
 
+    if visible_buffer and not inside_hidden_marker:
+        yield f"data: {json.dumps({'delta': visible_buffer, 'done': False}, ensure_ascii=False)}\n\n"
     yield f"data: {json.dumps({'delta': '', 'done': True}, ensure_ascii=False)}\n\n"
     yield "data: [DONE]\n\n"
 
@@ -2004,4 +2338,3 @@ def stream_assistant_response(
             save_qa(text, clean_answer)
         except Exception:
             pass
-

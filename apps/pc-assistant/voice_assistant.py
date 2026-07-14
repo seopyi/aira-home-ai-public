@@ -349,6 +349,31 @@ def record_audio(duration_sec: int = RECORD_SECONDS) -> Path:
     return tmp_file
 
 
+# ── 시맨틱 엔드포인팅: 부분 전사로 문장 완결 여부 판단 ────────────────────────
+# 한국어는 동사-종결어미로 끝나므로, 조사/연결어미로 끝나면 아직 말이 남은 것.
+_INCOMPLETE_ENDINGS = (
+    "그리고", "그래서", "하고", "인데", "면서", "다가", "라서",
+    "은", "는", "이", "가", "을", "를", "에", "에서", "로", "으로",
+    "의", "도", "와", "과", "랑", "이랑", "부터", "까지", "보다",
+    "한테", "께", "같이", "말고", "근데", "고", "서",
+)
+_COMPLETE_ENDINGS = (
+    "줘", "요", "다", "까", "니", "야", "해", "자", "어", "지",
+    "라", "게", "죠", "네", "래", "봐", "워", "춰", "켜", "꺼", "때",
+)
+
+
+def _utterance_looks_complete(text: str) -> bool:
+    """부분 전사 텍스트가 완결된 명령/문장으로 보이는지 판단. 애매하면 False(안전)."""
+    t = re.sub(r"[\s.,!?~…]+$", "", (text or "").strip())
+    if len(t) < 2:
+        return False
+    for ending in sorted(_INCOMPLETE_ENDINGS, key=len, reverse=True):
+        if t.endswith(ending):
+            return False
+    return t.endswith(_COMPLETE_ENDINGS)
+
+
 def record_audio_vad(
     max_duration: int = 20,
     silence_duration: float = 2.0,
@@ -425,6 +450,34 @@ def record_audio_vad(
             if speech_seen and silence_start is None:
                 silence_start = now
 
+    # ── 시맨틱 엔드포인팅 준비 ────────────────────────────────────────────────
+    try:
+        from config import ENDPOINT_EARLY_SILENCE_SEC, SEMANTIC_ENDPOINTING
+        endpointing_enabled = SEMANTIC_ENDPOINTING and USE_LOCAL_STT
+    except ImportError:
+        endpointing_enabled = False
+        ENDPOINT_EARLY_SILENCE_SEC = 0.9
+
+    import threading as _ep_threading
+    endpoint_state = {"busy": False, "checked_count": -1, "complete": False}
+
+    def _endpoint_probe(snapshot: bytes, snap_count: int) -> None:
+        """침묵 중 부분 전사 → 문장 완결 여부 저장. 별도 스레드에서 실행."""
+        try:
+            arr = np.frombuffer(snapshot, dtype=np.int16).astype(np.float32) / 32767.0
+            if actual_sample_rate != SAMPLE_RATE:
+                arr = resample_audio(arr, actual_sample_rate, SAMPLE_RATE)
+            import local_stt
+            partial = local_stt.transcribe_array_quick(arr, SAMPLE_RATE)
+            endpoint_state["complete"] = _utterance_looks_complete(partial)
+            if endpoint_state["complete"]:
+                logger.info("Semantic endpoint: utterance complete %r", partial)
+        except Exception:
+            endpoint_state["complete"] = False
+        finally:
+            endpoint_state["checked_count"] = snap_count
+            endpoint_state["busy"] = False
+
     try:
         with sd.InputStream(
             samplerate=actual_sample_rate,
@@ -443,6 +496,36 @@ def record_audio_vad(
                     adaptive_silence = max(adaptive_silence, silence_duration + 0.55)
                 elif spoken_duration < 3.0:
                     adaptive_silence = max(adaptive_silence, silence_duration + 0.25)
+
+                # ── 시맨틱 엔드포인팅: 문장이 끝났으면 침묵을 다 안 기다리고 종료 ──
+                if endpointing_enabled and speech_seen and silence_start is not None:
+                    silence_elapsed = now - silence_start
+                    # 새 발화가 쌓였고 여유 침묵이 생기면 백그라운드 부분 전사
+                    if (
+                        not endpoint_state["busy"]
+                        and endpoint_state["checked_count"] != speech_frame_count
+                        and silence_elapsed >= 0.55
+                        and spoken_duration >= min_speech_seconds
+                    ):
+                        endpoint_state["busy"] = True
+                        snap = b"".join(audio_frames)
+                        _ep_threading.Thread(
+                            target=_endpoint_probe,
+                            args=(snap, speech_frame_count),
+                            daemon=True,
+                        ).start()
+                    # 판정이 '완결'이고 그 뒤 새 발화가 없으면 조기 종료
+                    if (
+                        endpoint_state["complete"]
+                        and endpoint_state["checked_count"] == speech_frame_count
+                        and last_speech_at is not None
+                        and silence_elapsed >= ENDPOINT_EARLY_SILENCE_SEC
+                        and (now - last_speech_at) >= ENDPOINT_EARLY_SILENCE_SEC
+                        and (now - start_time) > 1.1
+                    ):
+                        logger.info("Semantic endpoint: early stop after %.2fs silence", silence_elapsed)
+                        break
+
                 # 최소 1초 이상은 들어보고 판단 (너무 빨리 끊기지 않도록)
                 if (
                     speech_seen

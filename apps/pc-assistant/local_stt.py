@@ -14,11 +14,14 @@ OpenAI Whisper API 대신 사용 → STT 비용 $0
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+
+from audio_enhancement import enhance_for_stt
 
 logger = logging.getLogger("local_stt")
 
@@ -38,23 +41,69 @@ _COMMON_FALSE_TRANSCRIPTS = {
 }
 
 
-def _prepare_audio(audio_data: np.ndarray) -> np.ndarray:
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+_API_FALLBACK_ON_WEAK_LOCAL = (
+    _env_bool("STT_API_FALLBACK_ON_WEAK_LOCAL", True)
+    and bool(os.getenv("OPENAI_API_KEY", "").strip())
+)
+_MIN_LANGUAGE_PROB = _env_float("LOCAL_STT_MIN_LANGUAGE_PROB", 0.55)
+_WEAK_RETRY_MIN_SEC = _env_float("LOCAL_STT_WEAK_RETRY_MIN_SEC", 0.9)
+_BEAM_SIZE = _env_int("LOCAL_STT_BEAM_SIZE", 5)
+
+
+def _audio_stats(audio_data: np.ndarray, sample_rate: int) -> dict[str, float]:
     arr = np.asarray(audio_data, dtype=np.float32)
     if arr.ndim > 1:
         arr = arr.mean(axis=1)
     if arr.size == 0:
-        return arr
+        return {"duration": 0.0, "rms": 0.0, "activity": 0.0}
+    rms = float(np.sqrt(np.mean(arr ** 2)))
+    activity_gate = max(0.006, rms * 0.55)
+    activity = float(np.mean(np.abs(arr) >= activity_gate))
+    return {
+        "duration": arr.size / float(sample_rate or 16000),
+        "rms": rms,
+        "activity": activity,
+    }
 
-    arr = arr - float(np.mean(arr))
-    rms = float(np.sqrt(np.mean(arr ** 2))) if arr.size else 0.0
-    gate = max(0.003, rms * 0.15)
-    arr = np.where(np.abs(arr) < gate, arr * 0.35, arr)
 
-    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
-    if peak > 1e-6:
-        arr = arr * min(4.0, 0.82 / peak)
+def _sounds_like_speech(audio_data: np.ndarray, sample_rate: int) -> bool:
+    stats = _audio_stats(audio_data, sample_rate)
+    if stats["duration"] < _WEAK_RETRY_MIN_SEC:
+        return False
+    if stats["rms"] < 0.0045 and stats["activity"] < 0.12:
+        return False
+    return stats["activity"] >= 0.08
 
-    return np.clip(arr, -1.0, 1.0)
+
+def _prepare_audio(audio_data: np.ndarray, sample_rate: int) -> np.ndarray:
+    return enhance_for_stt(audio_data, sample_rate)
 
 
 def set_model_size(size: str) -> None:
@@ -87,6 +136,40 @@ def _get_model():
     return _MODEL
 
 
+_QUICK_MODEL = None
+_QUICK_MODEL_LOCK = threading.Lock()
+
+
+def transcribe_array_quick(audio: np.ndarray, sample_rate: int = 16000) -> str:
+    """
+    시맨틱 엔드포인팅용 초고속 부분 전사.
+    품질보다 속도 우선 (beam 1, 경량 모델). 실패 시 빈 문자열.
+    """
+    global _QUICK_MODEL
+    try:
+        with _QUICK_MODEL_LOCK:
+            if _QUICK_MODEL is None:
+                from faster_whisper import WhisperModel
+                size = os.getenv("ENDPOINT_STT_MODEL", "base")
+                logger.info("엔드포인팅 STT [%s] 로딩 중...", size)
+                _QUICK_MODEL = WhisperModel(size, device="cpu", compute_type="int8")
+        arr = np.asarray(audio, dtype=np.float32)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=1)
+        segments, _ = _QUICK_MODEL.transcribe(
+            arr,
+            language="ko",
+            beam_size=1,
+            vad_filter=False,
+            condition_on_previous_text=False,
+            temperature=0.0,
+        )
+        return " ".join(s.text.strip() for s in segments).strip()
+    except Exception:
+        logger.debug("quick transcribe 실패", exc_info=True)
+        return ""
+
+
 def transcribe(audio_path: Path, language: str = "ko") -> str:
     """
     faster-whisper로 음성 파일 → 텍스트 변환.
@@ -109,7 +192,7 @@ def transcribe(audio_path: Path, language: str = "ko") -> str:
 
     try:
         audio_data, sr = sf.read(str(audio_path), dtype="float32")
-        audio_data = _prepare_audio(audio_data)
+        audio_data = _prepare_audio(audio_data, int(sr or 16000))
         if audio_data.ndim > 1:
             audio_data = audio_data.mean(axis=1)  # 스테레오 → 모노
 
@@ -123,10 +206,12 @@ def transcribe(audio_path: Path, language: str = "ko") -> str:
             except ImportError:
                 logger.warning("scipy 미설치 → 리샘플 생략. 정확도 저하 가능")
 
+        sounds_like_speech = _sounds_like_speech(audio_data, 16000)
+
         segments, info = model.transcribe(
             audio_data,
             language=language,
-            beam_size=5,
+            beam_size=max(1, _BEAM_SIZE),
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 500},
             initial_prompt=_INITIAL_PROMPT,
@@ -135,14 +220,28 @@ def transcribe(audio_path: Path, language: str = "ko") -> str:
             compression_ratio_threshold=2.4,
             log_prob_threshold=-1.0,
         )
-        text = " ".join(seg.text.strip() for seg in segments).strip()
+        segment_list = list(segments)
+        text = " ".join(seg.text.strip() for seg in segment_list).strip()
         if text.replace(".", "").strip() in _COMMON_FALSE_TRANSCRIPTS:
             logger.info("로컬 STT 흔한 무음 환각 필터링: %r", text)
             return ""
 
+        language_probability = float(getattr(info, "language_probability", 0.0) or 0.0)
+        if _API_FALLBACK_ON_WEAK_LOCAL:
+            if sounds_like_speech and not text:
+                logger.warning("로컬 STT가 발화 후보를 빈 텍스트로 반환해 API 폴백을 요청합니다.")
+                return None
+            if text and language_probability < _MIN_LANGUAGE_PROB:
+                logger.warning(
+                    "로컬 STT 언어 신뢰도가 낮아 API 폴백을 요청합니다. text=%r prob=%.2f",
+                    text,
+                    language_probability,
+                )
+                return None
+
         logger.info(
             "로컬 STT: %r (언어=%s, 신뢰도=%.2f)",
-            text, info.language, info.language_probability,
+            text, info.language, language_probability,
         )
         return text
 

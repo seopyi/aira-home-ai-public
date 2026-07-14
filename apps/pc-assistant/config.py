@@ -147,6 +147,12 @@ WAKE_DEBUG_TRANSCRIPTS = _env_bool("WAKE_DEBUG_TRANSCRIPTS", False)
 WAKE_ACK_MODE = _env_str("WAKE_ACK_MODE", "beep")
 WAKE_ACK_TEXT = _env_str("WAKE_ACK_TEXT", "네?")
 
+# 시맨틱 엔드포인팅: 침묵 중 부분 STT로 문장 완결 여부를 판단해
+# 말이 끝났으면 COMMAND_END_SILENCE_SEC(2.2초)를 다 기다리지 않고 조기 종료
+SEMANTIC_ENDPOINTING = _env_bool("SEMANTIC_ENDPOINTING", True)
+ENDPOINT_EARLY_SILENCE_SEC = _env_float("ENDPOINT_EARLY_SILENCE_SEC", 0.9)
+ENDPOINT_STT_MODEL = _env_str("ENDPOINT_STT_MODEL", "base")
+
 # 웨이크워드 화자 게이트: 목소리 프로필이 등록돼 있으면 주인/등록자 목소리에만 반응
 WAKE_SPEAKER_GATE = _env_bool("WAKE_SPEAKER_GATE", True)
 # 웨이크 클립은 짧아서(~0.5초) 명령 단계보다 관대한 최소 유사도를 쓴다.
