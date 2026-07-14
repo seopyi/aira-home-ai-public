@@ -112,8 +112,100 @@ def _loop() -> None:
             _check_all()
         except Exception:
             logger.exception("루틴 체크 오류")
+        try:
+            _maybe_nightly_reflection()
+        except Exception:
+            logger.exception("야간 반성 오류")
         _stop.wait(30)
     logger.info("루틴 스케줄러 종료")
+
+
+# ─────────────────────────────────────────────
+# 야간 반성 — 하루 대화에서 오래 기억할 사실을 추출해 장기 기억으로
+# ─────────────────────────────────────────────
+
+_REFLECTION_HOUR = int(os.getenv("REFLECTION_HOUR", "3"))
+
+
+def _reflection_marker_path():
+    from bootstrap import ensure_pc_assistant_on_path
+    ensure_pc_assistant_on_path()
+    from app_runtime import data_dir
+    return data_dir() / "last_reflection.txt"
+
+
+def _maybe_nightly_reflection() -> None:
+    """매일 REFLECTION_HOUR시에 어제 대화를 요약해 장기 기억으로 저장 (하루 1회)."""
+    now = datetime.now()
+    if now.hour != _REFLECTION_HOUR:
+        return
+    marker = _reflection_marker_path()
+    today = now.strftime("%Y-%m-%d")
+    try:
+        if marker.exists() and marker.read_text(encoding="utf-8").strip() == today:
+            return
+    except Exception:
+        pass
+
+    from bootstrap import ensure_pc_assistant_on_path
+    ensure_pc_assistant_on_path()
+
+    for user_id in set(_active_user_ids()) | {"default"}:
+        try:
+            _reflect_user(user_id)
+        except Exception:
+            logger.exception("반성 실패: user=%s", user_id)
+
+    try:
+        marker.write_text(today, encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _reflect_user(user_id: str) -> None:
+    from db.chat_history import load_recent_with_timestamps
+    rows = load_recent_with_timestamps(user_id=user_id, days=1, max_rows=120)
+    if len(rows) < 6:  # 대화가 거의 없던 날은 스킵
+        return
+
+    convo = "\n".join(
+        f"{'사용자' if r.get('role') == 'user' else 'ARIA'}: {str(r.get('content') or '')[:200]}"
+        for r in rows
+    )
+
+    from .assistant_service import _chat_backend
+    client, model, _is_local = _chat_backend()
+    if client is None:
+        return
+
+    resp = client.chat.completions.create(
+        model=model,
+        messages=[{
+            "role": "system",
+            "content": (
+                "아래는 사용자와 AI 비서의 어제 대화 기록이다. "
+                "사용자에 대해 오래 기억할 가치가 있는 사실만 골라 최대 5줄로 출력해. "
+                "형식: category|key|value (한 줄에 하나). "
+                "category는 preference, fact, habit, health, goal, relationship 중 하나. "
+                "일회성 잡담·이미 뻔한 내용은 제외. 기억할 게 없으면 NONE만 출력."
+            ),
+        }, {"role": "user", "content": convo[:6000]}],
+        max_tokens=300,
+        temperature=0.2,
+    )
+    raw = str(resp.choices[0].message.content or "").strip()
+    if not raw or raw.upper().startswith("NONE"):
+        return
+
+    from db.user_memory import save_memory
+    saved = 0
+    for line in raw.splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) == 3 and parts[1] and parts[2]:
+            save_memory(user_id, parts[0], parts[1], parts[2], source="nightly_reflection")
+            saved += 1
+    if saved:
+        logger.info("야간 반성: user=%s 기억 %d개 저장", user_id, saved)
 
 
 def _check_all() -> None:

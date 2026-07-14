@@ -147,6 +147,9 @@ WAKE_DEBUG_TRANSCRIPTS = _env_bool("WAKE_DEBUG_TRANSCRIPTS", False)
 WAKE_ACK_MODE = _env_str("WAKE_ACK_MODE", "beep")
 WAKE_ACK_TEXT = _env_str("WAKE_ACK_TEXT", "네?")
 
+# 연속 대화: 응답 후 이 시간(초) 동안 웨이크워드 없이 이어 말하기 가능. 0이면 끔
+FOLLOW_UP_WINDOW_SEC = _env_float("FOLLOW_UP_WINDOW_SEC", 6.0)
+
 # 풀듀플렉스: TTS 재생과 마이크 청취를 한 스트림에서 동시에 (AEC 에코 제거)
 # macOS(M4): brew install speexdsp && pip install speexdsp 후 true 권장
 # speexdsp 없이 true면 보수적 barge-in 모드로 동작 (에코 오탐 방지 게이트 강화)

@@ -379,7 +379,8 @@ def record_audio_vad(
     silence_duration: float = 2.0,
     vad_aggressiveness: int = 2,
     lead_in_audio: np.ndarray | None = None,
-) -> Path:
+    no_speech_timeout: float | None = None,
+) -> Path | None:
     """
     VAD 기반 녹음: 사용자가 말하는 동안 계속 듣다가
     일정 시간(기본 2초) 이상 조용하면 자동으로 종료.
@@ -388,8 +389,10 @@ def record_audio_vad(
 
     lead_in_audio: barge-in 등에서 이미 캡처된 발화(16kHz float32).
     녹음 결과 앞에 이어붙여 첫 마디가 유실되지 않게 한다.
+    no_speech_timeout: 이 시간(초) 안에 발화가 없으면 None 반환 (연속 대화 창).
     """
-    print("\n🎤 말씀하시면 됩니다. (잠깐 생각하는 정도의 침묵은 괜찮아요)")
+    if no_speech_timeout is None:
+        print("\n🎤 말씀하시면 됩니다. (잠깐 생각하는 정도의 침묵은 괜찮아요)")
 
     vad = webrtcvad.Vad(vad_aggressiveness)
     audio_frames: list[bytes] = []
@@ -525,6 +528,14 @@ def record_audio_vad(
                     ):
                         logger.info("Semantic endpoint: early stop after %.2fs silence", silence_elapsed)
                         break
+
+                # 연속 대화 창: 제한 시간 안에 발화가 없으면 조용히 포기
+                if (
+                    no_speech_timeout is not None
+                    and not speech_seen
+                    and (now - start_time) >= no_speech_timeout
+                ):
+                    return None
 
                 # 최소 1초 이상은 들어보고 판단 (너무 빨리 끊기지 않도록)
                 if (
@@ -1984,12 +1995,13 @@ def main():
 
         return interrupted
 
-    def _handle_transcribed_text(transcribed: str, session_id: str | None = None) -> None:
+    def _handle_transcribed_text(transcribed: str, session_id: str | None = None) -> bool:
+        """인식된 텍스트 처리. 반환값: 연속 대화를 이어갈지 여부."""
         nonlocal history
 
         if not transcribed or not transcribed.strip():
             print("   음성이 감지되지 않았습니다.")
-            return
+            return False
 
         normalized_text = _normalize_domain_text(transcribed)
         print(f"\n   📝 인식된 말: {normalized_text}")
@@ -2004,7 +2016,7 @@ def main():
         if compact_text in {re.sub(r"\s+", "", phrase) for phrase in _CANCEL_PHRASES}:
             logger.info("Cancel phrase detected, returning to standby: %r", normalized_text)
             print("   ↩ 대기 모드로 돌아갑니다.")
-            return
+            return False
 
         # ── 목소리 등록 트리거 (주인만 새 사용자 등록 가능) ──────────────────
         if _current_user_id[0] == _voice_profiles.owner_user_id:
@@ -2023,7 +2035,7 @@ def main():
                     "제 안내에 따라 말씀하신 문장을 읽어 주시면 돼요."
                 )
                 _speak_tts_interruptible(f"첫 번째: '{_ENROLL_PROMPTS[0]}'라고 말씀해 주세요.")
-                return
+                return True
 
         if not _is_valid_user_text(normalized_text):
             msg = _get_guard_response("noise")
@@ -2035,7 +2047,7 @@ def main():
                 except Exception as tts_err:
                     print(f"   ⚠ TTS 재생 실패: {tts_err}")
                     error_logger.exception("TTS error (noise response)")
-            return
+            return False
 
         _interrupted = [False]
 
@@ -2073,7 +2085,7 @@ def main():
                     save_turn(normalized_text, pc_msg)
                 except Exception:
                     pass
-                return
+                return True
         except Exception:
             pass
 
@@ -2095,6 +2107,9 @@ def main():
             lead_in = _last_barge_in_audio[0]
             _last_barge_in_audio[0] = None
             _process_command(lead_in_audio=lead_in)
+            return False  # 중첩 호출이 대화를 이어받음
+
+        return True
 
     def _process_command(
         prefilled_text: str | None = None,
@@ -2135,93 +2150,120 @@ def main():
             _acknowledge_wake()
             time.sleep(0.18)
 
-        audio_path = record_audio_vad(
-            max_duration=COMMAND_MAX_RECORD_SEC,
-            silence_duration=COMMAND_END_SILENCE_SEC,
-            vad_aggressiveness=2,
-            lead_in_audio=lead_in_audio,
-        )
+        try:
+            from config import FOLLOW_UP_WINDOW_SEC
+        except ImportError:
+            FOLLOW_UP_WINDOW_SEC = 0.0
 
-        # ── 등록 모드: 샘플 수집 중이면 명령 처리 건너뜀 ──────────────────────
-        if _enrolling[0] is not None:
-            try:
-                audio_data, sr = sf.read(str(audio_path), dtype="float32")
-                if audio_data.ndim > 1:
-                    audio_data = audio_data[:, 0]
-                state = _enrolling[0]
-                state["samples"].append((audio_data, sr))
-                idx = len(state["samples"])
-                needed = 5
-                if idx < needed:
-                    _speak_tts_interruptible(f"{idx + 1}번째: '{_ENROLL_PROMPTS[idx]}'라고 말씀해 주세요.")
-                else:
-                    raw_audio = [s for s, _ in state["samples"]]
-                    count = _voice_profiles.enroll(
-                        state["user_id"], state["name"], state["relation"],
-                        raw_audio, sr,
-                    )
-                    if count >= 3:
-                        _speak_tts_interruptible(f"{state['name']} 분 목소리가 등록됐어요! 앞으로 부르시면 바로 알아볼게요.")
-                        print(f"  ✅ 등록 완료: {state['name']} ({state['user_id']}) — 샘플 {count}개")
+        first_turn = True
+        while True:
+            if first_turn:
+                first_turn = False
+                audio_path = record_audio_vad(
+                    max_duration=COMMAND_MAX_RECORD_SEC,
+                    silence_duration=COMMAND_END_SILENCE_SEC,
+                    vad_aggressiveness=2,
+                    lead_in_audio=lead_in_audio,
+                )
+            else:
+                # ── 연속 대화 창: 응답 직후엔 웨이크워드 없이 이어 말하기 ────
+                if _wake_listener:
+                    _wake_listener.pause(duration=FOLLOW_UP_WINDOW_SEC + COMMAND_MAX_RECORD_SEC)
+                print(f"   💬 {int(FOLLOW_UP_WINDOW_SEC)}초 안에 이어서 말씀하시면 계속 들어요")
+                audio_path = record_audio_vad(
+                    max_duration=COMMAND_MAX_RECORD_SEC,
+                    silence_duration=COMMAND_END_SILENCE_SEC,
+                    vad_aggressiveness=2,
+                    no_speech_timeout=float(FOLLOW_UP_WINDOW_SEC),
+                )
+                if audio_path is None:
+                    print("   ↩ 대기 모드로 돌아갑니다.")
+                    break
+
+            # ── 등록 모드: 샘플 수집 중이면 명령 처리 건너뜀 ──────────────────
+            if _enrolling[0] is not None:
+                try:
+                    audio_data, sr = sf.read(str(audio_path), dtype="float32")
+                    if audio_data.ndim > 1:
+                        audio_data = audio_data[:, 0]
+                    state = _enrolling[0]
+                    state["samples"].append((audio_data, sr))
+                    idx = len(state["samples"])
+                    needed = 5
+                    if idx < needed:
+                        _speak_tts_interruptible(f"{idx + 1}번째: '{_ENROLL_PROMPTS[idx]}'라고 말씀해 주세요.")
                     else:
-                        _speak_tts_interruptible("등록 중 문제가 생겼어요. 다시 시도해 주세요.")
+                        raw_audio = [s for s, _ in state["samples"]]
+                        count = _voice_profiles.enroll(
+                            state["user_id"], state["name"], state["relation"],
+                            raw_audio, sr,
+                        )
+                        if count >= 3:
+                            _speak_tts_interruptible(f"{state['name']} 분 목소리가 등록됐어요! 앞으로 부르시면 바로 알아볼게요.")
+                            print(f"  ✅ 등록 완료: {state['name']} ({state['user_id']}) — 샘플 {count}개")
+                        else:
+                            _speak_tts_interruptible("등록 중 문제가 생겼어요. 다시 시도해 주세요.")
+                        _enrolling[0] = None
+                except Exception:
+                    error_logger.exception("Enrollment sample collection failed")
                     _enrolling[0] = None
-            except Exception:
-                error_logger.exception("Enrollment sample collection failed")
-                _enrolling[0] = None
-            finally:
-                audio_path.unlink(missing_ok=True)
-            return
-
-        transcribed = ""
-
-        # ── 화자 식별 + STT 병렬 실행 ───────────────────────────────────────
-        if _voice_profiles.has_profiles:
-            try:
-                audio_data, sr = sf.read(str(audio_path), dtype="float32")
-                if audio_data.ndim > 1:
-                    audio_data = audio_data[:, 0]
-
-                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-                    identify_future = executor.submit(_voice_profiles.identify, audio_data, sr)
-                    stt_future = executor.submit(transcribe_with_whisper, client, audio_path, session_id)
-
-                    identified_uid, identified_name, similarity = identify_future.result()
-
-                    if identified_uid == "unknown":
-                        stt_future.cancel()
-                        print(f"   🔒 등록된 목소리가 아닙니다. (유사도: {similarity:.0%})")
-                        audio_path.unlink(missing_ok=True)
-                        return
-
-                    _current_user_id[0] = identified_uid
-                    if identified_uid != _voice_profiles.owner_user_id:
-                        print(f"   👤 {identified_name} 으로 인식됨 (유사도: {similarity:.0%})")
-
-                    transcribed = stt_future.result()
-
-                    # 고신뢰도 발화로 프로필 자동 강화
-                    try:
-                        _voice_profiles.reinforce(identified_uid, audio_data, sr)
-                    except Exception:
-                        pass
-
-            except Exception:
-                error_logger.exception("Speaker identification path failed")
-                if _voice_profiles.has_profiles:
+                finally:
                     audio_path.unlink(missing_ok=True)
-                    print("   🔒 화자 식별 중 오류가 생겨 이번 명령은 처리하지 않았어요.")
-                    return
-        else:
-            try:
-                transcribed = transcribe_with_whisper(client, audio_path, session_id=session_id)
-            finally:
+                if _enrolling[0] is not None:
+                    continue  # 다음 샘플을 바로 이어서 녹음
+                break
+
+            transcribed = ""
+
+            # ── 화자 식별 + STT 병렬 실행 ───────────────────────────────────
+            if _voice_profiles.has_profiles:
+                try:
+                    audio_data, sr = sf.read(str(audio_path), dtype="float32")
+                    if audio_data.ndim > 1:
+                        audio_data = audio_data[:, 0]
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                        identify_future = executor.submit(_voice_profiles.identify, audio_data, sr)
+                        stt_future = executor.submit(transcribe_with_whisper, client, audio_path, session_id)
+
+                        identified_uid, identified_name, similarity = identify_future.result()
+
+                        if identified_uid == "unknown":
+                            stt_future.cancel()
+                            print(f"   🔒 등록된 목소리가 아닙니다. (유사도: {similarity:.0%})")
+                            audio_path.unlink(missing_ok=True)
+                            break
+
+                        _current_user_id[0] = identified_uid
+                        if identified_uid != _voice_profiles.owner_user_id:
+                            print(f"   👤 {identified_name} 으로 인식됨 (유사도: {similarity:.0%})")
+
+                        transcribed = stt_future.result()
+
+                        # 고신뢰도 발화로 프로필 자동 강화
+                        try:
+                            _voice_profiles.reinforce(identified_uid, audio_data, sr)
+                        except Exception:
+                            pass
+
+                except Exception:
+                    error_logger.exception("Speaker identification path failed")
+                    if _voice_profiles.has_profiles:
+                        audio_path.unlink(missing_ok=True)
+                        print("   🔒 화자 식별 중 오류가 생겨 이번 명령은 처리하지 않았어요.")
+                        break
+            else:
+                try:
+                    transcribed = transcribe_with_whisper(client, audio_path, session_id=session_id)
+                finally:
+                    audio_path.unlink(missing_ok=True)
+
+            if audio_path.exists():
                 audio_path.unlink(missing_ok=True)
 
-        if audio_path.exists():
-            audio_path.unlink(missing_ok=True)
-
-        _handle_transcribed_text(transcribed, session_id=session_id)
+            keep_going = _handle_transcribed_text(transcribed, session_id=session_id)
+            if keep_going is False or FOLLOW_UP_WINDOW_SEC <= 0:
+                break
         return
 
     try:

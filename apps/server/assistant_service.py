@@ -417,13 +417,88 @@ _pending_place_resolution: dict[str, dict[str, Any]] = {}
 # 세션별 마지막 NLP 엔티티 — 대명사("그거", "이거") 참조 해소용
 _session_last_entity: dict[str, str] = {}
 
+# 세션별 미완성 의도 — "알람 맞춰줘" → "몇 시에요?" → "7시" 흐름 유지용
+_session_pending: dict[str, dict[str, Any]] = {}
+
+
+# 음성 클라이언트는 턴마다 새 session_id를 만들기 때문에 세션 키만으로는
+# 턴 사이 컨텍스트가 유실된다 → session_id와 user_id 양쪽에 기록하고,
+# 읽을 때는 세션 우선 → user_id 폴백.
+def _ctx_set(store: dict[str, Any], session_key: str, user_id: str, value: Any) -> None:
+    store[session_key] = value
+    store[user_id] = value
+
+
+def _ctx_get(store: dict[str, Any], session_key: str, user_id: str) -> Any:
+    return store.get(session_key) or store.get(user_id)
+
+
+def _ctx_pop(store: dict[str, Any], session_key: str, user_id: str) -> None:
+    store.pop(session_key, None)
+    store.pop(user_id, None)
+
+
+def _try_resolve_pending(
+    pending: dict[str, Any],
+    text: str,
+    user_id: str,
+) -> tuple[str, bool] | None:
+    """
+    미완성 의도(pending)를 이번 발화로 완성 시도.
+    "몇 시에요?" → "내일 7시" 같은 짧은 답에서 시간을 뽑아 원래 의도를 실행.
+    시간 표현이 없으면 None (주제 전환으로 간주).
+    """
+    try:
+        from .nlp.date_parser import parse_datetime
+        dt = parse_datetime(text, now=now_local())
+    except Exception:
+        dt = None
+    if not dt:
+        return None
+
+    kind = str(pending.get("kind") or "")
+    title = str(pending.get("title") or "").strip()
+
+    try:
+        if kind == "event_add":
+            answer = _add_event_with_prealarm(
+                user_id=user_id,
+                title=title or "새 일정",
+                start_dt=dt,
+                duration_minutes=int(pending.get("duration") or 60),
+                location=pending.get("location"),
+            )
+            return answer, True
+
+        if kind == "reminder_set":
+            add_alarm(
+                user_id=user_id,
+                trigger_at=dt.isoformat(timespec="seconds"),
+                title=title or "알림",
+                alarm_type="reminder",
+            )
+            return f"{_format_alarm_datetime(dt)}에 알려드릴게요.", True
+
+        if kind == "routine_add":
+            from db.routines import add_routine
+            time_str = dt.strftime("%H:%M")
+            days = str(pending.get("days") or "all")
+            add_routine(user_id=user_id, title=title or "루틴", scheduled_time=time_str, days_of_week=days)
+            label = {"all": "매일", "0,1,2,3,4": "평일마다", "5,6": "주말마다"}.get(days, "매일")
+            return f"'{title}' 루틴을 {label} {time_str}에 추가했어요. 그 시간이 되면 먼저 알려드릴게요!", True
+    except Exception as e:
+        return f"처리 중 오류가 생겼어요: {e}", False
+
+    return None
+
+
 _PRONOUN_RE = re.compile(r"^(그거|이거|그것|이것|그게|이게|그걸|이걸)([도은는이가을를로]?)\s*")
 _PRONOUN_MID_RE = re.compile(r"(그거|이거|그것|이것|그게|이게|그걸|이걸)([도은는이가을를로]?)")
 
 
-def _resolve_pronouns(text: str, session_key: str) -> str:
+def _resolve_pronouns(text: str, session_key: str, user_id: str = "default") -> str:
     """직전 대화에서 언급된 엔티티로 대명사('그거', '이거' 등)를 치환한다."""
-    last = _session_last_entity.get(session_key)
+    last = _ctx_get(_session_last_entity, session_key, user_id)
     if not last:
         return text
     # 문두 대명사: "그거" → "<entity>" (조사 보존)
@@ -593,6 +668,14 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
         "description": "오늘의 일정/할일/알람 브리핑을 가져온다.",
         "parameters": {"type": "object", "properties": {}},
     }},
+    {"type": "function", "function": {
+        "name": "shopping_list",
+        "description": "장바구니(장보기 목록)를 관리한다. 사야 할 물건 추가/조회/구매완료/비우기.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["add", "list", "remove", "clear"]},
+            "items": {"type": "array", "items": {"type": "string"}, "description": "품목들 (add/remove 시)"},
+        }, "required": ["action"]},
+    }},
 ]
 
 
@@ -694,6 +777,26 @@ def _execute_tool(name: str, args: dict[str, Any], user_id: str) -> tuple[str, b
 
         if name == "get_today_briefing":
             return build_today_briefing_text(user_id=user_id), False
+
+        if name == "shopping_list":
+            from db.shopping import add_items, clear_items, list_items, remove_item
+            action = str(args.get("action") or "list")
+            items = [str(i) for i in (args.get("items") or [])]
+            if action == "add":
+                if not items:
+                    return "장바구니에 넣을 품목을 알려주세요.", False
+                added = add_items(user_id, items)
+                return (f"장바구니에 {', '.join(items)} 넣어뒀어요. 🛒", True) if added else ("이미 다 있는 항목이에요.", False)
+            if action == "remove":
+                count = sum(remove_item(user_id, i) for i in items)
+                return (f"{count}개 항목을 뺐어요. ✅", True) if count else ("장바구니에 없는 항목이에요.", False)
+            if action == "clear":
+                count = clear_items(user_id)
+                return (f"장바구니 {count}개를 비웠어요.", True) if count else ("장바구니가 이미 비어 있어요.", False)
+            rows = list_items(user_id)
+            if not rows:
+                return "장바구니가 비어 있어요.", False
+            return "장바구니: " + ", ".join(str(r["item"]) for r in rows), False
 
     except Exception as e:
         return f"'{name}' 실행 중 오류가 생겼어요: {e}", False
@@ -857,8 +960,7 @@ def _handle_general_chat(
     # 2. SAVE 마커 파싱 — 저장 가능 항목이 있으면 세션에 기록
     clean_answer, saveable = _parse_save_marker(raw)
     if saveable:
-        session_key = session_id or user_id
-        _session_saveable[session_key] = saveable
+        _ctx_set(_session_saveable, session_id or user_id, user_id, saveable)
 
     # 3. MEMORY 마커 파싱 — 사용자 언급 사실을 장기 기억 DB에 저장
     clean_answer = _parse_memory_markers(clean_answer, user_id)
@@ -1491,7 +1593,11 @@ def _add_event_with_prealarm(
 def _handle_nlp_event_add(result: ParseResult, user_id: str) -> tuple[str, bool]:
     title = result.title or "새 일정"
     if not result.datetime_:
-        return f"'{title}' 일정을 언제로 넣을까요? 날짜나 시간을 같이 말씀해 주세요.", False
+        _ctx_set(_session_pending, user_id, user_id, {
+            "kind": "event_add", "title": title,
+            "duration": result.duration_minutes or 60, "location": result.location,
+        })
+        return f"'{title}' 일정을 언제로 넣을까요? 날짜나 시간을 말씀해 주시면 바로 넣을게요.", False
 
     answer = _add_event_with_prealarm(
         user_id=user_id,
@@ -1516,7 +1622,10 @@ def _handle_nlp_task_add(result: ParseResult, user_id: str) -> tuple[str, bool]:
 
 def _handle_nlp_reminder_set(result: ParseResult, user_id: str) -> tuple[str, bool]:
     if not result.datetime_:
-        return "언제 알려드릴지 시간을 말씀해 주세요.", False
+        _ctx_set(_session_pending, user_id, user_id, {
+            "kind": "reminder_set", "title": result.title or "알림",
+        })
+        return "언제 알려드릴까요? 시간만 말씀하시면 돼요.", False
     title = result.title or "알림"
     add_alarm(
         user_id=user_id,
@@ -1721,7 +1830,7 @@ def _handle_nlp_context_save(
     세션 saveable이 있으면 그걸 쓰고, 없으면 history 마지막 assistant 메시지에서 추출.
     """
     session_key = session_id or user_id
-    saveable = _session_saveable.get(session_key)
+    saveable = _ctx_get(_session_saveable, session_key, user_id)
 
     if not saveable and history:
         for msg in reversed(history):
@@ -1881,16 +1990,20 @@ def _extract_routine_title(text: str) -> str:
 
 def _handle_routine_add(text: str, user_id: str) -> tuple[str, bool]:
     time_str = _extract_routine_time(text)
-    if not time_str:
-        return "몇 시 루틴으로 넣을까요? 예) '매일 9시에 운동 루틴 넣어줘'", False
-
-    title = _extract_routine_title(text)
 
     days = "all"
     if "평일" in text:
         days = "0,1,2,3,4"
     elif "주말" in text:
         days = "5,6"
+
+    if not time_str:
+        _ctx_set(_session_pending, user_id, user_id, {
+            "kind": "routine_add", "title": _extract_routine_title(text), "days": days,
+        })
+        return "몇 시 루틴으로 넣을까요? 시간만 말씀하시면 바로 등록할게요.", False
+
+    title = _extract_routine_title(text)
 
     try:
         from db.routines import add_routine
@@ -1931,6 +2044,74 @@ def _handle_routine_delete(text: str, user_id: str) -> tuple[str, bool]:
     if count == 0:
         return f"'{title}'와 맞는 루틴을 찾지 못했어요. '루틴 보여줘'로 목록 확인해봐요.", False
     return f"'{title}' 루틴을 삭제했어요.", True
+
+
+_SHOPPING_WORD_RE = re.compile(r"장바구니|장보기\s*목록|쇼핑\s*목록|장볼\s*거|장볼거")
+
+
+def _extract_shopping_items(text: str) -> list[str]:
+    """장바구니 명령에서 품목 추출. '우유랑 계란, 두부' → ['우유','계란','두부']"""
+    result = _SHOPPING_WORD_RE.sub(" ", text)
+    result = re.sub(r"추가해줘|추가해|넣어줘|넣어|담아줘|담아|올려줘|사야\s*해|사야\s*됨|에다가|에다|에도|에는|에", " ", result)
+    result = re.sub(r"\s+", " ", result).strip(" ,.?!")
+    if not result:
+        return []
+    parts = re.split(r",|랑\s|이랑\s|와\s|과\s|하고\s|그리고\s", result + " ")
+    return [p.strip(" ,랑이") for p in parts if p.strip(" ,")]
+
+
+def _handle_shopping_add(text: str, user_id: str) -> tuple[str, bool]:
+    items = _extract_shopping_items(text)
+    if not items:
+        return "장바구니에 뭘 넣을까요?", False
+    try:
+        from db.shopping import add_items
+        added = add_items(user_id, items)
+    except Exception as e:
+        return f"장바구니 저장 중 오류: {e}", False
+    if added == 0:
+        return "이미 장바구니에 다 있는 항목이에요.", False
+    return f"장바구니에 {', '.join(items)} 넣어뒀어요. 🛒", True
+
+
+def _handle_shopping_query(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from db.shopping import list_items
+        items = list_items(user_id)
+    except Exception:
+        return "장바구니를 불러오지 못했어요.", False
+    if not items:
+        return "장바구니가 비어 있어요. '장바구니에 우유 넣어줘'처럼 말하면 담아둘게요.", False
+    names = ", ".join(str(i["item"]) for i in items)
+    return f"장바구니에 {len(items)}개 있어요: {names}", False
+
+
+def _handle_shopping_remove(text: str, user_id: str) -> tuple[str, bool]:
+    # "장바구니에서 우유 빼줘" / "우유 샀어"
+    hint_text = _SHOPPING_WORD_RE.sub(" ", text)
+    hint_text = re.sub(r"에서|빼줘|빼|삭제해줘|삭제|지워줘|지워|샀어|샀음|샀어요|구매했어|처리해줘", " ", hint_text)
+    hint = re.sub(r"\s+", " ", hint_text).strip(" ,.?!")
+    if not hint:
+        return "장바구니에서 뭘 뺄까요?", False
+    try:
+        from db.shopping import remove_item
+        count = remove_item(user_id, hint)
+    except Exception:
+        return "장바구니 수정 중 오류가 생겼어요.", False
+    if count == 0:
+        return f"'{hint}'가 장바구니에 없어요.", False
+    return f"'{hint}' 뺐어요. 잘 샀네요! ✅", True
+
+
+def _handle_shopping_clear(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from db.shopping import clear_items
+        count = clear_items(user_id)
+    except Exception:
+        return "장바구니 비우기 중 오류가 생겼어요.", False
+    if count == 0:
+        return "장바구니가 이미 비어 있어요.", False
+    return f"장바구니 {count}개 항목을 비웠어요.", True
 
 
 def _handle_tapo_on(text: str, user_id: str) -> tuple[str, bool]:
@@ -2006,6 +2187,11 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         return "server_diagnostics", _handle_server_diagnostics(text, user_id)
 
     rules: list[tuple[str, str, Any, tuple[str, ...]]] = [
+        # ── 장바구니 — "넣어줘"가 일정/할일로 새지 않게 최상단
+        ("shopping_clear",  r"(장바구니|장보기\s*목록|쇼핑\s*목록).*(비워|초기화|다\s*지워|전부\s*지워)", _handle_shopping_clear, ()),
+        ("shopping_remove", r"(장바구니|장보기\s*목록|쇼핑\s*목록)에서\s*.+(빼|삭제|지워)|(장바구니|장보기\s*목록).*샀어", _handle_shopping_remove, ()),
+        ("shopping_query",  r"(장바구니|장보기\s*목록|쇼핑\s*목록|장볼\s*거).*(뭐|보여|알려|확인|있어|몇\s*개)", _handle_shopping_query, ()),
+        ("shopping_add",    r"(장바구니|장보기\s*목록|쇼핑\s*목록)(에|에다)?\s*.+(추가|넣어|담아|올려)|.+(장바구니|장보기\s*목록)(에|에다)?\s*(추가|넣어|담아)", _handle_shopping_add, ()),
         # ── Tapo가 music보다 먼저 — "불 켜줘"/"에어컨 틀어줘"가 음악으로 새지 않게.
         #    기기명+동사 인접 매칭이라 "불장난 틀어줘" 같은 곡명은 여기 안 걸림.
         ("tapo_on",     r"(불|조명|전등|무드등|전기|스마트플러그|플러그|전자기기|전자제품|거실|모니터|선풍기|에어컨|전기장판|히터|공기청정기|가습기)\s*(?:을|를|도|은|는)?\s*(켜|틀어|on)|스마트\s*(홈|기기|플러그).*(켜줘|켜|on)", _handle_tapo_on, ()),
@@ -2071,7 +2257,32 @@ def respond_to_user_text(
     session_key = session_id or user_id
 
     # ── 대명사 해소 ("그거 취소해줘" → "<마지막 엔티티> 취소해줘") ──────────
-    text = _resolve_pronouns(text, session_key)
+    text = _resolve_pronouns(text, session_key, user_id)
+
+    # ── 슬롯 되묻기: 직전 턴에서 "몇 시에요?"라고 물었으면 이번 답으로 완성 ──
+    pending = _ctx_get(_session_pending, session_key, user_id)
+    if pending:
+        _ctx_pop(_session_pending, session_key, user_id)
+        resolved = _try_resolve_pending(pending, text, user_id)
+        if resolved is not None:
+            answer, mutated = resolved
+            _save_turn_safe(text, answer, user_id)
+            payload = {
+                "handled": True,
+                "intent": f"pending_{pending.get('kind')}",
+                "answer": answer,
+                "mutated": mutated,
+                "checked_at": now_iso(),
+                "history_used": len(history or []),
+                "session_id": session_id,
+            }
+            if mutated:
+                try:
+                    payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
+                except Exception as exc:
+                    payload["post_sync_error"] = repr(exc)
+            return payload
+        # 시간 표현이 아니면 주제가 바뀐 것 — pending 버리고 정상 처리 계속
 
     # ── 복합 의도 분리 ("A하고 B해줘" → 순차 처리) ────────────────────────
     if not _no_split:
@@ -2225,7 +2436,7 @@ def respond_to_user_text(
         if not nlp_result.needs_gpt:
             # 엔티티를 세션에 기억 — 다음 대명사 해소에 사용
             if nlp_result.title:
-                _session_last_entity[session_key] = nlp_result.title
+                _ctx_set(_session_last_entity, session_key, user_id, nlp_result.title)
             nlp_answer, nlp_mutated = _dispatch_nlp_intent(
                 nlp_result, user_id, session_id=session_id, history=history
             )
@@ -2430,7 +2641,7 @@ def stream_assistant_response(
     if full_answer:
         clean_answer, saveable = _parse_save_marker(full_answer)
         if saveable:
-            _session_saveable[session_id or user_id] = saveable
+            _ctx_set(_session_saveable, session_id or user_id, user_id, saveable)
         clean_answer = _parse_memory_markers(clean_answer, user_id)
         try:
             from db.chat_history import save_turn
