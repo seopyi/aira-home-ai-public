@@ -25,11 +25,6 @@ _stop = threading.Event()
 
 def _make_encouragement(title: str) -> str:
     try:
-        from openai import OpenAI
-        api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
-        if not api_key:
-            raise ValueError("no key")
-
         now = datetime.now()
         hour = now.hour
         time_label = (
@@ -40,9 +35,14 @@ def _make_encouragement(title: str) -> str:
             "저녁" if hour < 22 else "밤"
         )
 
-        client = OpenAI(api_key=api_key)
+        # 로컬 LLM(Ollama) 우선, 없으면 OpenAI — 격려 문구는 로컬 모델로 충분
+        from .assistant_service import _chat_backend
+        client, model, _is_local = _chat_backend()
+        if client is None:
+            raise ValueError("no chat backend")
+
         resp = client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=model,
             messages=[{
                 "role": "system",
                 "content": (

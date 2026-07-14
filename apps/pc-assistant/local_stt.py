@@ -1,20 +1,27 @@
 """
-로컬 STT - faster-whisper 기반 (무료, 오프라인)
+로컬 STT - faster-whisper / mlx-whisper 기반 (무료, 오프라인)
 
 OpenAI Whisper API 대신 사용 → STT 비용 $0
 
-모델 크기별 특성 (CPU 기준):
+백엔드 (STT_BACKEND = auto | mlx | faster):
+  mlx    : Apple Silicon 전용 (Metal GPU 가속). M4에서 large-v3-turbo가
+           실시간 몇 배속으로 돌아 정확도·속도 모두 최상.
+           pip install mlx-whisper
+  faster : CPU (CTranslate2 int8). Windows/Linux/인텔맥.
+  auto   : macOS+Apple Silicon이고 mlx-whisper 설치돼 있으면 mlx, 아니면 faster.
+
+faster-whisper 모델 크기 (CPU 기준):
   tiny  : ~75MB, 한국어 정확도 낮음, 웨이크워드 전용
   base  : ~150MB, 한국어 95~97% 정확도, 일반 명령어 충분
   small : ~480MB, 한국어 98% 정확도, 느림
   medium: ~1.5GB, 거의 API 수준, 매우 느림 (N100 권장 아님)
-
-권장: base (균형잡힌 정확도 + 속도)
 """
 from __future__ import annotations
 
 import logging
 import os
+import platform
+import sys
 import threading
 from pathlib import Path
 
@@ -170,33 +177,76 @@ def transcribe_array_quick(audio: np.ndarray, sample_rate: int = 16000) -> str:
         return ""
 
 
+# ─────────────────────────────────────────────
+# MLX 백엔드 (Apple Silicon Metal 가속)
+# ─────────────────────────────────────────────
+
+_STT_BACKEND = os.getenv("STT_BACKEND", "auto").strip().lower()
+_MLX_STT_MODEL = os.getenv("MLX_STT_MODEL", "mlx-community/whisper-large-v3-turbo")
+_mlx_ready: bool | None = None
+
+
+def _use_mlx() -> bool:
+    global _mlx_ready
+    if _mlx_ready is not None:
+        return _mlx_ready
+    if _STT_BACKEND == "faster":
+        _mlx_ready = False
+        return False
+    is_apple_silicon = sys.platform == "darwin" and platform.machine() == "arm64"
+    if _STT_BACKEND == "auto" and not is_apple_silicon:
+        _mlx_ready = False
+        return False
+    try:
+        import mlx_whisper  # noqa: F401
+        _mlx_ready = True
+        logger.info("STT 백엔드: mlx-whisper (%s)", _MLX_STT_MODEL)
+    except ImportError:
+        if _STT_BACKEND == "mlx":
+            logger.warning("STT_BACKEND=mlx인데 mlx-whisper 미설치 → faster-whisper 사용. pip install mlx-whisper")
+        _mlx_ready = False
+    return _mlx_ready
+
+
+def _transcribe_mlx(audio_data: np.ndarray, language: str) -> str | None:
+    """mlx-whisper 전사. 실패 시 None (faster-whisper 폴백 신호)."""
+    try:
+        import mlx_whisper
+        result = mlx_whisper.transcribe(
+            audio_data,
+            path_or_hf_repo=_MLX_STT_MODEL,
+            language=language,
+            initial_prompt=_INITIAL_PROMPT,
+            condition_on_previous_text=False,
+        )
+        text = str(result.get("text") or "").strip()
+        if text.replace(".", "").strip() in _COMMON_FALSE_TRANSCRIPTS:
+            logger.info("MLX STT 흔한 무음 환각 필터링: %r", text)
+            return ""
+        logger.info("MLX STT: %r", text)
+        return text
+    except Exception:
+        logger.exception("MLX STT 오류 → faster-whisper 폴백")
+        return None
+
+
 def transcribe(audio_path: Path, language: str = "ko") -> str:
     """
-    faster-whisper로 음성 파일 → 텍스트 변환.
-
-    Parameters
-    ----------
-    audio_path : Path
-        WAV 파일 경로 (16kHz mono 권장)
-    language : str
-        언어 코드 (기본 "ko")
+    로컬 음성 파일 → 텍스트 변환.
+    Apple Silicon + mlx-whisper면 Metal 가속, 아니면 faster-whisper CPU.
 
     Returns
     -------
     str
-        인식된 텍스트. 실패 시 빈 문자열.
+        인식된 텍스트. 빈 문자열 = 무음/노이즈, None = API 폴백 신호.
     """
-    model = _get_model()
-    if model is None:
-        return None  # 모델 로드 실패 → None으로 API 폴백 신호
-
     try:
         audio_data, sr = sf.read(str(audio_path), dtype="float32")
         audio_data = _prepare_audio(audio_data, int(sr or 16000))
         if audio_data.ndim > 1:
             audio_data = audio_data.mean(axis=1)  # 스테레오 → 모노
 
-        # 16kHz 리샘플 (faster-whisper 요구)
+        # 16kHz 리샘플 (whisper 계열 공통 요구)
         if sr != 16000:
             try:
                 import scipy.signal as signal
@@ -205,7 +255,22 @@ def transcribe(audio_path: Path, language: str = "ko") -> str:
                 )
             except ImportError:
                 logger.warning("scipy 미설치 → 리샘플 생략. 정확도 저하 가능")
+    except Exception:
+        logger.exception("오디오 로드 오류")
+        return None
 
+    # ── MLX 경로: 대형 모델이라 신뢰도 폴백 로직 불필요, API 폴백도 안 씀 ──
+    if _use_mlx():
+        mlx_text = _transcribe_mlx(audio_data, language)
+        if mlx_text is not None:
+            return mlx_text
+        # mlx 오류 시 faster-whisper로 계속 진행
+
+    model = _get_model()
+    if model is None:
+        return None  # 모델 로드 실패 → None으로 API 폴백 신호
+
+    try:
         sounds_like_speech = _sounds_like_speech(audio_data, 16000)
 
         segments, info = model.transcribe(

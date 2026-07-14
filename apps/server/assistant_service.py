@@ -240,6 +240,57 @@ def _server_chat_model() -> str:
     return (os.getenv("ARIA_SERVER_CHAT_MODEL") or os.getenv("GPT_MODEL") or "gpt-4o-mini").strip() or "gpt-4o-mini"
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# 로컬 LLM (Ollama) — 설정돼 있고 살아 있으면 일반 대화를 로컬로 처리 (토큰 비용 0)
+# .env: LOCAL_LLM_CHAT_MODEL=qwen3:8b  /  LOCAL_LLM_URL=http://127.0.0.1:11434/v1
+# Ollama의 OpenAI 호환 API를 쓰므로 도구 호출까지 같은 코드 경로로 동작.
+# 실패 시 자동으로 OpenAI(gpt-4o-mini)로 폴백.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_ollama_status: dict[str, Any] = {"alive": False, "checked_at": 0.0}
+_OLLAMA_CHECK_INTERVAL = 60.0
+
+
+def _ollama_alive(base_url: str) -> bool:
+    now_ts = time.time()
+    if now_ts - _ollama_status["checked_at"] < _OLLAMA_CHECK_INTERVAL:
+        return bool(_ollama_status["alive"])
+    _ollama_status["checked_at"] = now_ts
+    try:
+        import urllib.request
+        root = base_url.rsplit("/v1", 1)[0]
+        with urllib.request.urlopen(f"{root}/api/tags", timeout=1.5) as resp:
+            _ollama_status["alive"] = resp.status == 200
+    except Exception:
+        _ollama_status["alive"] = False
+    return bool(_ollama_status["alive"])
+
+
+def _chat_backend() -> tuple[OpenAI | None, str, bool]:
+    """
+    (client, model, is_local) 반환.
+    로컬 LLM 설정 + Ollama 살아있음 → 로컬. 아니면 OpenAI. 둘 다 없으면 (None, "", False).
+    """
+    local_model = (os.getenv("LOCAL_LLM_CHAT_MODEL") or "").strip()
+    if local_model:
+        base_url = (os.getenv("LOCAL_LLM_URL") or "http://127.0.0.1:11434/v1").strip()
+        if _ollama_alive(base_url):
+            return OpenAI(base_url=base_url, api_key="ollama"), local_model, True
+
+    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    if not api_key:
+        return None, "", False
+    return OpenAI(api_key=api_key), _server_chat_model(), False
+
+
+def _openai_fallback_backend() -> tuple[OpenAI | None, str]:
+    """로컬 LLM 실패 시 쓸 OpenAI 백엔드."""
+    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    if not api_key:
+        return None, ""
+    return OpenAI(api_key=api_key), _server_chat_model()
+
+
 # 고정 인격 프롬프트 — 요청마다 동일해야 OpenAI 자동 프롬프트 캐싱(입력 50% 할인)이 적용된다.
 # 시각/일정/기억 같은 동적 내용은 절대 여기 넣지 말 것 → _build_dynamic_context()로.
 _STATIC_PERSONA = (
@@ -670,12 +721,10 @@ def _handle_general_chat(
     except Exception:
         pass
 
-    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
-    if not api_key:
+    client, model, is_local = _chat_backend()
+    if client is None:
         return None, False
 
-    client = OpenAI(api_key=api_key)
-    model = _server_chat_model()
     now = now_local()
     weekday_kr = "월화수목금토일"[now.weekday()]
     tool_hint = (
@@ -693,10 +742,9 @@ def _handle_general_chat(
     messages.extend(_trim_history_for_chat(history))
     messages.append({"role": "user", "content": text})
 
-    started = time.perf_counter()
-    try:
-        response = client.chat.completions.create(
-            model=model,
+    def _create(c: OpenAI, m: str):
+        return c.chat.completions.create(
+            model=m,
             messages=messages,
             tools=_TOOL_SCHEMAS,
             tool_choice="auto",
@@ -705,14 +753,34 @@ def _handle_general_chat(
             presence_penalty=0.15,
             frequency_penalty=0.10,
         )
+
+    started = time.perf_counter()
+    try:
+        response = _create(client, model)
     except Exception as exc:
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        log_gpt_usage(
-            user_id=user_id, feature="server_general_chat", model=model,
-            session_id=session_id, user_text=text,
-            latency_ms=latency_ms, request_status="error", error_message=repr(exc),
-        )
-        raise
+        if is_local:
+            # 로컬 LLM 실패 → OpenAI 폴백
+            logger_exc = repr(exc)
+            client2, model2 = _openai_fallback_backend()
+            if client2 is None:
+                raise
+            log_gpt_usage(
+                user_id=user_id, feature="local_llm_chat", model=model,
+                session_id=session_id, user_text=text,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                request_status="error", error_message=logger_exc,
+            )
+            client, model, is_local = client2, model2, False
+            started = time.perf_counter()
+            response = _create(client, model)
+        else:
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            log_gpt_usage(
+                user_id=user_id, feature="server_general_chat", model=model,
+                session_id=session_id, user_text=text,
+                latency_ms=latency_ms, request_status="error", error_message=repr(exc),
+            )
+            raise
 
     latency_ms = int((time.perf_counter() - started) * 1000)
     usage = getattr(response, "usage", None)
@@ -2267,14 +2335,12 @@ def stream_assistant_response(
     except Exception:
         pass
 
-    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
-    if not api_key:
+    client, model, is_local = _chat_backend()
+    if client is None:
         yield f"data: {json.dumps({'error': '서버의 일반 대화 모델이 아직 설정되지 않았어요.', 'done': True}, ensure_ascii=False)}\n\n"
         yield "data: [DONE]\n\n"
         return
 
-    client = OpenAI(api_key=api_key)
-    model = _server_chat_model()
     # 고정 인격을 첫 메시지로 분리 — 자동 프롬프트 캐싱 적용 (일반 대화와 접두사 공유)
     messages: list[dict[str, str]] = [
         {"role": "system", "content": _STATIC_PERSONA},
@@ -2318,9 +2384,9 @@ def stream_assistant_response(
             break
 
         return [chunk for chunk in output if chunk]
-    try:
-        stream = client.chat.completions.create(
-            model=model,
+    def _open_stream(c: OpenAI, m: str):
+        return c.chat.completions.create(
+            model=m,
             messages=messages,
             temperature=0.85,
             max_tokens=700,
@@ -2328,6 +2394,18 @@ def stream_assistant_response(
             frequency_penalty=0.10,
             stream=True,
         )
+
+    try:
+        try:
+            stream = _open_stream(client, model)
+        except Exception:
+            if not is_local:
+                raise
+            # 로컬 LLM 실패 → OpenAI 폴백
+            client2, model2 = _openai_fallback_backend()
+            if client2 is None:
+                raise
+            stream = _open_stream(client2, model2)
         for chunk in stream:
             delta_content = (chunk.choices[0].delta.content or "") if chunk.choices else ""
             if delta_content:

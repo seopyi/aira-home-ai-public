@@ -177,18 +177,29 @@ def volume(level: int) -> tuple[bool, str]:
     level = max(0, min(100, level))
     ok = _send_ipc({"command": ["set_property", "volume", level]})
     if not ok:
-        # mpv IPC 없으면 Windows 시스템 볼륨 조절
-        try:
-            from ctypes import cast, POINTER
-            from comtypes import CLSCTX_ALL  # type: ignore
-            from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume  # type: ignore
-            devices = AudioUtilities.GetSpeakers()
-            interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-            vol = cast(interface, POINTER(IAudioEndpointVolume))
-            vol.SetMasterVolumeLevelScalar(level / 100.0, None)
-            return True, f"볼륨을 {level}%로 설정했어요."
-        except Exception:
-            pass
+        # mpv IPC 없으면 OS 시스템 볼륨 조절
+        if os.name == "nt":
+            try:
+                from ctypes import cast, POINTER
+                from comtypes import CLSCTX_ALL  # type: ignore
+                from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume  # type: ignore
+                devices = AudioUtilities.GetSpeakers()
+                interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+                vol = cast(interface, POINTER(IAudioEndpointVolume))
+                vol.SetMasterVolumeLevelScalar(level / 100.0, None)
+                return True, f"볼륨을 {level}%로 설정했어요."
+            except Exception:
+                pass
+        else:
+            # macOS: osascript로 시스템 볼륨
+            try:
+                subprocess.run(
+                    ["osascript", "-e", f"set volume output volume {level}"],
+                    check=True, capture_output=True, timeout=3,
+                )
+                return True, f"볼륨을 {level}%로 설정했어요."
+            except Exception:
+                pass
     return ok, f"볼륨을 {level}%로 설정했어요." if ok else "볼륨 조절에 실패했어요."
 
 

@@ -1,12 +1,15 @@
 """
 PC 제어 모듈 — 웹사이트/앱 열기, 절전/잠금/종료.
 
-Windows 전용. 서버 왕복 없이 즉시 로컬 실행.
+Windows / macOS 지원. 서버 왕복 없이 즉시 로컬 실행.
 """
 from __future__ import annotations
 
 import subprocess
+import sys
 import webbrowser
+
+_IS_MAC = sys.platform == "darwin"
 
 _SITE_MAP: dict[str, str] = {
     "네이버": "https://naver.com",
@@ -33,7 +36,7 @@ _SITE_MAP: dict[str, str] = {
     "뤼튼": "https://wrtn.ai",
 }
 
-_APP_MAP: dict[str, str] = {
+_APP_MAP_WIN: dict[str, str] = {
     "카카오톡": "KakaoTalk.exe",
     "탐색기": "explorer.exe",
     "파일탐색기": "explorer.exe",
@@ -48,6 +51,24 @@ _APP_MAP: dict[str, str] = {
     "작업 관리자": "taskmgr.exe",
     "설정": "ms-settings:",
 }
+
+_APP_MAP_MAC: dict[str, str] = {
+    "카카오톡": "KakaoTalk",
+    "탐색기": "Finder",
+    "파일탐색기": "Finder",
+    "파인더": "Finder",
+    "메모장": "Notes",
+    "메모": "Notes",
+    "계산기": "Calculator",
+    "터미널": "Terminal",
+    "사파리": "Safari",
+    "크롬": "Google Chrome",
+    "설정": "System Settings",
+    "활성상태보기": "Activity Monitor",
+    "음악앱": "Music",
+}
+
+_APP_MAP: dict[str, str] = _APP_MAP_MAC if _IS_MAC else _APP_MAP_WIN
 
 
 def try_open_website(text: str) -> tuple[bool, str] | None:
@@ -70,7 +91,9 @@ def try_open_app(text: str) -> tuple[bool, str] | None:
     for keyword, exe in _APP_MAP.items():
         if keyword in text:
             try:
-                if exe.startswith("ms-"):
+                if _IS_MAC:
+                    subprocess.Popen(["open", "-a", exe])
+                elif exe.startswith("ms-"):
                     subprocess.Popen(["start", exe], shell=True)
                 else:
                     subprocess.Popen(exe, shell=True)
@@ -83,10 +106,13 @@ def try_open_app(text: str) -> tuple[bool, str] | None:
 def sleep_pc() -> tuple[bool, str]:
     """절전 모드."""
     try:
-        subprocess.Popen(
-            ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
-            shell=False,
-        )
+        if _IS_MAC:
+            subprocess.Popen(["pmset", "sleepnow"])
+        else:
+            subprocess.Popen(
+                ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
+                shell=False,
+            )
         return True, "절전 모드로 전환할게요. 잘 쉬세요! 😴"
     except Exception as e:
         return False, f"절전 모드 전환 실패: {e}"
@@ -95,15 +121,28 @@ def sleep_pc() -> tuple[bool, str]:
 def lock_pc() -> tuple[bool, str]:
     """화면 잠금."""
     try:
-        subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"], shell=False)
+        if _IS_MAC:
+            subprocess.Popen([
+                "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession",
+                "-suspend",
+            ])
+        else:
+            subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"], shell=False)
         return True, "화면을 잠갔어요."
     except Exception as e:
         return False, f"화면 잠금 실패: {e}"
 
 
 def shutdown_pc(delay_seconds: int = 30) -> tuple[bool, str]:
-    """PC 종료 예약."""
+    """PC 종료 (Windows: 예약 / macOS: 즉시 — 자동화 권한 필요)."""
     try:
+        if _IS_MAC:
+            # 시스템 이벤트 경유 정상 종료. 최초 1회 자동화 권한 허용 필요.
+            subprocess.run(
+                ["osascript", "-e", 'tell app "System Events" to shut down'],
+                check=True, capture_output=True,
+            )
+            return True, "지금 종료할게요."
         subprocess.run(
             f"shutdown /s /t {delay_seconds}", shell=True, check=True
         )
@@ -113,7 +152,9 @@ def shutdown_pc(delay_seconds: int = 30) -> tuple[bool, str]:
 
 
 def cancel_shutdown() -> tuple[bool, str]:
-    """예약된 종료 취소."""
+    """예약된 종료 취소 (Windows 전용 — macOS는 즉시 종료라 예약 없음)."""
+    if _IS_MAC:
+        return False, "맥에서는 종료 예약이 없어서 취소할 게 없어요."
     result = subprocess.run("shutdown /a", shell=True, capture_output=True)
     if result.returncode == 0:
         return True, "종료를 취소했어요."
