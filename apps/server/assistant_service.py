@@ -2006,14 +2006,17 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         return "server_diagnostics", _handle_server_diagnostics(text, user_id)
 
     rules: list[tuple[str, str, Any, tuple[str, ...]]] = [
-        ("music_play",   r".+(틀어줘|틀어|재생해줘|켜줘|플레이해줘)$|노래\s*(틀어|켜|재생)|음악\s*(틀어|켜|재생)", _handle_music_play, ()),
+        # ── Tapo가 music보다 먼저 — "불 켜줘"/"에어컨 틀어줘"가 음악으로 새지 않게.
+        #    기기명+동사 인접 매칭이라 "불장난 틀어줘" 같은 곡명은 여기 안 걸림.
+        ("tapo_on",     r"(불|조명|전등|무드등|전기|스마트플러그|플러그|전자기기|전자제품|거실|모니터|선풍기|에어컨|전기장판|히터|공기청정기|가습기)\s*(?:을|를|도|은|는)?\s*(켜|틀어|on)|스마트\s*(홈|기기|플러그).*(켜줘|켜|on)", _handle_tapo_on, ()),
+        ("tapo_off",    r"(불|조명|전등|무드등|전기|스마트플러그|플러그|전자기기|전자제품|거실|모니터|선풍기|에어컨|전기장판|히터|공기청정기|가습기)\s*(?:을|를|도|은|는)?\s*(꺼|off)|스마트\s*(홈|기기|플러그).*(꺼줘|꺼|off)|전자기기\s*다\s*꺼", _handle_tapo_off, ()),
+        ("tapo_status", r"(스마트|플러그|스마트홈|타포).*(상태|확인|목록|어때)|기기\s*(상태|확인|어때|뭐가)", _handle_tapo_status, ()),
+        # 켜줘는 기기 제어 단어라 music 종결 그룹에서 제외 — "노래 켜"는 아래 대안으로 커버
+        ("music_play",   r".+(틀어줘|틀어|재생해줘|플레이해줘)$|노래\s*(틀어|켜|재생)|음악\s*(틀어|켜|재생)", _handle_music_play, ()),
         ("music_pause",  r"(음악|노래).*(멈춰|일시정지|pause)|멈춰줘$|잠깐\s*멈춰", _handle_music_pause, ()),
         ("music_resume", r"(음악|노래).*(다시|계속|resume)|다시\s*(틀어|재생)", _handle_music_resume, ()),
         ("music_stop",   r"(음악|노래).*(꺼|종료|stop|그만)|음악\s*꺼줘", _handle_music_stop, ()),
         ("volume",       r"볼륨.*(올려|내려|높여|낮춰|크게|작게|\d+)|소리.*(올려|내려|키워|줄여|크게|작게)", _handle_volume, ()),
-        ("tapo_on",     r"(불|조명|전등|전기|스마트플러그|플러그|전자기기|전자제품|거실|모니터|선풍기|에어컨|전기장판|히터|공기청정기).*(켜줘|켜|on)|스마트\s*(홈|기기|플러그).*(켜줘|켜|on)", _handle_tapo_on, ()),
-        ("tapo_off",    r"(불|조명|전등|전기|스마트플러그|플러그|전자기기|전자제품|거실|모니터|선풍기|에어컨|전기장판|히터|공기청정기).*(꺼줘|꺼|off)|스마트\s*(홈|기기|플러그).*(꺼줘|꺼|off)|전자기기\s*다\s*꺼", _handle_tapo_off, ()),
-        ("tapo_status", r"(스마트|플러그|스마트홈|타포).*(상태|확인|목록|어때)|기기\s*(상태|확인|어때|뭐가)", _handle_tapo_status, ()),
         ("routine_add",    r"(매일|평일|주말)?.*(루틴|습관).*(추가|넣어|등록|기억|저장)|.*(시|시간).*루틴.*(넣어|추가|등록)", _handle_routine_add, ()),
         ("routine_query",  r"루틴.*(뭐|목록|보여|알려|확인|있어)|내\s*루틴|등록된\s*루틴", _handle_routine_query, ()),
         ("routine_delete", r"루틴.*(지워|삭제|없애|빼줘)|.*(루틴)\s*(취소|삭제|지워)", _handle_routine_delete, ()),

@@ -147,6 +147,11 @@ WAKE_DEBUG_TRANSCRIPTS = _env_bool("WAKE_DEBUG_TRANSCRIPTS", False)
 WAKE_ACK_MODE = _env_str("WAKE_ACK_MODE", "beep")
 WAKE_ACK_TEXT = _env_str("WAKE_ACK_TEXT", "네?")
 
+# 풀듀플렉스: TTS 재생과 마이크 청취를 한 스트림에서 동시에 (AEC 에코 제거)
+# macOS(M4): brew install speexdsp && pip install speexdsp 후 true 권장
+# speexdsp 없이 true면 보수적 barge-in 모드로 동작 (에코 오탐 방지 게이트 강화)
+FULL_DUPLEX = _env_bool("FULL_DUPLEX", False)
+
 # 시맨틱 엔드포인팅: 침묵 중 부분 STT로 문장 완결 여부를 판단해
 # 말이 끝났으면 COMMAND_END_SILENCE_SEC(2.2초)를 다 기다리지 않고 조기 종료
 SEMANTIC_ENDPOINTING = _env_bool("SEMANTIC_ENDPOINTING", True)

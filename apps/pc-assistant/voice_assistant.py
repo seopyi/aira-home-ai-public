@@ -1917,6 +1917,30 @@ def main():
 
         return False, None
 
+    def _try_full_duplex_speak(text: str) -> bool | None:
+        """
+        풀듀플렉스 경로: TTS PCM을 직접 재생하면서 동시에 청취 (AEC).
+        성공 시 interrupted 여부(bool), 사용 불가/실패 시 None (기존 경로 폴백).
+        """
+        try:
+            from config import FULL_DUPLEX
+            if not FULL_DUPLEX or not USE_LOCAL_TTS:
+                return None
+            import local_tts
+            from full_duplex import DuplexSpeaker
+            synth = local_tts.synth_pcm(text)
+            if synth is None:
+                return None
+            pcm, sr = synth
+            spk = DuplexSpeaker(input_device=INPUT_DEVICE, output_device=OUTPUT_DEVICE)
+            interrupted, captured = spk.play_and_listen(pcm, sr)
+            if interrupted:
+                _last_barge_in_audio[0] = captured
+            return interrupted
+        except Exception:
+            logger.debug("풀듀플렉스 경로 실패 → 기존 TTS 경로 폴백", exc_info=True)
+            return None
+
     def _speak_tts_interruptible(text: str, session_id: str | None = None) -> bool:
         restart_wake_listener = bool(_wake_listener and _wake_mode)
         if restart_wake_listener:
@@ -1924,6 +1948,17 @@ def main():
                 _wake_listener.stop()
             except Exception:
                 logger.debug("Failed to stop wake listener before TTS", exc_info=True)
+
+        # ── 풀듀플렉스: 말하면서 동시에 듣기 (가능하면) ─────────────────────
+        duplex_result = _try_full_duplex_speak(text)
+        if duplex_result is not None:
+            if restart_wake_listener:
+                try:
+                    _wake_listener.start()
+                    _wake_listener.pause(duration=0.4)
+                except Exception:
+                    logger.debug("Failed to restart wake listener after TTS", exc_info=True)
+            return duplex_result
 
         tts_thread = _threading.Thread(
             target=speak_tts,
