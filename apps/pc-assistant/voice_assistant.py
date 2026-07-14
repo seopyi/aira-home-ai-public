@@ -353,12 +353,16 @@ def record_audio_vad(
     max_duration: int = 20,
     silence_duration: float = 2.0,
     vad_aggressiveness: int = 2,
+    lead_in_audio: np.ndarray | None = None,
 ) -> Path:
     """
     VAD 기반 녹음: 사용자가 말하는 동안 계속 듣다가
     일정 시간(기본 2초) 이상 조용하면 자동으로 종료.
     webrtcvad를 사용해 사람 말 위주의 구간만 인식.
     짧은 생각 시간(1초 이내 정적)은 허용.
+
+    lead_in_audio: barge-in 등에서 이미 캡처된 발화(16kHz float32).
+    녹음 결과 앞에 이어붙여 첫 마디가 유실되지 않게 한다.
     """
     print("\n🎤 말씀하시면 됩니다. (잠깐 생각하는 정도의 침묵은 괜찮아요)")
 
@@ -372,6 +376,13 @@ def record_audio_vad(
     min_speech_frames = 5
     speech_frame_count = 0
     noise_floor = 0.003
+
+    # lead-in이 있으면 이미 발화가 시작된 상태로 간주 —
+    # 사용자가 lead-in 안에서 말을 끝냈어도 max_duration까지 기다리지 않게 한다.
+    if lead_in_audio is not None and getattr(lead_in_audio, "size", 0):
+        speech_seen = True
+        last_speech_at = start_time
+        speech_frame_count = int((lead_in_audio.size / float(SAMPLE_RATE)) / 0.02)
 
     stream_config = choose_input_stream_config(
         INPUT_DEVICE,
@@ -459,6 +470,8 @@ def record_audio_vad(
     audio_data = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32767.0
     if actual_sample_rate != SAMPLE_RATE:
         audio_data = resample_audio(audio_data, actual_sample_rate, SAMPLE_RATE)
+    if lead_in_audio is not None and getattr(lead_in_audio, "size", 0):
+        audio_data = np.concatenate([np.asarray(lead_in_audio, dtype=np.float32), audio_data])
     before_stats = audio_quality_stats(audio_data, SAMPLE_RATE)
     audio_data = _prepare_audio_for_stt(audio_data, SAMPLE_RATE)
     after_stats = audio_quality_stats(audio_data, SAMPLE_RATE)
@@ -1680,10 +1693,33 @@ def main():
             _wake_payload = payload if isinstance(payload, dict) else None
             _wake_event.set()
 
-        _wake_listener = WakeWordListener(on_wake=_on_wake)
+        def _wake_speaker_gate(audio, sample_rate: int) -> bool:
+            """웨이크 세그먼트가 등록된 목소리인지 검사. 프로필 없으면 통과."""
+            if not _voice_profiles.has_profiles:
+                return True
+            try:
+                uid, _name, sim = _voice_profiles.identify(audio, sample_rate)
+                if uid != "unknown":
+                    return True
+                # 웨이크 클립은 짧아서 정식 임계값에 못 미칠 수 있음 —
+                # 근접 유사도면 웨이크만 허용 (명령 단계에서 정식 재검증됨)
+                from config import WAKE_SPEAKER_MIN_SIM
+                if sim >= WAKE_SPEAKER_MIN_SIM:
+                    return True
+                print(f"  🔒 웨이크 무시 — 등록되지 않은 목소리 (유사도 {sim:.0%})", flush=True)
+                return False
+            except Exception:
+                return True
+
+        from config import WAKE_SPEAKER_GATE
+        _wake_listener = WakeWordListener(
+            on_wake=_on_wake,
+            verify_speaker=_wake_speaker_gate if WAKE_SPEAKER_GATE else None,
+        )
         _wake_listener.start()
         _wake_mode = True
-        print("  🎙  웨이크워드 활성: \"아리아\" 라고 부르면 시작해요")
+        gate_label = " (화자 게이트 ON)" if WAKE_SPEAKER_GATE and _voice_profiles.has_profiles else ""
+        print(f"  🎙  웨이크워드 활성: \"아리아\"/\"아리야\" 라고 부르면 시작해요{gate_label}")
     except Exception as _we:
         print(f"  ⚠  웨이크워드 비활성 ({_we})")
         print("     설치: pip install faster-whisper")
@@ -1703,6 +1739,9 @@ def main():
     # 연속 노이즈 카운터 — 첫 번째는 조용히 무시, 두 번째부터 짧은 안내
     _noise_count = 0
 
+    # 마지막 barge-in에서 캡처한 사용자 발화 (다음 녹음의 선두 버퍼)
+    _last_barge_in_audio: list = [None]
+
     def _stop_tts_playback() -> None:
         try:
             import local_tts
@@ -1714,7 +1753,12 @@ def main():
         except Exception:
             pass
 
-    def _watch_for_barge_in(tts_thread) -> bool:
+    def _watch_for_barge_in(tts_thread) -> tuple[bool, np.ndarray | None]:
+        """
+        TTS 재생 중 끼어들기 감시.
+        감지 시 즉시 TTS를 멈추고, 사용자가 말을 잇는 동안 최대 1.2초 이어서
+        캡처한 오디오(16kHz)를 함께 반환 — 끼어든 첫 마디가 유실되지 않게.
+        """
         vad = webrtcvad.Vad(2)
         frame_duration = 0.02
         stream_config = choose_input_stream_config(
@@ -1727,7 +1771,7 @@ def main():
         frame_size = int(actual_sample_rate * frame_duration)
         consecutive_speech = 0
         noise_floor = 0.003
-        recent_frames: deque[np.ndarray] = deque(maxlen=18)
+        recent_frames: deque[np.ndarray] = deque(maxlen=24)
         started_at = time.time()
 
         try:
@@ -1761,16 +1805,34 @@ def main():
                     else:
                         consecutive_speech = max(0, consecutive_speech - 1)
 
-                    if consecutive_speech >= 12:
+                    if consecutive_speech >= 9:
                         candidate = np.concatenate(list(recent_frames)) if recent_frames else frame
                         if _looks_like_barge_in_speech(candidate, sample_rate=actual_sample_rate):
                             logger.info("Barge-in detected during TTS")
-                            return True
+                            # 즉시 TTS 중지 — 사용자가 말하는 동안 스피커를 멈춘다
+                            _stop_tts_playback()
+                            # 전환 구간 발화 이어서 캡처 (다음 녹음의 선두 버퍼가 됨)
+                            captured: list[np.ndarray] = list(recent_frames)
+                            deadline = time.time() + 1.2
+                            while time.time() < deadline:
+                                try:
+                                    extra, _ = stream.read(frame_size)
+                                except Exception:
+                                    break
+                                extra = np.asarray(extra, dtype=np.float32)
+                                if extra.ndim > 1:
+                                    extra = extra[:, 0]
+                                if extra.size:
+                                    captured.append(extra.copy())
+                            audio = np.concatenate(captured) if captured else candidate
+                            if actual_sample_rate != SAMPLE_RATE:
+                                audio = resample_audio(audio, actual_sample_rate, SAMPLE_RATE)
+                            return True, audio
                         consecutive_speech = max(0, consecutive_speech - 4)
         except Exception:
             logger.debug("Barge-in monitor unavailable", exc_info=True)
 
-        return False
+        return False, None
 
     def _speak_tts_interruptible(text: str, session_id: str | None = None) -> bool:
         restart_wake_listener = bool(_wake_listener and _wake_mode)
@@ -1788,8 +1850,9 @@ def main():
         )
         tts_thread.start()
 
-        interrupted = _watch_for_barge_in(tts_thread)
+        interrupted, barge_audio = _watch_for_barge_in(tts_thread)
         if interrupted:
+            _last_barge_in_audio[0] = barge_audio
             _stop_tts_playback()
 
         tts_thread.join(timeout=2.0)
@@ -1910,12 +1973,15 @@ def main():
             pass
 
         if _interrupted[0]:
-            print('   목소리를 끊으셨군요. 말씀하시면 바로 들을게요.')
-            _process_command()
+            print('   목소리를 끊으셨군요. 계속 듣고 있어요.')
+            lead_in = _last_barge_in_audio[0]
+            _last_barge_in_audio[0] = None
+            _process_command(lead_in_audio=lead_in)
 
     def _process_command(
         prefilled_text: str | None = None,
         wake_payload: dict | None = None,
+        lead_in_audio: np.ndarray | None = None,
     ):
         """녹음 → 화자 인증 → Whisper → GPT → TTS 공통 처리"""
         nonlocal history
@@ -1955,6 +2021,7 @@ def main():
             max_duration=COMMAND_MAX_RECORD_SEC,
             silence_duration=COMMAND_END_SILENCE_SEC,
             vad_aggressiveness=2,
+            lead_in_audio=lead_in_audio,
         )
 
         # ── 등록 모드: 샘플 수집 중이면 명령 처리 건너뜀 ──────────────────────

@@ -79,15 +79,15 @@ IS_LINUX = sys.platform.startswith("linux")
 IS_RASPBERRY_PI = IS_LINUX
 
 
-INPUT_DEVICE = _env_audio_device("INPUT_DEVICE", 1)
+INPUT_DEVICE = _env_audio_device("INPUT_DEVICE", None)
 OUTPUT_DEVICE = _env_audio_device("OUTPUT_DEVICE", None)
 
 SAMPLE_RATE = _env_int("SAMPLE_RATE", 16000)
 CHANNELS = _env_int("CHANNELS", 1)
 RECORD_SECONDS = _env_int("RECORD_SECONDS", 5)
-COMMAND_END_SILENCE_SEC = _env_float("COMMAND_END_SILENCE_SEC", 1.8)
-COMMAND_MIN_SPEECH_SEC = _env_float("COMMAND_MIN_SPEECH_SEC", 0.7)
-COMMAND_MAX_RECORD_SEC = _env_int("COMMAND_MAX_RECORD_SEC", 14)
+COMMAND_END_SILENCE_SEC = _env_float("COMMAND_END_SILENCE_SEC", 2.2)
+COMMAND_MIN_SPEECH_SEC = _env_float("COMMAND_MIN_SPEECH_SEC", 0.55)
+COMMAND_MAX_RECORD_SEC = _env_int("COMMAND_MAX_RECORD_SEC", 18)
 
 WHISPER_MODEL = _env_str("WHISPER_MODEL", "whisper-1")
 GPT_MODEL = _env_str("GPT_MODEL", "gpt-4o-mini")
@@ -135,7 +135,7 @@ ARIA_TTS_BRIDGE_TOKEN = os.getenv("ARIA_TTS_BRIDGE_TOKEN", "").strip()
 ARIA_TTS_BRIDGE_TIMEOUT_SEC = _env_float("ARIA_TTS_BRIDGE_TIMEOUT_SEC", 10.0)
 ARIA_TTS_BRIDGE_FALLBACK = _env_bool("ARIA_TTS_BRIDGE_FALLBACK", False)
 
-LOCAL_STT_MODEL = _env_str("LOCAL_STT_MODEL", "base")
+LOCAL_STT_MODEL = _env_str("LOCAL_STT_MODEL", "small")
 WAKE_STT_MODEL = _env_str("WAKE_STT_MODEL", "base")
 WAKE_STT_BEAM_SIZE = _env_int("WAKE_STT_BEAM_SIZE", 3)
 LOCAL_TTS_VOICE = _env_str("LOCAL_TTS_VOICE", "ko-KR-SunHiNeural")
@@ -146,6 +146,12 @@ WAKE_DEBUG_TRANSCRIPTS = _env_bool("WAKE_DEBUG_TRANSCRIPTS", False)
 
 WAKE_ACK_MODE = _env_str("WAKE_ACK_MODE", "beep")
 WAKE_ACK_TEXT = _env_str("WAKE_ACK_TEXT", "네?")
+
+# 웨이크워드 화자 게이트: 목소리 프로필이 등록돼 있으면 주인/등록자 목소리에만 반응
+WAKE_SPEAKER_GATE = _env_bool("WAKE_SPEAKER_GATE", True)
+# 웨이크 클립은 짧아서(~0.5초) 명령 단계보다 관대한 최소 유사도를 쓴다.
+# 게이트를 통과해도 명령 녹음 단계에서 정식 임계값으로 다시 검증됨.
+WAKE_SPEAKER_MIN_SIM = _env_float("WAKE_SPEAKER_MIN_SIM", 0.68)
 
 MAX_HISTORY_PAIRS = _env_int("MAX_HISTORY_PAIRS", 6)
 

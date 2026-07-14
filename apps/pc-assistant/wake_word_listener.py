@@ -40,9 +40,12 @@ logger = logging.getLogger("wake_word")
 
 DEFAULT_KEYWORDS = [
     "아리아",
+    "아리야",
     "아리아야",
     "야 아리아",
+    "야 아리야",
     "헤이 아리아",
+    "헤이 아리야",
     "하이 아리아",
     "aria",
     "hey aria",
@@ -50,9 +53,12 @@ DEFAULT_KEYWORDS = [
 
 WAKE_ALIASES = [
     "아리아",
+    "아리야",
     "아리아야",
     "야 아리아",
+    "야 아리야",
     "헤이 아리아",
+    "헤이 아리야",
     "하이 아리아",
     "aria",
     "hey aria",
@@ -70,7 +76,9 @@ _RMS_THRESHOLD = 0.0024
 _LEAD_IN_FRAMES = 10
 _MIN_SPEECH_SECONDS = 0.16
 _FUZZY_MATCH_THRESHOLD = 0.82
-_WAKE_ONLY_MATCH_THRESHOLD = 0.78
+# "아리야"가 정식 별칭이 된 뒤로는 wake-only 우회 경로를 엄격하게 —
+# 이 경로가 낮으면 아무 3~7자 소리(음악, TV, 혼잣말)에 오탐한다.
+_WAKE_ONLY_MATCH_THRESHOLD = 0.86
 _SHORT_COMMANDS = {
     "네",
     "응",
@@ -108,11 +116,15 @@ class WakeWordListener:
         keywords: list[str] | None = None,
         vad_aggressiveness: int = 2,
         cooldown: float = COOLDOWN_SECONDS,
+        verify_speaker: Callable[[np.ndarray, int], bool] | None = None,
     ):
         self._on_wake = on_wake
         self._keywords = [self._normalize_text(k) for k in (keywords or DEFAULT_KEYWORDS)]
         self._vad_aggressiveness = vad_aggressiveness
         self._cooldown = cooldown
+        # 화자 게이트: (audio_16k, sample_rate) -> 주인/등록자 목소리면 True.
+        # None이면 게이트 비활성 (기존 동작 유지).
+        self._verify_speaker = verify_speaker
 
         self._running = False
         self._last_triggered_at = 0.0
@@ -161,7 +173,8 @@ class WakeWordListener:
         normalized = self._normalize_text(text)
         compact = self._compact_text(text)
 
-        for alias in WAKE_ALIASES:
+        # 긴 별칭 먼저 — "아리아야"가 "아리아"보다 먼저 매칭되어야 꼬리 명령이 깨지지 않는다
+        for alias in sorted(WAKE_ALIASES, key=len, reverse=True):
             norm_alias = self._normalize_text(alias)
             alias_compact = norm_alias.replace(" ", "")
 
@@ -516,6 +529,18 @@ class WakeWordListener:
 
             if matched_kw is None:
                 return
+
+            # ── 화자 게이트: 키워드가 맞아도 등록된 목소리가 아니면 무시 ──────
+            if self._verify_speaker is not None:
+                try:
+                    if not self._verify_speaker(audio, SAMPLE_RATE):
+                        logger.info(
+                            "Wake rejected by speaker gate: text=%r score=%.3f",
+                            normalized, match_score,
+                        )
+                        return
+                except Exception:
+                    logger.debug("Speaker gate error; allowing wake", exc_info=True)
 
             carry_over_text = command_text if self._looks_like_command_text(command_text, match_score) else None
             if command_text and not carry_over_text:

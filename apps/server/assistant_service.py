@@ -1109,7 +1109,7 @@ def _handle_nlp_event_add(result: ParseResult, user_id: str) -> tuple[str, bool]
     duration = result.duration_minutes or 60
     end_dt = start_dt + timedelta(minutes=duration)
 
-    add_event(
+    event_id = add_event(
         user_id=user_id,
         title=title,
         start_at=start_dt.isoformat(timespec="seconds"),
@@ -1119,7 +1119,26 @@ def _handle_nlp_event_add(result: ParseResult, user_id: str) -> tuple[str, bool]
     )
 
     time_str = _format_alarm_datetime(start_dt)
-    return f"'{title}' 일정을 {time_str}에 추가했어요.", True
+    answer = f"'{title}' 일정을 {time_str}에 추가했어요."
+
+    # ── 사전 알람 자동 생성: 약속 N분 전에 미리 알려주는 비서 동작 ──────────
+    lead_min = int(os.getenv("EVENT_PRE_ALARM_MINUTES", "30"))
+    if lead_min > 0:
+        pre_dt = start_dt - timedelta(minutes=lead_min)
+        if pre_dt > now_local() + timedelta(minutes=1):
+            try:
+                add_alarm(
+                    user_id=user_id,
+                    trigger_at=pre_dt.isoformat(timespec="seconds"),
+                    title=f"곧 일정: {title}",
+                    alarm_type="event_reminder",
+                    event_id=event_id,
+                )
+                answer += f" {lead_min}분 전에 미리 알려드릴게요."
+            except Exception:
+                pass
+
+    return answer, True
 
 
 def _handle_nlp_task_add(result: ParseResult, user_id: str) -> tuple[str, bool]:
