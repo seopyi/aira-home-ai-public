@@ -676,6 +676,13 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
             "items": {"type": "array", "items": {"type": "string"}, "description": "품목들 (add/remove 시)"},
         }, "required": ["action"]},
     }},
+    {"type": "function", "function": {
+        "name": "price_check",
+        "description": "상품의 온라인 최저가를 검색한다 (네이버 쇼핑 기준).",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "상품명, 예: 물티슈 100매"},
+        }, "required": ["query"]},
+    }},
 ]
 
 
@@ -797,6 +804,9 @@ def _execute_tool(name: str, args: dict[str, Any], user_id: str) -> tuple[str, b
             if not rows:
                 return "장바구니가 비어 있어요.", False
             return "장바구니: " + ", ".join(str(r["item"]) for r in rows), False
+
+        if name == "price_check":
+            return _handle_price_check(str(args.get("query") or ""), user_id)
 
     except Exception as e:
         return f"'{name}' 실행 중 오류가 생겼어요: {e}", False
@@ -2114,6 +2124,60 @@ def _handle_shopping_clear(text: str, user_id: str) -> tuple[str, bool]:
     return f"장바구니 {count}개 항목을 비웠어요.", True
 
 
+_PRICE_KEY_MISSING_MSG = (
+    "가격 조회를 하려면 네이버 쇼핑 API 키가 필요해요. "
+    "developers.naver.com에서 무료 발급 후 .env에 NAVER_CLIENT_ID/SECRET을 넣어주세요."
+)
+
+
+def _handle_price_check(text: str, user_id: str) -> tuple[str, bool]:
+    query = re.sub(
+        r"(의|이|가|는|은)?\s*(최저가|가격|얼마)(야|예요|임|지|인지|인가요|인데)?\s*"
+        r"(알려줘|알려주세요|확인해줘|찾아줘|검색해줘|해줘|봐줘|좀)?\s*[?.!]*\s*$",
+        "", text,
+    ).strip()
+    query = re.sub(r"^(그럼|근데|혹시|아|어)\s+", "", query).strip(" ,")
+    if not query:
+        return "어떤 상품 가격을 알아볼까요?", False
+    ensure_pc_assistant_on_path()
+    from price_checker import get_lowest_price, is_configured
+    if not is_configured():
+        return _PRICE_KEY_MISSING_MSG, False
+    result = get_lowest_price(query)
+    if not result:
+        return f"'{query}' 검색 결과를 찾지 못했어요.", False
+    return (
+        f"'{query}' 최저가는 {result['price']:,}원이에요 "
+        f"({result['mall']} · {result['title'][:30]}).",
+        False,
+    )
+
+
+def _handle_shopping_price(text: str, user_id: str) -> tuple[str, bool]:
+    """장바구니 전체 항목 최저가 합산."""
+    try:
+        from db.shopping import list_items
+        items = list_items(user_id)
+    except Exception:
+        return "장바구니를 불러오지 못했어요.", False
+    if not items:
+        return "장바구니가 비어 있어요.", False
+    ensure_pc_assistant_on_path()
+    from price_checker import get_lowest_price, is_configured
+    if not is_configured():
+        return _PRICE_KEY_MISSING_MSG, False
+    lines: list[str] = []
+    total = 0
+    for it in items[:8]:
+        r = get_lowest_price(str(it["item"]))
+        if r:
+            lines.append(f"• {it['item']}: {r['price']:,}원 ({r['mall']})")
+            total += r["price"]
+        else:
+            lines.append(f"• {it['item']}: 검색 결과 없음")
+    return f"장바구니 최저가 기준 약 {total:,}원이에요:\n" + "\n".join(lines), False
+
+
 def _handle_tapo_on(text: str, user_id: str) -> tuple[str, bool]:
     try:
         ensure_pc_assistant_on_path()
@@ -2187,7 +2251,9 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         return "server_diagnostics", _handle_server_diagnostics(text, user_id)
 
     rules: list[tuple[str, str, Any, tuple[str, ...]]] = [
-        # ── 장바구니 — "넣어줘"가 일정/할일로 새지 않게 최상단
+        # ── 가격/장바구니 — "넣어줘"/"알려줘"가 일정/할일로 새지 않게 최상단
+        ("shopping_price",  r"(장바구니|장보기\s*목록|쇼핑\s*목록).*(최저가|가격|얼마)", _handle_shopping_price, ()),
+        ("price_check",     r".+(최저가|얼마야|얼마예요|얼마임)\s*[?.!]*$|.+(최저가|가격)\s*(알려줘|찾아줘|검색해줘|확인해줘)", _handle_price_check, ("날씨", "기온", "온도", "시간", "몇 시")),
         ("shopping_clear",  r"(장바구니|장보기\s*목록|쇼핑\s*목록).*(비워|초기화|다\s*지워|전부\s*지워)", _handle_shopping_clear, ()),
         ("shopping_remove", r"(장바구니|장보기\s*목록|쇼핑\s*목록)에서\s*.+(빼|삭제|지워)|(장바구니|장보기\s*목록).*샀어", _handle_shopping_remove, ()),
         ("shopping_query",  r"(장바구니|장보기\s*목록|쇼핑\s*목록|장볼\s*거).*(뭐|보여|알려|확인|있어|몇\s*개)", _handle_shopping_query, ()),
