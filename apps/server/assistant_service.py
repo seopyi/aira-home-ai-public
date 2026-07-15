@@ -1685,8 +1685,27 @@ def _handle_nlp_event_query(result: ParseResult, user_id: str) -> tuple[str, boo
     return f"{date_label} 일정:\n" + "\n".join(lines), False
 
 
+def _routine_done_message(done: dict[str, Any]) -> str:
+    streak = int(done.get("streak") or 0)
+    msg = f"'{done['title']}' 루틴 완료! ✅"
+    if streak >= 2:
+        msg += f" {streak}일 연속이에요. 이 흐름 지켜봐요!"
+    return msg
+
+
 def _handle_nlp_task_done(result: ParseResult, user_id: str) -> tuple[str, bool]:
     title_hint = result.title
+
+    # "운동 했어"가 등록된 루틴이면 할일보다 루틴 완료를 우선 처리
+    if title_hint:
+        try:
+            from db.routines import mark_done_by_title
+            done = mark_done_by_title(user_id, title_hint)
+            if done:
+                return _routine_done_message(done), True
+        except Exception:
+            pass
+
     tasks = list_tasks(user_id=user_id, include_completed=False)
     if not tasks:
         return "완료할 할일이 없어요.", False
@@ -2027,7 +2046,7 @@ def _handle_routine_add(text: str, user_id: str) -> tuple[str, bool]:
 
 def _handle_routine_query(text: str, user_id: str) -> tuple[str, bool]:
     try:
-        from db.routines import list_routines
+        from db.routines import get_status, list_routines
         routines = list_routines(user_id)
     except Exception:
         return "루틴 목록을 불러오지 못했어요.", False
@@ -2035,12 +2054,43 @@ def _handle_routine_query(text: str, user_id: str) -> tuple[str, bool]:
     if not routines:
         return "아직 등록된 루틴이 없어요. '매일 9시에 운동 루틴 넣어줘'처럼 말하면 추가할게요.", False
 
+    # 오늘 완료 현황 + 스트릭 포함
+    try:
+        status = {s["id"]: s for s in get_status(user_id)}
+    except Exception:
+        status = {}
+
     days_label = {"all": "매일", "0,1,2,3,4": "평일", "5,6": "주말"}
     lines = []
+    done_count = 0
     for r in routines:
         d = days_label.get(r.get("days_of_week", "all"), "매일")
-        lines.append(f"• {r['scheduled_time']} {r['title']} ({d})")
-    return f"등록된 루틴 {len(routines)}개:\n" + "\n".join(lines), False
+        s = status.get(r["id"])
+        if s:
+            mark = "✅" if s["done"] else "⬜"
+            if s["done"]:
+                done_count += 1
+            streak = f" · {s['streak']}일 연속" if s["streak"] >= 2 else ""
+            lines.append(f"{mark} {r['scheduled_time']} {r['title']} ({d}){streak}")
+        else:
+            lines.append(f"— {r['scheduled_time']} {r['title']} ({d}, 오늘은 쉬는 날)")
+    header = f"등록된 루틴 {len(routines)}개"
+    if status:
+        header += f", 오늘 {done_count}/{len(status)} 완료"
+    return header + ":\n" + "\n".join(lines), False
+
+
+def _handle_routine_done(text: str, user_id: str) -> tuple[str, bool]:
+    """'운동 루틴 했어' — 명시적으로 루틴 완료 처리."""
+    title = _extract_routine_title(re.sub(r"했어(요)?|완료(했어)?|끝냈어|성공", " ", text))
+    try:
+        from db.routines import mark_done_by_title
+        done = mark_done_by_title(user_id, title)
+    except Exception:
+        return "루틴 완료 처리 중 오류가 생겼어요.", False
+    if not done:
+        return f"'{title}'와 맞는 루틴을 못 찾았어요. '루틴 보여줘'로 확인해봐요.", False
+    return _routine_done_message(done), True
 
 
 def _handle_routine_delete(text: str, user_id: str) -> tuple[str, bool]:
@@ -2270,7 +2320,8 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         ("music_stop",   r"(음악|노래).*(꺼|종료|stop|그만)|음악\s*꺼줘", _handle_music_stop, ()),
         ("volume",       r"볼륨.*(올려|내려|높여|낮춰|크게|작게|\d+)|소리.*(올려|내려|키워|줄여|크게|작게)", _handle_volume, ()),
         ("routine_add",    r"(매일|평일|주말)?.*(루틴|습관).*(추가|넣어|등록|기억|저장)|.*(시|시간).*루틴.*(넣어|추가|등록)", _handle_routine_add, ()),
-        ("routine_query",  r"루틴.*(뭐|목록|보여|알려|확인|있어)|내\s*루틴|등록된\s*루틴", _handle_routine_query, ()),
+        ("routine_done",   r"루틴\s*(했어|완료|끝냈어|성공)|(했어|완료했어)\s*루틴", _handle_routine_done, ()),
+        ("routine_query",  r"루틴.*(뭐|목록|보여|알려|확인|있어|현황|어때)|내\s*루틴|등록된\s*루틴", _handle_routine_query, ()),
         ("routine_delete", r"루틴.*(지워|삭제|없애|빼줘)|.*(루틴)\s*(취소|삭제|지워)", _handle_routine_delete, ()),
         ("server_runtime_status", r"(서버|시스템|런타임).*(상태|헬스|health)|알람\s*워커.*상태|watchdog.*상태", _handle_server_runtime_status, ()),
         ("server_diagnostics", r"서버\s*진단|시스템\s*진단|서버\s*점검|시스템\s*점검|맥\s*미니\s*진단|맥\s*미니\s*점검|전체\s*상태|종합\s*진단", _handle_server_diagnostics, ()), 

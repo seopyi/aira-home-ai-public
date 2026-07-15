@@ -66,39 +66,42 @@ def _make_encouragement(title: str) -> str:
 # 루틴 트리거
 # ─────────────────────────────────────────────
 
-def _trigger(routine: dict, user_id: str) -> None:
-    title = str(routine.get("title") or "루틴")
-    logger.info("루틴 트리거: %s (user=%s)", title, user_id)
-
-    message = _make_encouragement(title)
-
-    # FCM 푸시
+def _notify(user_id: str, push_title: str, message: str, chat_label: str) -> None:
+    """FCM 푸시 + 로컬 TTS + 채팅 기록 공통 발송."""
     try:
         from bootstrap import ensure_pc_assistant_on_path
         ensure_pc_assistant_on_path()
         from fcm_sender import send_push_to_user
-        send_push_to_user(
-            user_id=user_id,
-            title=f"⏰ {title} 시간이에요",
-            body=message,
-        )
-        logger.info("FCM 발송 완료: %s", title)
+        send_push_to_user(user_id=user_id, title=push_title, body=message)
     except Exception as e:
         logger.warning("FCM 발송 실패: %s", e)
 
-    # TTS 로컬 발화
     try:
         from tts_client import deliver_alert
         deliver_alert(message)
     except Exception as e:
         logger.warning("TTS 발화 실패: %s", e)
 
-    # 채팅 히스토리에도 기록 (iOS 대화창에서 볼 수 있게)
     try:
         from db.chat_history import save_turn
-        save_turn("(루틴 알림)", message, user_id=user_id)
+        save_turn(chat_label, message, user_id=user_id)
     except Exception:
         pass
+
+
+def _trigger(routine: dict, user_id: str) -> None:
+    title = str(routine.get("title") or "루틴")
+    logger.info("루틴 트리거: %s (user=%s)", title, user_id)
+
+    message = _make_encouragement(title)
+    _notify(user_id, f"⏰ {title} 시간이에요", message, "(루틴 알림)")
+
+    # 완료 추적 시작 — 넛지/스트릭의 기준점
+    try:
+        from db.routines import log_trigger
+        log_trigger(str(routine.get("id")), user_id)
+    except Exception:
+        logger.debug("루틴 트리거 로깅 실패", exc_info=True)
 
 
 # ─────────────────────────────────────────────
@@ -113,11 +116,128 @@ def _loop() -> None:
         except Exception:
             logger.exception("루틴 체크 오류")
         try:
+            _check_nudges()
+        except Exception:
+            logger.exception("넛지 체크 오류")
+        try:
+            _maybe_daily_push()
+        except Exception:
+            logger.exception("데일리 푸시 오류")
+        try:
             _maybe_nightly_reflection()
         except Exception:
             logger.exception("야간 반성 오류")
         _stop.wait(30)
     logger.info("루틴 스케줄러 종료")
+
+
+# ─────────────────────────────────────────────
+# 넛지 — 루틴 시간이 지났는데 완료가 안 되면 한 번 더 부드럽게
+# ─────────────────────────────────────────────
+
+_NUDGE_AFTER_MIN = int(os.getenv("ROUTINE_NUDGE_MIN", "45"))
+
+
+def _check_nudges() -> None:
+    if _NUDGE_AFTER_MIN <= 0:
+        return
+    from bootstrap import ensure_pc_assistant_on_path
+    ensure_pc_assistant_on_path()
+    from db.routines import get_pending_nudges, mark_nudged
+
+    for user_id in _active_user_ids():
+        for row in get_pending_nudges(user_id, _NUDGE_AFTER_MIN):
+            title = str(row.get("title") or "루틴")
+            message = (
+                f"아직 '{title}' 못 하셨죠? 괜찮아요 — "
+                f"지금이라도 10분만 해보면 오늘 루틴은 지킨 거예요. 💪"
+            )
+            _notify(user_id, f"🔔 {title}, 잊지 않으셨죠?", message, "(루틴 넛지)")
+            mark_nudged(str(row["log_id"]))
+            logger.info("넛지 발송: %s (user=%s)", title, user_id)
+
+
+# ─────────────────────────────────────────────
+# 아침 브리핑 / 저녁 리뷰 자동 발송
+# ─────────────────────────────────────────────
+
+_MORNING_TIME = os.getenv("MORNING_BRIEFING_TIME", "08:30").strip()
+_EVENING_TIME = os.getenv("EVENING_REVIEW_TIME", "22:30").strip()
+
+
+def _daily_marker_path(name: str):
+    from bootstrap import ensure_pc_assistant_on_path
+    ensure_pc_assistant_on_path()
+    from app_runtime import data_dir
+    return data_dir() / f"last_{name}.txt"
+
+
+def _should_send_daily(name: str, configured_time: str) -> bool:
+    """설정 시각이 지났고 오늘 아직 안 보냈으면 True (마커 기록까지 수행)."""
+    if not configured_time:
+        return False
+    now = datetime.now()
+    if now.strftime("%H:%M") < configured_time:
+        return False
+    marker = _daily_marker_path(name)
+    today = now.strftime("%Y-%m-%d")
+    try:
+        if marker.exists() and marker.read_text(encoding="utf-8").strip() == today:
+            return False
+        marker.write_text(today, encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def _routine_summary_line(user_id: str, date_str: str | None = None) -> str:
+    try:
+        from db.routines import get_status
+        status = get_status(user_id, date_str)
+    except Exception:
+        return ""
+    if not status:
+        return ""
+    done = [s for s in status if s["done"]]
+    parts = []
+    for s in status:
+        mark = "✅" if s["done"] else "⬜"
+        streak = f" ({s['streak']}일 연속)" if s["done"] and s["streak"] >= 2 else ""
+        parts.append(f"{mark} {s['title']}{streak}")
+    return f"루틴 {len(done)}/{len(status)} 완료 — " + " · ".join(parts)
+
+
+def _maybe_daily_push() -> None:
+    from bootstrap import ensure_pc_assistant_on_path
+    ensure_pc_assistant_on_path()
+
+    # 아침 브리핑: 오늘 일정 + 어제 루틴 성과
+    if _should_send_daily("morning_briefing", _MORNING_TIME):
+        for user_id in _active_user_ids():
+            try:
+                from .agenda_service import build_today_briefing_text
+                briefing = build_today_briefing_text(user_id=user_id)
+            except Exception:
+                briefing = ""
+            from datetime import timedelta
+            yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+            y_line = _routine_summary_line(user_id, yesterday)
+            message = briefing or "오늘도 좋은 하루 보내요!"
+            if y_line:
+                message += f"\n\n어제 {y_line}"
+            _notify(user_id, "🌅 아침 브리핑", message, "(아침 브리핑)")
+            logger.info("아침 브리핑 발송 (user=%s)", user_id)
+
+    # 저녁 리뷰: 오늘 루틴 결산
+    if _should_send_daily("evening_review", _EVENING_TIME):
+        for user_id in _active_user_ids():
+            line = _routine_summary_line(user_id)
+            if not line:
+                continue
+            done_all = "⬜" not in line
+            closing = "완벽한 하루였어요! 🎉" if done_all else "내일은 남은 것도 같이 채워봐요."
+            _notify(user_id, "🌙 오늘 하루 결산", f"오늘 {line}\n{closing}", "(저녁 리뷰)")
+            logger.info("저녁 리뷰 발송 (user=%s)", user_id)
 
 
 # ─────────────────────────────────────────────
