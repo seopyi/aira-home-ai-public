@@ -2,30 +2,27 @@ from __future__ import annotations
 
 import json
 import os
-import sys
-import tempfile
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from tests.test_support import ensure_test_import_paths, temporary_sqlite_database
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "apps" / "pc-assistant"))
 
-import config  # noqa: E402
+ensure_test_import_paths()
+
 from apps.server import assistant_service  # noqa: E402
+from aria_core.db import chat_history, qa_cache  # noqa: E402
+from aria_core.db import user_memory as canonical_user_memory  # noqa: E402
 from db.user_memory import fetch_memories, save_memory  # noqa: E402
 
 
 class IOSServerContractTests(unittest.TestCase):
     def test_memory_list_contains_stable_id(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            test_db = str(Path(tmp) / "aria-test.db")
-            with patch.object(config, "DB_PATH", test_db):
-                save_memory("ios-user", "fact", "테스트 키/한글", "테스트 값")
-                rows = fetch_memories("ios-user")
+        with temporary_sqlite_database():
+            self.assertEqual(save_memory.__module__, canonical_user_memory.__name__)
+            save_memory("ios-user", "fact", "테스트 키/한글", "테스트 값")
+            rows = fetch_memories("ios-user")
 
         self.assertEqual(len(rows), 1)
         self.assertIsInstance(rows[0].get("id"), str)
@@ -65,11 +62,11 @@ class IOSServerContractTests(unittest.TestCase):
 
         with (
             patch.object(assistant_service, "respond_to_user_text", return_value={"handled": False}),
-            patch("db.qa_cache.find_cached", return_value=None),
+            patch.object(qa_cache, "find_cached", return_value=None),
             patch.object(assistant_service, "OpenAI", FakeOpenAI),
             patch.object(assistant_service, "_build_server_general_prompt", return_value="prompt"),
-            patch("db.chat_history.save_turn"),
-            patch("db.qa_cache.save_qa"),
+            patch.object(chat_history, "save_turn"),
+            patch.object(qa_cache, "save_qa"),
             patch.object(
                 assistant_service,
                 "_parse_save_marker",
@@ -98,7 +95,7 @@ class IOSServerContractTests(unittest.TestCase):
     def test_stream_returns_readable_error_without_model_configuration(self) -> None:
         with (
             patch.object(assistant_service, "respond_to_user_text", return_value={"handled": False}),
-            patch("db.qa_cache.find_cached", return_value=None),
+            patch.object(qa_cache, "find_cached", return_value=None),
             patch.dict(os.environ, {"OPENAI_API_KEY": ""}),
         ):
             events = list(

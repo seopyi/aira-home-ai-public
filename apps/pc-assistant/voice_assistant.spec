@@ -6,11 +6,12 @@ from PyInstaller.utils.hooks import collect_all
 
 
 pc_dir = Path(SPECPATH).resolve()
+repo_root = pc_dir.parents[1]
 hooks_dir = pc_dir / "pyinstaller-hooks"
 entry_script = pc_dir / "voice_assistant_entry.py"
 
 datas = [
-    (str(pc_dir / "db" / "schema.sql"), "db"),
+    (str(repo_root / "aria_core" / "db" / "schema.sql"), "db"),
     (str(pc_dir / ".env.example"), "."),
     (str(pc_dir / ".env.desktop.example"), "."),
 ]
@@ -42,7 +43,7 @@ for package_name in [
 
 a = Analysis(
     [str(entry_script)],
-    pathex=[str(pc_dir)],
+    pathex=[str(repo_root), str(pc_dir)],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,

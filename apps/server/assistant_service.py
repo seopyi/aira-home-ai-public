@@ -12,7 +12,6 @@ from openai import OpenAI
 
 from .agenda_service import build_today_briefing_text
 from .maintenance_service import build_server_diagnostics, build_server_diagnostics_summary
-from .bootstrap import ensure_pc_assistant_on_path
 from .nlp import parse as nlp_parse, ParseResult, parse_date_range
 from .nlp.intent_classifier import Intent as NlpIntent
 from .planning_service import (
@@ -27,10 +26,8 @@ from .runtime import runtime_snapshot
 from .sqlite_backup import backup_runtime_config, create_backup, list_backups
 from .usage_service import log_gpt_usage
 
-ensure_pc_assistant_on_path()
-
-from day_planner import is_day_plan, plan_from_text  # noqa: E402
-from home_location import (  # noqa: E402
+from aria_core.planning.day import is_day_plan, plan_from_text
+from aria_core.location import (
     describe_current_home_location,
     get_current_home_address,
     get_current_home_location,
@@ -38,12 +35,12 @@ from home_location import (  # noqa: E402
     resolve_place_to_location,
     set_home_from_address,
 )
-from route_calculator import calculate_departure_time, get_route_times, parse_transport_hint  # noqa: E402
-from time_utils import now_iso, now_local  # noqa: E402
-from wake_planner import generate_wake_message, recommend_wake_time  # noqa: E402
-from weather_client import get_weather_report  # noqa: E402
-from stt_corrections import correct_stt_text  # noqa: E402
-from db.calendar import (  # noqa: E402
+from aria_core.planning.route import calculate_departure_time, get_route_times, parse_transport_hint
+from aria_core.time_utils import now_iso, now_local
+from aria_core.planning.wake import generate_wake_message, recommend_wake_time
+from aria_core.weather import get_weather_report
+from aria_core.text.stt_corrections import correct_stt_text
+from aria_core.db.calendar import (  # noqa: E402
     add_alarm, add_event, add_task, complete_task,
     delete_event, delete_task, list_alarms, list_events, list_tasks, update_event,
 )
@@ -332,11 +329,11 @@ def _build_dynamic_context(user_id: str, query_text: str | None = None) -> str:
     # 기억: 현재 발화와 관련 있는 것만 시맨틱 검색 (토큰 절약), 실패/부재 시 최근순 폴백
     memory_section = ""
     try:
-        from db.user_memory import fetch_memories, format_for_gpt
+        from aria_core.db.user_memory import fetch_memories, format_for_gpt
         memories: list[dict[str, Any]] = []
         if query_text:
             try:
-                from db.memory_search import search_memories
+                from aria_core.db.memory_search import search_memories
                 memories = search_memories(user_id, query_text, top_k=5)
             except Exception:
                 memories = []
@@ -480,7 +477,7 @@ def _try_resolve_pending(
             return f"{_format_alarm_datetime(dt)}에 알려드릴게요.", True
 
         if kind == "routine_add":
-            from db.routines import add_routine
+            from aria_core.db.routines import add_routine
             time_str = dt.strftime("%H:%M")
             days = str(pending.get("days") or "all")
             add_routine(user_id=user_id, title=title or "루틴", scheduled_time=time_str, days_of_week=days)
@@ -559,7 +556,7 @@ def _parse_memory_markers(text: str, user_id: str) -> str:
     if not matches:
         return text.strip()
     try:
-        from db.user_memory import save_memory
+        from aria_core.db.user_memory import save_memory
         for m in matches:
             category = m.group(1).strip()
             key = m.group(2).strip()
@@ -575,7 +572,7 @@ def _save_turn_safe(text: str, answer: str, user_id: str) -> None:
     if not answer:
         return
     try:
-        from db.chat_history import save_turn
+        from aria_core.db.chat_history import save_turn
         save_turn(text, answer, user_id=user_id)
     except Exception:
         pass
@@ -732,14 +729,12 @@ def _execute_tool(name: str, args: dict[str, Any], user_id: str) -> tuple[str, b
             query = str(args.get("query") or "").strip()
             if not query:
                 return "무슨 노래를 틀지 알려주세요.", False
-            ensure_pc_assistant_on_path()
-            from music_player import play
+            from aria_core.integrations.music import play
             ok, msg = play(query)
             return msg, ok
 
         if name == "music_control":
-            ensure_pc_assistant_on_path()
-            import music_player
+            from aria_core.integrations import music as music_player
             action = str(args.get("action") or "")
             fn = {"pause": music_player.pause, "resume": music_player.resume,
                   "stop": music_player.stop}.get(action)
@@ -749,8 +744,7 @@ def _execute_tool(name: str, args: dict[str, Any], user_id: str) -> tuple[str, b
             return msg, ok
 
         if name == "set_volume":
-            ensure_pc_assistant_on_path()
-            import music_player
+            from aria_core.integrations import music as music_player
             if args.get("level") is not None:
                 ok, msg = music_player.volume(int(args["level"]))
             elif args.get("direction") == "up":
@@ -777,7 +771,7 @@ def _execute_tool(name: str, args: dict[str, Any], user_id: str) -> tuple[str, b
                 return "루틴 시간은 HH:MM 형식으로 알려주세요.", False
             days_map = {"all": "all", "weekday": "0,1,2,3,4", "weekend": "5,6"}
             days = days_map.get(str(args.get("days") or "all"), "all")
-            from db.routines import add_routine
+            from aria_core.db.routines import add_routine
             add_routine(user_id=user_id, title=title, scheduled_time=time_str, days_of_week=days)
             label = {"all": "매일", "0,1,2,3,4": "평일마다", "5,6": "주말마다"}[days]
             return f"'{title}' 루틴을 {label} {time_str}에 등록했어요.", True
@@ -786,7 +780,7 @@ def _execute_tool(name: str, args: dict[str, Any], user_id: str) -> tuple[str, b
             return build_today_briefing_text(user_id=user_id), False
 
         if name == "shopping_list":
-            from db.shopping import add_items, clear_items, list_items, remove_item
+            from aria_core.db.shopping import add_items, clear_items, list_items, remove_item
             action = str(args.get("action") or "list")
             items = [str(i) for i in (args.get("items") or [])]
             if action == "add":
@@ -827,7 +821,7 @@ def _handle_general_chat(
     """
     # 1. QA 캐시 체크 — 비슷한 질문이 있으면 GPT 없이 반환
     try:
-        from db.qa_cache import find_cached
+        from aria_core.db.qa_cache import find_cached
         cached = find_cached(text)
         if cached:
             return cached, False
@@ -980,7 +974,7 @@ def _handle_general_chat(
 
     # 4. 채팅 히스토리 DB 저장 (다음 대화에서 맥락 유지)
     try:
-        from db.chat_history import save_turn
+        from aria_core.db.chat_history import save_turn
         save_turn(text, clean_answer, user_id=user_id)
     except Exception:
         pass
@@ -988,7 +982,7 @@ def _handle_general_chat(
     # 5. QA 캐시에 저장 — 도구를 쓴 턴(실행 명령)은 캐시하지 않는다
     if not used_tools:
         try:
-            from db.qa_cache import save_qa
+            from aria_core.db.qa_cache import save_qa
             save_qa(text, clean_answer)
         except Exception:
             pass
@@ -1047,8 +1041,7 @@ def _tapo_trigger_async(mode: str) -> None:
     import threading
     def _run():
         try:
-            ensure_pc_assistant_on_path()
-            from tapo_controller import get_controller
+            from aria_core.integrations.tapo import get_controller
             ctrl = get_controller()
             if not ctrl.is_available:
                 return
@@ -1699,7 +1692,7 @@ def _handle_nlp_task_done(result: ParseResult, user_id: str) -> tuple[str, bool]
     # "운동 했어"가 등록된 루틴이면 할일보다 루틴 완료를 우선 처리
     if title_hint:
         try:
-            from db.routines import mark_done_by_title
+            from aria_core.db.routines import mark_done_by_title
             done = mark_done_by_title(user_id, title_hint)
             if done:
                 return _routine_done_message(done), True
@@ -1824,7 +1817,7 @@ def _handle_nlp_event_update(result: ParseResult, user_id: str) -> tuple[str, bo
 
 def _handle_memory_query(_: str, user_id: str) -> tuple[str, bool]:
     try:
-        from db.user_memory import fetch_memories, format_for_user
+        from aria_core.db.user_memory import fetch_memories, format_for_user
         memories = fetch_memories(user_id, limit=30)
         return format_for_user(memories), False
     except Exception:
@@ -1833,7 +1826,7 @@ def _handle_memory_query(_: str, user_id: str) -> tuple[str, bool]:
 
 def _handle_memory_forget(text: str, user_id: str) -> tuple[str, bool]:
     try:
-        from db.user_memory import forget_all, fetch_memories
+        from aria_core.db.user_memory import forget_all, fetch_memories
         count = forget_all(user_id)
         if count:
             return f"기억하고 있던 것들 {count}개를 모두 지웠어요.", True
@@ -1939,7 +1932,7 @@ def _handle_music_play(text: str, user_id: str) -> tuple[str, bool]:
     if not query:
         return "어떤 노래를 틀까요?", False
     try:
-        from music_player import play
+        from aria_core.integrations.music import play
         ok, msg = play(query)
         return msg, ok
     except Exception as e:
@@ -1948,7 +1941,7 @@ def _handle_music_play(text: str, user_id: str) -> tuple[str, bool]:
 
 def _handle_music_pause(_: str, user_id: str) -> tuple[str, bool]:
     try:
-        from music_player import pause
+        from aria_core.integrations.music import pause
         _, msg = pause()
         return msg, False
     except Exception:
@@ -1957,7 +1950,7 @@ def _handle_music_pause(_: str, user_id: str) -> tuple[str, bool]:
 
 def _handle_music_resume(_: str, user_id: str) -> tuple[str, bool]:
     try:
-        from music_player import resume
+        from aria_core.integrations.music import resume
         _, msg = resume()
         return msg, False
     except Exception:
@@ -1966,7 +1959,7 @@ def _handle_music_resume(_: str, user_id: str) -> tuple[str, bool]:
 
 def _handle_music_stop(_: str, user_id: str) -> tuple[str, bool]:
     try:
-        from music_player import stop
+        from aria_core.integrations.music import stop
         _, msg = stop()
         return msg, False
     except Exception:
@@ -1975,7 +1968,7 @@ def _handle_music_stop(_: str, user_id: str) -> tuple[str, bool]:
 
 def _handle_volume(text: str, user_id: str) -> tuple[str, bool]:
     try:
-        from music_player import volume_up, volume_down, volume as set_volume
+        from aria_core.integrations.music import volume_up, volume_down, volume as set_volume
         if "올려" in text or "높여" in text or "크게" in text:
             m = re.search(r"(\d+)", text)
             step = int(m.group(1)) if m else 10
@@ -2035,7 +2028,7 @@ def _handle_routine_add(text: str, user_id: str) -> tuple[str, bool]:
     title = _extract_routine_title(text)
 
     try:
-        from db.routines import add_routine
+        from aria_core.db.routines import add_routine
         add_routine(user_id=user_id, title=title, scheduled_time=time_str, days_of_week=days)
     except Exception as e:
         return f"루틴 저장 중 오류가 생겼어요: {e}", False
@@ -2046,7 +2039,7 @@ def _handle_routine_add(text: str, user_id: str) -> tuple[str, bool]:
 
 def _handle_routine_query(text: str, user_id: str) -> tuple[str, bool]:
     try:
-        from db.routines import get_status, list_routines
+        from aria_core.db.routines import get_status, list_routines
         routines = list_routines(user_id)
     except Exception:
         return "루틴 목록을 불러오지 못했어요.", False
@@ -2084,7 +2077,7 @@ def _handle_routine_done(text: str, user_id: str) -> tuple[str, bool]:
     """'운동 루틴 했어' — 명시적으로 루틴 완료 처리."""
     title = _extract_routine_title(re.sub(r"했어(요)?|완료(했어)?|끝냈어|성공", " ", text))
     try:
-        from db.routines import mark_done_by_title
+        from aria_core.db.routines import mark_done_by_title
         done = mark_done_by_title(user_id, title)
     except Exception:
         return "루틴 완료 처리 중 오류가 생겼어요.", False
@@ -2096,7 +2089,7 @@ def _handle_routine_done(text: str, user_id: str) -> tuple[str, bool]:
 def _handle_routine_delete(text: str, user_id: str) -> tuple[str, bool]:
     title = _extract_routine_title(text)
     try:
-        from db.routines import delete_routine_by_title
+        from aria_core.db.routines import delete_routine_by_title
         count = delete_routine_by_title(user_id=user_id, title_hint=title)
     except Exception:
         return "루틴 삭제 중 오류가 생겼어요.", False
@@ -2125,7 +2118,7 @@ def _handle_shopping_add(text: str, user_id: str) -> tuple[str, bool]:
     if not items:
         return "장바구니에 뭘 넣을까요?", False
     try:
-        from db.shopping import add_items
+        from aria_core.db.shopping import add_items
         added = add_items(user_id, items)
     except Exception as e:
         return f"장바구니 저장 중 오류: {e}", False
@@ -2136,7 +2129,7 @@ def _handle_shopping_add(text: str, user_id: str) -> tuple[str, bool]:
 
 def _handle_shopping_query(text: str, user_id: str) -> tuple[str, bool]:
     try:
-        from db.shopping import list_items
+        from aria_core.db.shopping import list_items
         items = list_items(user_id)
     except Exception:
         return "장바구니를 불러오지 못했어요.", False
@@ -2154,7 +2147,7 @@ def _handle_shopping_remove(text: str, user_id: str) -> tuple[str, bool]:
     if not hint:
         return "장바구니에서 뭘 뺄까요?", False
     try:
-        from db.shopping import remove_item
+        from aria_core.db.shopping import remove_item
         count = remove_item(user_id, hint)
     except Exception:
         return "장바구니 수정 중 오류가 생겼어요.", False
@@ -2165,7 +2158,7 @@ def _handle_shopping_remove(text: str, user_id: str) -> tuple[str, bool]:
 
 def _handle_shopping_clear(text: str, user_id: str) -> tuple[str, bool]:
     try:
-        from db.shopping import clear_items
+        from aria_core.db.shopping import clear_items
         count = clear_items(user_id)
     except Exception:
         return "장바구니 비우기 중 오류가 생겼어요.", False
@@ -2189,8 +2182,7 @@ def _handle_price_check(text: str, user_id: str) -> tuple[str, bool]:
     query = re.sub(r"^(그럼|근데|혹시|아|어)\s+", "", query).strip(" ,")
     if not query:
         return "어떤 상품 가격을 알아볼까요?", False
-    ensure_pc_assistant_on_path()
-    from price_checker import get_lowest_price, is_configured
+    from aria_core.integrations.price import get_lowest_price, is_configured
     if not is_configured():
         return _PRICE_KEY_MISSING_MSG, False
     result = get_lowest_price(query)
@@ -2206,14 +2198,13 @@ def _handle_price_check(text: str, user_id: str) -> tuple[str, bool]:
 def _handle_shopping_price(text: str, user_id: str) -> tuple[str, bool]:
     """장바구니 전체 항목 최저가 합산."""
     try:
-        from db.shopping import list_items
+        from aria_core.db.shopping import list_items
         items = list_items(user_id)
     except Exception:
         return "장바구니를 불러오지 못했어요.", False
     if not items:
         return "장바구니가 비어 있어요.", False
-    ensure_pc_assistant_on_path()
-    from price_checker import get_lowest_price, is_configured
+    from aria_core.integrations.price import get_lowest_price, is_configured
     if not is_configured():
         return _PRICE_KEY_MISSING_MSG, False
     lines: list[str] = []
@@ -2230,8 +2221,7 @@ def _handle_shopping_price(text: str, user_id: str) -> tuple[str, bool]:
 
 def _handle_tapo_on(text: str, user_id: str) -> tuple[str, bool]:
     try:
-        ensure_pc_assistant_on_path()
-        from tapo_controller import get_controller
+        from aria_core.integrations.tapo import get_controller
         ctrl = get_controller()
         if not ctrl.is_available:
             return "Tapo 설정이 없어요. .env에 TAPO_EMAIL, TAPO_PASSWORD, TAPO_DEVICE_IP_기기명을 추가해주세요.", False
@@ -2249,8 +2239,7 @@ def _handle_tapo_on(text: str, user_id: str) -> tuple[str, bool]:
 
 def _handle_tapo_off(text: str, user_id: str) -> tuple[str, bool]:
     try:
-        ensure_pc_assistant_on_path()
-        from tapo_controller import get_controller
+        from aria_core.integrations.tapo import get_controller
         ctrl = get_controller()
         if not ctrl.is_available:
             return "Tapo 설정이 없어요. .env에 TAPO_EMAIL, TAPO_PASSWORD, TAPO_DEVICE_IP_기기명을 추가해주세요.", False
@@ -2268,8 +2257,7 @@ def _handle_tapo_off(text: str, user_id: str) -> tuple[str, bool]:
 
 def _handle_tapo_status(text: str, user_id: str) -> tuple[str, bool]:
     try:
-        ensure_pc_assistant_on_path()
-        from tapo_controller import get_controller
+        from aria_core.integrations.tapo import get_controller
         ctrl = get_controller()
         if not ctrl.is_available:
             return "Tapo 설정이 없어요. .env에 TAPO_EMAIL, TAPO_PASSWORD, TAPO_DEVICE_IP_기기명을 추가해주세요.", False
@@ -2657,7 +2645,7 @@ def stream_assistant_response(
 
     # GPT 경로: QA 캐시 체크
     try:
-        from db.qa_cache import find_cached
+        from aria_core.db.qa_cache import find_cached
         cached = find_cached(text)
         if cached:
             yield f"data: {json.dumps({'delta': cached, 'done': True, 'intent': 'qa_cache'}, ensure_ascii=False)}\n\n"
@@ -2761,12 +2749,12 @@ def stream_assistant_response(
             _ctx_set(_session_saveable, session_id or user_id, user_id, saveable)
         clean_answer = _parse_memory_markers(clean_answer, user_id)
         try:
-            from db.chat_history import save_turn
+            from aria_core.db.chat_history import save_turn
             save_turn(text, clean_answer, user_id=user_id)
         except Exception:
             pass
         try:
-            from db.qa_cache import save_qa
+            from aria_core.db.qa_cache import save_qa
             save_qa(text, clean_answer)
         except Exception:
             pass

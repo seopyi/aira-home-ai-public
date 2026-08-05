@@ -8,7 +8,6 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from .agenda_service import build_today_briefing_text, build_today_schedule_snapshot
 from .assistant_service import respond_to_user_text, stream_assistant_response
 from .nlp import parse as nlp_parse
-from .bootstrap import ensure_pc_assistant_on_path
 from .planning_service import (
     build_leave_briefing_text,
     build_replan_summary_text,
@@ -21,12 +20,11 @@ from .runtime import runtime_snapshot, start_runtime_services
 from .sqlite_backup import backup_runtime_config, create_backup, list_backups
 from .usage_service import build_usage_dashboard_html, get_usage_dashboard_data
 
-ensure_pc_assistant_on_path()
 
-from api_router import api_router  # noqa: E402
-from home_location import describe_current_home_location, get_current_home_location  # noqa: E402
-from time_utils import APP_TIMEZONE_NAME, now_iso  # noqa: E402
-from weather_client import get_weather_report  # noqa: E402
+from .api_router import api_router
+from aria_core.location import describe_current_home_location, get_current_home_location
+from aria_core.time_utils import APP_TIMEZONE_NAME, now_iso
+from aria_core.weather import get_weather_report
 
 
 @asynccontextmanager
@@ -176,7 +174,7 @@ def server_assistant_respond(payload: dict[str, object] = Body(...)) -> dict[str
     history = payload.get("history")
     if not isinstance(history, list):
         try:
-            from db.chat_history import load_recent_history
+            from aria_core.db.chat_history import load_recent_history
             history = load_recent_history(user_id=user_id, days=2, max_pairs=12)
         except Exception:
             history = None
@@ -203,7 +201,7 @@ def server_assistant_stream(payload: dict[str, object] = Body(...)):
     history = payload.get("history")
     if not isinstance(history, list):
         try:
-            from db.chat_history import load_recent_history
+            from aria_core.db.chat_history import load_recent_history
             history = load_recent_history(user_id=user_id, days=2, max_pairs=12)
         except Exception:
             history = None
@@ -315,7 +313,7 @@ def server_proactive_sync(user_id: str = "default") -> dict[str, object]:
 @app.get("/server/chat/history")
 def server_chat_history(user_id: str = "default", days: int = 3) -> list[dict[str, object]]:
     try:
-        from db.chat_history import load_recent_with_timestamps
+        from aria_core.db.chat_history import load_recent_with_timestamps
         return load_recent_with_timestamps(user_id=user_id, days=days, max_rows=60)
     except Exception:
         return []
@@ -352,7 +350,7 @@ def server_capture(payload: dict[str, object] = Body(...)) -> dict[str, object]:
         }
 
     # 신뢰도 낮으면 메모로 저장 (나중에 ARIA가 처리)
-    from db.calendar import add_task  # noqa: E402
+    from aria_core.db.calendar import add_task  # noqa: E402
     add_task(user_id=user_id, title=f"[캡처] {text[:80]}")
     return {
         "ok": True,
@@ -371,7 +369,7 @@ def server_capture(payload: dict[str, object] = Body(...)) -> dict[str, object]:
 @app.get("/server/routines")
 def get_routines(user_id: str = "default") -> list[dict[str, object]]:
     try:
-        from db.routines import list_routines
+        from aria_core.db.routines import list_routines
         return list_routines(user_id)
     except Exception:
         return []
@@ -386,7 +384,7 @@ def add_routine(payload: dict[str, object] = Body(...)) -> dict[str, object]:
     if not title or not scheduled_time:
         return {"ok": False, "reason": "title and scheduled_time required"}
     try:
-        from db.routines import add_routine as _add
+        from aria_core.db.routines import add_routine as _add
         rid = _add(user_id=user_id, title=title, scheduled_time=scheduled_time, days_of_week=days_of_week)
         return {"ok": True, "id": rid}
     except Exception as e:
@@ -396,7 +394,7 @@ def add_routine(payload: dict[str, object] = Body(...)) -> dict[str, object]:
 @app.delete("/server/routines/{routine_id}")
 def delete_routine(routine_id: str) -> dict[str, object]:
     try:
-        from db.connection import get_conn
+        from aria_core.db.connection import get_conn
         conn = get_conn()
         cur = conn.execute("DELETE FROM daily_routines WHERE id = ?", (routine_id,))
         conn.commit()

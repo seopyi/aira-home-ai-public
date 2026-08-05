@@ -12,6 +12,7 @@ RUN python -m pip install --upgrade pip \
     && python -m pip install -r /tmp/requirements-server.txt
 
 COPY apps /app/apps
+COPY aria_core /app/aria_core
 COPY tools /app/tools
 
 EXPOSE 8000

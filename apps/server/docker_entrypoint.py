@@ -4,12 +4,9 @@ import os
 
 import uvicorn
 
-from .bootstrap import ensure_pc_assistant_on_path
 
-ensure_pc_assistant_on_path()
-
-from db.connection import is_postgres  # noqa: E402
-from init_db import init_db  # noqa: E402
+from aria_core.db.connection import is_postgres  # noqa: E402
+from aria_core.db.bootstrap import init_db
 
 
 def main() -> None:

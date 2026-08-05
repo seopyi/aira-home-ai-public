@@ -5,11 +5,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from .bootstrap import ensure_pc_assistant_on_path
-
-ensure_pc_assistant_on_path()
-
-from config import (  # noqa: E402
+from aria_core.model_config import (
     GPT4O_MINI_INPUT_USD_PER_1K,
     GPT_MODEL,
     LOCAL_STT_MODEL,
@@ -21,7 +17,7 @@ from config import (  # noqa: E402
     WHISPER1_USD_PER_MIN,
     WHISPER_MODEL,
 )
-from db.connection import Q, fetchall, fetchone, get_conn, is_postgres, now_iso  # noqa: E402
+from aria_core.db.connection import Q, fetchall, fetchone, get_conn, is_postgres, now_iso
 
 
 PERIODS = {

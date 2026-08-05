@@ -13,6 +13,8 @@ import os
 import threading
 from datetime import datetime
 
+from aria_core.runtime_config import data_dir
+
 logger = logging.getLogger("routine_scheduler")
 
 _thread: threading.Thread | None = None
@@ -69,9 +71,7 @@ def _make_encouragement(title: str) -> str:
 def _notify(user_id: str, push_title: str, message: str, chat_label: str) -> None:
     """FCM 푸시 + 로컬 TTS + 채팅 기록 공통 발송."""
     try:
-        from bootstrap import ensure_pc_assistant_on_path
-        ensure_pc_assistant_on_path()
-        from fcm_sender import send_push_to_user
+        from aria_core.notifications.fcm import send_push_to_user
         send_push_to_user(user_id=user_id, title=push_title, body=message)
     except Exception as e:
         logger.warning("FCM 발송 실패: %s", e)
@@ -83,7 +83,7 @@ def _notify(user_id: str, push_title: str, message: str, chat_label: str) -> Non
         logger.warning("TTS 발화 실패: %s", e)
 
     try:
-        from db.chat_history import save_turn
+        from aria_core.db.chat_history import save_turn
         save_turn(chat_label, message, user_id=user_id)
     except Exception:
         pass
@@ -98,7 +98,7 @@ def _trigger(routine: dict, user_id: str) -> None:
 
     # 완료 추적 시작 — 넛지/스트릭의 기준점
     try:
-        from db.routines import log_trigger
+        from aria_core.db.routines import log_trigger
         log_trigger(str(routine.get("id")), user_id)
     except Exception:
         logger.debug("루틴 트리거 로깅 실패", exc_info=True)
@@ -141,9 +141,7 @@ _NUDGE_AFTER_MIN = int(os.getenv("ROUTINE_NUDGE_MIN", "45"))
 def _check_nudges() -> None:
     if _NUDGE_AFTER_MIN <= 0:
         return
-    from bootstrap import ensure_pc_assistant_on_path
-    ensure_pc_assistant_on_path()
-    from db.routines import get_pending_nudges, mark_nudged
+    from aria_core.db.routines import get_pending_nudges, mark_nudged
 
     for user_id in _active_user_ids():
         for row in get_pending_nudges(user_id, _NUDGE_AFTER_MIN):
@@ -166,9 +164,6 @@ _EVENING_TIME = os.getenv("EVENING_REVIEW_TIME", "22:30").strip()
 
 
 def _daily_marker_path(name: str):
-    from bootstrap import ensure_pc_assistant_on_path
-    ensure_pc_assistant_on_path()
-    from app_runtime import data_dir
     return data_dir() / f"last_{name}.txt"
 
 
@@ -192,7 +187,7 @@ def _should_send_daily(name: str, configured_time: str) -> bool:
 
 def _routine_summary_line(user_id: str, date_str: str | None = None) -> str:
     try:
-        from db.routines import get_status
+        from aria_core.db.routines import get_status
         status = get_status(user_id, date_str)
     except Exception:
         return ""
@@ -208,9 +203,6 @@ def _routine_summary_line(user_id: str, date_str: str | None = None) -> str:
 
 
 def _maybe_daily_push() -> None:
-    from bootstrap import ensure_pc_assistant_on_path
-    ensure_pc_assistant_on_path()
-
     # 아침 브리핑: 오늘 일정 + 어제 루틴 성과
     if _should_send_daily("morning_briefing", _MORNING_TIME):
         for user_id in _active_user_ids():
@@ -248,9 +240,6 @@ _REFLECTION_HOUR = int(os.getenv("REFLECTION_HOUR", "3"))
 
 
 def _reflection_marker_path():
-    from bootstrap import ensure_pc_assistant_on_path
-    ensure_pc_assistant_on_path()
-    from app_runtime import data_dir
     return data_dir() / "last_reflection.txt"
 
 
@@ -267,9 +256,6 @@ def _maybe_nightly_reflection() -> None:
     except Exception:
         pass
 
-    from bootstrap import ensure_pc_assistant_on_path
-    ensure_pc_assistant_on_path()
-
     for user_id in set(_active_user_ids()) | {"default"}:
         try:
             _reflect_user(user_id)
@@ -283,7 +269,7 @@ def _maybe_nightly_reflection() -> None:
 
 
 def _reflect_user(user_id: str) -> None:
-    from db.chat_history import load_recent_with_timestamps
+    from aria_core.db.chat_history import load_recent_with_timestamps
     rows = load_recent_with_timestamps(user_id=user_id, days=1, max_rows=120)
     if len(rows) < 6:  # 대화가 거의 없던 날은 스킵
         return
@@ -317,7 +303,7 @@ def _reflect_user(user_id: str) -> None:
     if not raw or raw.upper().startswith("NONE"):
         return
 
-    from db.user_memory import save_memory
+    from aria_core.db.user_memory import save_memory
     saved = 0
     for line in raw.splitlines():
         parts = [p.strip() for p in line.split("|")]
@@ -329,10 +315,7 @@ def _reflect_user(user_id: str) -> None:
 
 
 def _check_all() -> None:
-    from bootstrap import ensure_pc_assistant_on_path
-    ensure_pc_assistant_on_path()
-
-    from db.routines import get_due_routines, mark_triggered
+    from aria_core.db.routines import get_due_routines, mark_triggered
 
     # 현재는 default 유저만 — 나중에 multi-user 확장 가능
     user_ids = _active_user_ids()
@@ -348,9 +331,7 @@ def _check_all() -> None:
 
 def _active_user_ids() -> list[str]:
     try:
-        from bootstrap import ensure_pc_assistant_on_path
-        ensure_pc_assistant_on_path()
-        from db.connection import get_conn
+        from aria_core.db.connection import get_conn
         conn = get_conn()
         cur = conn.execute("SELECT DISTINCT user_id FROM daily_routines WHERE enabled = 1")
         ids = [r[0] for r in cur.fetchall()]

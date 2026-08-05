@@ -3,15 +3,12 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from .bootstrap import ensure_pc_assistant_on_path
 
-ensure_pc_assistant_on_path()
-
-from db.calendar import list_events, list_pending_alarms, list_tasks  # noqa: E402
-from db.sleep_log import get_sleep_stats  # noqa: E402
-from home_location import describe_current_home_location  # noqa: E402
-from time_utils import now_iso, now_local  # noqa: E402
-from weather_client import get_weather_report  # noqa: E402
+from aria_core.db.calendar import list_events, list_pending_alarms, list_tasks  # noqa: E402
+from aria_core.db.sleep_log import get_sleep_stats  # noqa: E402
+from aria_core.location import describe_current_home_location
+from aria_core.time_utils import now_iso, now_local
+from aria_core.weather import get_weather_report
 
 
 def _safe_parse_iso(value: str | None) -> datetime | None:

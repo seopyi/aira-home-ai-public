@@ -5,7 +5,7 @@ import threading
 import time
 from typing import Any
 
-from .bootstrap import ensure_pc_assistant_on_path
+from aria_core.time_utils import now_iso
 
 _alarm_thread: threading.Thread | None = None
 _watchdog_thread: threading.Thread | None = None
@@ -38,15 +38,11 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 
 def _now_stamp() -> str:
-    ensure_pc_assistant_on_path()
-    from time_utils import now_iso
-
     return now_iso()
 
 
 def _alarm_worker_runner(poll_interval: int) -> None:
-    ensure_pc_assistant_on_path()
-    from alarm_worker import run_loop
+    from aria_core.alarms.worker import run_loop
 
     try:
         run_loop(poll_interval=poll_interval)
@@ -149,7 +145,7 @@ def start_runtime_services() -> dict[str, Any]:
 
     try:
         import threading as _t
-        from db.qa_cache import backfill_embeddings
+        from aria_core.db.qa_cache import backfill_embeddings
         _t.Thread(target=backfill_embeddings, daemon=True, name="qa-embed-backfill").start()
     except Exception:
         pass

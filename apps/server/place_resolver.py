@@ -9,12 +9,9 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-from .bootstrap import ensure_pc_assistant_on_path
 
-ensure_pc_assistant_on_path()
-
-from app_runtime import data_dir  # noqa: E402
-from home_location import HomeLocation, search_place_candidates  # noqa: E402
+from aria_core.runtime_config import data_dir
+from aria_core.location import HomeLocation, search_place_candidates
 
 
 PLACE_MEMORY_FILE = data_dir() / "place_memory.json"
