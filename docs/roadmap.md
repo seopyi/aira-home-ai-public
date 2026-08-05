@@ -1,6 +1,6 @@
 # ARIA Roadmap
 
-Last reviewed from code: 2026-07-02
+Last reviewed from code: 2026-08-05
 
 이 로드맵은 "지금 코드가 어디에 있고, 다음에 무엇을 옮기면 구조가 좋아지는가"를 기준으로 정리한다.
 
@@ -34,16 +34,20 @@ Done or mostly present:
 - Runtime services: alarm worker, proactive scheduler, watchdog.
 - Today agenda, planning intelligence, briefings.
 - Desktop wake word, VAD, STT/TTS, barge-in, speaker identification.
-- Android and iOS companion clients.
+- iOS companion client; an Android Compose UI prototype is present but deferred.
 - Mac mini TTS bridge.
 - Usage dashboard and backup tooling.
 
 In progress / structural debt:
 
 - Server still imports `apps/pc-assistant` modules via `sys.path`.
-- DB modules exist in both root `db` and `apps/pc-assistant/db`.
+- DB implementations and schema are canonical in `aria_core.db`; root and
+  desktop compatibility import paths remain until desktop packaging migration.
+- Day, route, wake, and condition policies are canonical in `aria_core`; other
+  location, weather, notification, report, and runtime modules still sit under
+  the desktop tree.
 - Desktop local GPT path duplicates some server brain logic.
-- API coverage differs between Android and iOS.
+- Android is not a supported client: its handwritten API and repository data layer is missing from Git.
 - No full auth model.
 - No first-class migration tool.
 - No MCP server yet.
@@ -71,8 +75,8 @@ Goal: Remove the awkward server-to-PC import dependency.
 
 Tasks:
 
-- Move shared DB package to a canonical location, likely root `db`.
-- Move `api_router.py` or an equivalent router into `apps/server`.
+- [x] Move shared DB implementations and schema to the canonical `aria_core.db` package.
+- [x] Move `api_router.py` into `apps/server` and retain a desktop compatibility import.
 - Move server-owned modules out of `apps/pc-assistant`:
   - `weather_client.py`
   - `route_calculator.py`
@@ -82,6 +86,8 @@ Tasks:
   - `weekly_report.py`
   - `fcm_sender.py`
   - server-used parts of `condition_score.py`
+- [x] Move genuinely shared day, route, wake, and condition policies to
+  `aria_core` instead of duplicating them under the server.
 - Keep desktop-only modules in `apps/pc-assistant`:
   - wake word
   - audio input
@@ -101,7 +107,7 @@ Goal: Make data reliable enough for always-on home use.
 
 Tasks:
 
-- Choose canonical schema source.
+- [x] Choose `aria_core/db/schema.sql` as the canonical schema source.
 - Add migration tooling instead of ad hoc schema init.
 - Normalize SQLite/PostgreSQL schema differences.
 - Add migration tests for SQLite -> PostgreSQL.

@@ -1,6 +1,6 @@
 # ARIA Home AI Architecture
 
-Last reviewed from code: 2026-07-02
+Last reviewed from code: 2026-08-05
 
 이 문서는 현재 레포의 실제 코드 기준 구조를 한 번에 파악하기 위한 기준 문서다. README보다 코드가 우선이며, 현재 방향은 `apps/pc-assistant`에 남아 있는 비즈니스 로직을 점진적으로 `apps/server`로 옮기는 것이다.
 
@@ -11,7 +11,8 @@ ARIA는 `Mac mini server + cross-platform desktop voice client + mobile companio
 - `apps/server`: 중앙 두뇌. FastAPI, 인텐트 라우팅, DB, 브리핑, 프로액티브 알람, GPT fallback, 운영/백업.
 - `apps/pc-assistant`: 데스크톱 음성 클라이언트. 웨이크워드, 마이크, VAD, STT/TTS, barge-in, 화자 식별, 로컬 장치 glue.
 - `apps/mobile`: 모바일 companion. 일정/할 일/알람/브리핑/대화/기억 확인과 빠른 입력.
-- `apps/pc-assistant/db` 및 루트 `db`: 현재 공유 DB 계층. SQLite/PostgreSQL 겸용 추상화.
+- `aria_core/db`: 현재 공유 DB 구현과 스키마의 단일 기준. SQLite/PostgreSQL 겸용 추상화.
+- `apps/pc-assistant/db` 및 루트 `db`: 기존 실행 경로를 위한 임시 호환 어댑터.
 
 ## Repository Map
 
@@ -23,6 +24,7 @@ apps/
     runtime.py              alarm worker, proactive scheduler, watchdog
     planning_service.py     day intelligence, departure/sleep/replan signals
     agenda_service.py       today snapshot and briefing text
+    api_router.py           canonical /api/* CRUD/mobile API router
     maintenance_service.py  diagnostics
     sqlite_backup.py        SQLite backup helper
     nlp/                    rule/semantic/parser NLP stack
@@ -31,20 +33,25 @@ apps/
     voice_assistant.py      desktop voice loop
     wake_word_listener.py   background wake phrase detector
     remote_server_client.py server bridge used by desktop client
-    api_router.py           shared /api/* CRUD/mobile API router
+    api_router.py           compatibility import for the server-owned router
     db/                     calendar, memory, cache, usage, lifelog, history
     local_stt.py            local faster-whisper path
     local_tts.py            local TTS path
     voice_profiles.py       multi-speaker enrollment/identification
     alarm_worker.py         pending alarm loop and TTS/push delivery
 
+aria_core/
+  time_utils.py             shared Asia/Seoul clock
+  db/                       canonical DB domains, connection, and schema
+  planning/                 shared day, route, and wake planning policies
+  insights/                 shared condition scoring and future life insights
+
   mobile/
     android/                Kotlin/Compose Android client
     ios/                    SwiftUI iOS client
 
 db/
-  connection.py             DB connection abstraction used by copied/shared db code
-  calendar.py               root-level calendar DB module mirror
+  *.py                      compatibility adapters to aria_core.db
 
 docs/
   architecture.md           this file
@@ -169,10 +176,10 @@ The semantic router is warmed on server startup in a background thread. It is us
 
 ## Shared App API
 
-`apps/pc-assistant/api_router.py` exposes `/api/*` and is mounted by both:
+`apps/server/api_router.py` owns `/api/*` and is mounted by both:
 
 - `apps/server/main.py`
-- `apps/pc-assistant/web_app.py`
+- `apps/pc-assistant/web_app.py`, through a compatibility import
 
 Important groups:
 
@@ -193,20 +200,23 @@ Important groups:
 
 Current DB design is SQL-first, not ORM-first.
 
-Connection abstraction:
+Canonical connection abstraction:
 
-- `db/connection.py`
-- `apps/pc-assistant/db/connection.py`
+- `aria_core/db/connection.py`
 
-Both use:
+It uses:
 
 - `DATABASE_URL` beginning with `postgresql://` or `postgres://` -> psycopg2 PostgreSQL.
-- Otherwise SQLite via `DB_PATH`.
+- Otherwise SQLite via environment `DB_PATH`; legacy desktop configuration is a
+  fallback when the environment value is absent.
 - `Q(sql)` converts SQLite `?` placeholders to PostgreSQL `%s`.
 
 Core schema source:
 
-- `apps/pc-assistant/db/schema.sql`
+- `aria_core/db/schema.sql`
+
+The root `db` and `apps/pc-assistant/db` packages contain compatibility
+adapters only while legacy desktop callers are migrated.
 
 Main tables:
 
@@ -229,8 +239,8 @@ Main tables:
 
 Additional tables are created dynamically by modules:
 
-- `qa_cache` in `db/qa_cache.py`
-- `user_memory` in `db/user_memory.py`
+- `qa_cache` in `aria_core/db/qa_cache.py`
+- `user_memory` in `aria_core/db/user_memory.py`
 
 The current design keeps SQLite as local/default and PostgreSQL as Docker/Mac mini migration target.
 
@@ -270,13 +280,16 @@ Android:
 
 - Main activity: `apps/mobile/android/app/src/main/java/ai/aria/mobile/MainActivity.kt`
 - App shell: `ui/AriaApp.kt`
-- API interface: `data/remote/AriaApi.kt`
-- Repository: `data/AriaRepository.kt`
 - DI/settings: `di/AppContainer.kt`
 - Screens: `ui/screens/*`
 - ViewModels: `ui/viewmodel/*`
 
-Android currently calls:
+Android is an early, currently deferred prototype. Its UI shell, screens, and
+ViewModels are present, but `data/remote/AriaApi.kt` and
+`data/AriaRepository.kt` are missing from Git. Those are handwritten source
+files rather than generated build outputs, so a clean checkout does not compile
+the client. The endpoint list below represents the intended prototype contract,
+not a currently verified supported client:
 
 - `/health`
 - `/api/today`
@@ -400,6 +413,12 @@ Server owns:
 - Proactive alarms and background runtime.
 - Backup, diagnostics, usage dashboard.
 
+Shared core owns:
+
+- Database contracts and schema.
+- Deterministic day-block scheduling, route-time fallback, and wake-time policy.
+- Condition-score calculation consumed by server and legacy desktop entry paths.
+
 Desktop voice client owns:
 
 - Wake word.
@@ -420,10 +439,14 @@ Mobile owns:
 ## Known Structural Debt
 
 - `apps/server` imports `apps/pc-assistant` modules through `sys.path`. This is intentional during migration but should be cleaned up.
-- There are duplicated DB modules under root `db` and `apps/pc-assistant/db`.
+- Day, route, wake, and condition implementations have moved to `aria_core`; the
+  desktop filenames remain compatibility adapters until packaging migration.
+- Root `db` and `apps/pc-assistant/db` remain as compatibility import paths;
+  desktop callers and packaging must move before these adapters can be removed.
 - Desktop local GPT/tool path still duplicates some server responsibility.
 - Some Korean source comments/docs appear mojibake in the current shell output. Keep new docs UTF-8 and use `docs/UTF8_WORKFLOW.md` before bulk normalization.
-- `api_router.py` still says React Native in comments but is used by Android, iOS, PC web, and server.
+- The server-owned `api_router.py` still has a legacy React Native header even
+  though Android, iOS, PC web, and server use the contract.
 - Mobile Android and iOS API coverage differs.
 
 ## Adding A Feature
