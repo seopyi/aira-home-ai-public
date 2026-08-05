@@ -1,5 +1,5 @@
 -- ============================================================
--- AI Daily Manager - DB 스키마
+-- ARIA Home AI - canonical DB schema
 -- SQLite + PostgreSQL 공통 호환
 -- CURRENT_TIMESTAMP = 두 DB 모두 지원
 -- ============================================================

@@ -1,35 +1,23 @@
+"""Compatibility imports for the canonical `aria_core.time_utils` module."""
+
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import _aria_core_compat  # noqa: F401
 
-try:
-    from zoneinfo import ZoneInfo
-except ImportError:  # pragma: no cover
-    ZoneInfo = None
+import sys
+from pathlib import Path
 
 
-APP_TIMEZONE_NAME = "Asia/Seoul"
-_FALLBACK_KST = timezone(timedelta(hours=9), name="KST")
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-if ZoneInfo is not None:
-    try:
-        APP_TIMEZONE = ZoneInfo(APP_TIMEZONE_NAME)
-    except Exception:  # pragma: no cover
-        APP_TIMEZONE = _FALLBACK_KST
-else:  # pragma: no cover
-    APP_TIMEZONE = _FALLBACK_KST
+from aria_core.time_utils import (  # noqa: E402
+    APP_TIMEZONE,
+    APP_TIMEZONE_NAME,
+    now_iso,
+    now_kst,
+    now_local,
+)
 
-
-def now_kst() -> datetime:
-    """Timezone-aware current datetime in Asia/Seoul."""
-    return datetime.now(APP_TIMEZONE)
-
-
-def now_local() -> datetime:
-    """Naive local datetime anchored to Asia/Seoul for app compatibility."""
-    return now_kst().replace(tzinfo=None)
-
-
-def now_iso() -> str:
-    """ISO string in app-local Asia/Seoul time."""
-    return now_local().isoformat(timespec="seconds")
+__all__ = ["APP_TIMEZONE", "APP_TIMEZONE_NAME", "now_iso", "now_kst", "now_local"]
