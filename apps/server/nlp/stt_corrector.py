@@ -155,8 +155,9 @@ def correct(text: str) -> str:
             changed = True
             continue
 
-        # 단계 2: 자모 유사도로 도메인 키워드 교정 (4자 이상 단어만)
-        if len(clean) >= 2:
+        # 단계 2: 자모 유사도로 도메인 키워드 교정.
+        # 두 글자 일반 명사는 오교정 위험이 크다. 예: "데모" -> "메모".
+        if len(clean) >= 3:
             best_kw: str | None = None
             best_dist = 999
             for kw in _DOMAIN_KEYWORDS:

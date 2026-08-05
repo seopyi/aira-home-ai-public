@@ -287,6 +287,13 @@ TRAINING_DATA: list[tuple[str, str]] = [
     ("다음 주 미팅 이번 주로 당겨줘",            Intent.EVENT_UPDATE),
     ("저녁 약속 시간 좀 조율해줘",               Intent.EVENT_UPDATE),
 
+    ("내 말을 듣고 있어.",                             Intent.QUERY),
+    ("내 목소리 기억해.",                              Intent.TASK_ADD),
+    ("저, 스님한테 배울 시간 뿐싯고, 이제, 다음 단단하다.",         Intent.EVENT_UPDATE),
+    ("2, 2, 1.",                                Intent.EVENT_ADD),
+    ("내일 우리 어머니 생신이시거든",                        Intent.EVENT_ADD),
+    ("지금 밖에 비와?",                               Intent.QUERY),
+    ("근데 왜 너 왜 깨속 듣고 있어? 내가 한번 말해줘",            Intent.QUERY),
     # ── query (일반 조회) ────────────────────────────
     ("오늘 날씨 어때",                            Intent.QUERY),
     ("지금 몇 시야",                              Intent.QUERY),

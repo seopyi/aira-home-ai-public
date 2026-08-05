@@ -24,10 +24,16 @@ from .planning_service import (
 from .place_resolver import ResolvedPlace, remember_place, resolve_place
 from .runtime import runtime_snapshot
 from .sqlite_backup import backup_runtime_config, create_backup, list_backups
+from .schedule_planner import (
+    evaluate_event_request,
+    is_affirmative as is_schedule_affirmative,
+    is_negative as is_schedule_negative,
+    save_event_draft,
+)
 from .usage_service import log_gpt_usage
 
-from aria_core.planning.day import is_day_plan, plan_from_text
-from aria_core.location import (
+from aria_core.planning.day import is_day_plan, plan_from_text  # noqa: E402
+from aria_core.location import (  # noqa: E402
     describe_current_home_location,
     get_current_home_address,
     get_current_home_location,
@@ -35,15 +41,96 @@ from aria_core.location import (
     resolve_place_to_location,
     set_home_from_address,
 )
-from aria_core.planning.route import calculate_departure_time, get_route_times, parse_transport_hint
-from aria_core.time_utils import now_iso, now_local
-from aria_core.planning.wake import generate_wake_message, recommend_wake_time
-from aria_core.weather import get_weather_report
-from aria_core.text.stt_corrections import correct_stt_text
+from aria_core.planning.route import calculate_departure_time, get_route_times, parse_transport_hint  # noqa: E402
+from aria_core.time_utils import now_iso, now_local  # noqa: E402
+from aria_core.planning.wake import generate_wake_message, recommend_wake_time  # noqa: E402
+from aria_core.weather import get_weather_report  # noqa: E402
+from aria_core.alarms.service import create_or_update_alarm  # noqa: E402
+from aria_core.text.stt_corrections import correct_stt_text  # noqa: E402
+from aria_core.user_profile import get_profile, profile_summary, update_preference  # noqa: E402
 from aria_core.db.calendar import (  # noqa: E402
-    add_alarm, add_event, add_task, complete_task,
+    add_event, add_task, complete_task,
     delete_event, delete_task, list_alarms, list_events, list_tasks, update_event,
 )
+
+
+def _speech_style() -> str:
+    try:
+        style = str(get_profile().get("speech_style") or "formal").strip().lower()
+        return "casual" if style == "casual" else "formal"
+    except Exception:
+        return "formal"
+
+
+def _speech_style_prompt() -> str:
+    if _speech_style() == "casual":
+        return (
+            "\n\n[말투 고정 설정]"
+            "\n- 반드시 반말만 사용해. '~해요', '~예요', '~주세요', '~드릴게요' 같은 존댓말은 쓰지 마."
+            "\n- 자연스럽게 '~해', '~야', '~지', '~줄게'로 말해."
+        )
+    return (
+        "\n\n[말투 고정 설정]"
+        "\n- 반드시 편안한 존댓말만 사용해. 반말 어미인 '~해', '~야', '~지'로 끝내지 마."
+        "\n- 자연스럽게 '~해요', '~예요', '~죠', '~드릴게요'로 말해."
+    )
+
+
+def _apply_speech_style(answer: str, user_id: str = "default") -> str:
+    """Rule/NLP fast-path answers also need the same tone as GPT answers."""
+    if not answer or _speech_style() != "casual":
+        return answer
+
+    replacements = [
+        ("알겠어요", "알겠어"),
+        ("좋아요", "좋아"),
+        ("없어요", "없어"),
+        ("있어요", "있어"),
+        ("됐어요", "됐어"),
+        ("했어요", "했어"),
+        ("봤어요", "봤어"),
+        ("보여요", "보여"),
+        ("같아요", "같아"),
+        ("어려워요", "어려워"),
+        ("못했어요", "못했어"),
+        ("못하고 있어요", "못하고 있어"),
+        ("해 주세요", "해줘"),
+        ("해주세요", "해줘"),
+        ("말씀해 주세요", "말해줘"),
+        ("말해 주세요", "말해줘"),
+        ("알려 주세요", "알려줘"),
+        ("알려주세요", "알려줘"),
+        ("넣어 주시면", "넣어주면"),
+        ("말해 주시면", "말해주면"),
+        ("말씀해 주시면", "말해주면"),
+        ("볼까요", "볼까"),
+        ("을까요", "을까"),
+        ("를까요", "를까"),
+        ("잡아드릴게요", "잡아줄게"),
+        ("알려드릴게요", "알려줄게"),
+        ("깨워드릴게요", "깨워줄게"),
+        ("드릴게요", "줄게"),
+        ("할까요", "할까"),
+        ("인가요", "이야"),
+        ("예요", "야"),
+        ("이에요", "이야"),
+        ("돼요", "돼"),
+        ("세요", "줘"),
+        ("요.", "."),
+        ("요?", "?"),
+        ("요!", "!"),
+    ]
+    styled = answer
+    for src, dst in replacements:
+        styled = styled.replace(src, dst)
+    styled = styled.replace("분야", "분이야")
+    return styled
+
+
+def _style_payload_answer(payload: dict[str, Any], user_id: str) -> dict[str, Any]:
+    if payload.get("answer"):
+        payload["answer"] = _apply_speech_style(str(payload["answer"]), user_id=user_id)
+    return payload
 
 
 def _safe_parse_iso(value: str | None) -> datetime | None:
@@ -75,6 +162,97 @@ def _format_alarm_datetime(dt: datetime, base: datetime | None = None) -> str:
     return f"{dt.month}월 {dt.day}일 {_format_korean_time(dt)}"
 
 
+_WAKE_CONTEXT_RE = re.compile(r"(깨워|일어나|일어날|기상|모닝콜|늦으면\s*안|못\s*일어나)")
+_HIGH_PRIORITY_RE = re.compile(r"(꼭|무조건|반드시|중요|늦으면\s*안|큰일|시험|출근|등교|학교|수업)")
+_NOTIFICATION_HINT_RE = re.compile(r"(알려|알림|리마인드|상기|띵|가볍게)")
+_AUDIBLE_HINT_RE = re.compile(r"(알람|울려|소리|진동|깨워|모닝콜|스피커)")
+
+
+def _is_wake_alarm_text(text: str) -> bool:
+    if _WAKE_CONTEXT_RE.search(text):
+        return True
+    if re.search(r"(학교|출근|등교|수업|시험).*(알람|일어나|깨워)", text):
+        return True
+    return False
+
+
+def _alarm_priority(text: str, wake: bool = False) -> int:
+    if wake or _HIGH_PRIORITY_RE.search(text):
+        return 5
+    return 1
+
+
+def _alarm_delivery_mode(text: str, wake: bool = False) -> str:
+    if wake:
+        return "alarm"
+    if _NOTIFICATION_HINT_RE.search(text) and not _AUDIBLE_HINT_RE.search(text):
+        return "notification"
+    if _AUDIBLE_HINT_RE.search(text):
+        return "alarm"
+    return "notification"
+
+
+def _strip_alarm_command_text(text: str) -> str:
+    result = text
+    for pattern in [
+        r"\d{1,2}\s*월\s*\d{1,2}\s*일",
+        r"\d{1,2}\s*시\s*\d{1,2}\s*분",
+        r"\d{1,2}\s*시\s*반",
+        r"\d{1,2}\s*시",
+        r"\d+\s*(분|시간)\s*(뒤|후|있다가|있다)",
+        r"오늘|내일|모레|오전|오후|아침|저녁|밤|새벽",
+        r"알람\s*맞춰줘|알람\s*맞춰|알람|알림|알려줘|알려|깨워줘|깨워|리마인드\s*해줘|리마인드",
+        r"해줘|해주세요|해줄래|맞춰줘|맞춰|설정해줘|설정",
+        r"라고|라고\s*좀|좀",
+    ]:
+        result = re.sub(pattern, " ", result)
+    result = re.sub(r"(^|\s)[에을를이가은는도만로의](?=\s|$)", " ", result)
+    result = re.sub(r"\s+", " ", result).strip(" ,.!?~")
+    result = re.sub(r"(마시|먹|확인|전화|연락|제출|가)$", lambda m: m.group(1) + "기", result)
+    result = re.sub(r"\s+", " ", result).strip(" ,.!?~")
+    return result
+
+
+def _derive_alarm_title(text: str, wake: bool = False, default_title: str = "알림") -> str:
+    if wake:
+        if re.search(r"(학교|등교)", text):
+            return "학교 가기"
+        if "출근" in text or "회사" in text:
+            return "출근"
+        if "수업" in text:
+            return "수업 가기"
+        if "시험" in text:
+            return "시험 준비"
+        return "기상"
+
+    candidate = _strip_alarm_command_text(text)
+    if not candidate:
+        return default_title
+    if len(candidate) > 24:
+        candidate = candidate[:24].rstrip() + "..."
+    return candidate
+
+
+def _alarm_reason(text: str, title: str) -> str | None:
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if not cleaned or cleaned == title:
+        return None
+    if re.search(r"(해서|때문|위해|려고|라서|꼭|중요|늦으면)", cleaned):
+        return cleaned
+    return None
+
+
+def _alarm_metadata(text: str, *, wake: bool = False, default_title: str = "알림") -> dict[str, Any]:
+    title = _derive_alarm_title(text, wake=wake, default_title=default_title)
+    return {
+        "title": title,
+        "delivery_mode": _alarm_delivery_mode(text, wake=wake),
+        "priority": _alarm_priority(text, wake=wake),
+        "reason": _alarm_reason(text, title),
+        "source_text": text,
+    }
+
+
 def _format_short_date(dt: datetime) -> str:
     return f"{dt.month}/{dt.day}"
 
@@ -95,6 +273,30 @@ def _format_task_choice(task: dict[str, Any]) -> str:
     if due_dt:
         return f"{title} - 기한 {_format_alarm_datetime(due_dt)}"
     return title
+
+
+_PERSONAL_PLAN_RE = re.compile(
+    r"(쉬|휴식|게임|자려|자려고|잠|낮잠|운동|공부|코딩|독서|정리|청소|산책).*(하려고|할\s*거|할거|할래|하고\s*싶|하고싶)"
+)
+_REMINDER_DIRECT_RE = re.compile(r"(알람|알림|리마인드|알려|깨워|타이머|상기|잊지)")
+_SCHEDULE_QUERY_RE = re.compile(r"(뭐|무슨|어떤).*(있|잡혀|일정|스케줄)|일정.*(뭐|있|잡혀)|스케줄.*(뭐|있|잡혀)")
+_SCHEDULE_MUTATION_RE = re.compile(r"(추가|넣어|등록|잡아줘|예약해줘|저장|하려고|할\s*거|할거)")
+
+
+def _looks_like_personal_schedule(text: str) -> bool:
+    return bool(_PERSONAL_PLAN_RE.search(text or "") and not _REMINDER_DIRECT_RE.search(text or ""))
+
+
+def _looks_like_schedule_query(text: str) -> bool:
+    return bool(_SCHEDULE_QUERY_RE.search(text or "") and not _SCHEDULE_MUTATION_RE.search(text or ""))
+
+
+def _clean_schedule_title(title: str) -> str:
+    cleaned = re.sub(r"(하려고|하려구|할려고|할\s*거야|할거야|할래|하고\s*싶어|하고싶어)\s*$", "", title or "")
+    cleaned = re.sub(r"\s+(이|가)?\s*있어\s*$", "", cleaned)
+    cleaned = re.sub(r"(약속|일정|회의|미팅|예약|수업|모임|식사)(이|가)$", r"\1", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or title or "새 일정"
 
 
 def _choice_lines(items: list[dict[str, Any]], formatter: Any, limit: int = 4) -> str:
@@ -399,6 +601,22 @@ def _build_dynamic_context(user_id: str, query_text: str | None = None) -> str:
         f"현재 시각: {now.strftime('%Y-%m-%d %H:%M')} ({time_context}) / 집: {home_description}"
         f"{memory_block}"
         f"{context_block}"
+        f"{_speech_style_prompt()}"
+        "\n\n[절대 규칙 — 어기면 안 됨]"
+        "\n- 사용자가 날짜·시간을 명시하지 않으면 절대 임의로 추측하거나 만들어내지 마."
+        "\n  예: '아버지 생신이시거든' → '언제야? 일정에 넣어줄게' (O) / '내일 오전 9시구나' (X)"
+        "\n- 위 [현재 상황] 데이터에 없는 일정·알람·할 일을 있다고 말하지 마."
+        "\n- 확실하지 않은 사실을 단정하지 마. 모르면 물어봐."
+        "\n\n[말하는 방식]"
+        "\n- 한국어로 말해. 따뜻하고 자연스럽고 가볍게."
+        "\n- 불필요한 서두 금지: '안녕하세요!', '물론이죠!', '좋은 질문이에요!' 같은 말 쓰지 마."
+        "\n- 모르면 솔직하게. '잘 모르겠어요'가 지어내는 것보다 낫고 사용자도 더 신뢰함."
+        "\n- 답변은 핵심만. 2~4문장이면 충분한 걸 10문장으로 늘리지 마."
+        "\n- 목록이 필요하면 써도 되지만, 목록을 위한 목록은 만들지 마."
+        "\n- 날씨·레시피·생활 조언·추천 질문에 적극적으로 답해. 거절하지 마."
+        "\n\n[답변 예시]"
+        "\n좋은 예: '내일 오전 10시에 병원 예약 잡아둘게요. 알람도 같이 설정할까요?'"
+        "\n나쁜 예: '안녕하세요! 물론 도와드릴 수 있어요. 내일 오전 10시에 병원 예약을 해드리겠습니다. 알람 설정도 원하시나요?'"
     )
 
 
@@ -410,6 +628,7 @@ def _build_server_general_prompt(user_id: str, query_text: str | None = None) ->
 # 세션별 마지막 저장 가능 항목 (메모리 내 — 서버 재시작 시 초기화)
 _session_saveable: dict[str, dict[str, Any]] = {}
 _pending_place_resolution: dict[str, dict[str, Any]] = {}
+_pending_schedule_decision: dict[str, dict[str, Any]] = {}
 
 # 세션별 마지막 NLP 엔티티 — 대명사("그거", "이거") 참조 해소용
 _session_last_entity: dict[str, str] = {}
@@ -979,8 +1198,9 @@ def _handle_general_chat(
     except Exception:
         pass
 
-    # 5. QA 캐시에 저장 — 도구를 쓴 턴(실행 명령)은 캐시하지 않는다
-    if not used_tools:
+    # 5. QA 캐시에 저장 — 도구 실행/실시간 데이터 포함 답변은 캐시 제외
+    _NO_CACHE_PATTERNS = re.compile(r"날씨|기온|비|눈|바람|우산|온도|지금\s*몇\s*시|현재\s*시간|오늘\s*일정|내일\s*일정|알람|생신|생일")
+    if not used_tools and not _NO_CACHE_PATTERNS.search(text):
         try:
             from aria_core.db.qa_cache import save_qa
             save_qa(text, clean_answer)
@@ -1281,6 +1501,38 @@ def _handle_pending_place_resolution(text: str, user_id: str, session_id: str | 
     return f"{destination_location.address}로 확정해서 길찾기를 화면에 열어둘게요.", False, action
 
 
+def _handle_pending_schedule_decision(text: str, user_id: str, session_id: str | None) -> tuple[str, bool] | None:
+    session_key = session_id or user_id
+    pending = _pending_schedule_decision.get(session_key)
+    if not pending:
+        return None
+
+    if is_schedule_negative(text):
+        _pending_schedule_decision.pop(session_key, None)
+        return "좋아요. 그 일정은 저장하지 않을게요.", True
+
+    compact = re.sub(r"\s+", "", text or "")
+    if "다른" in compact and any(token in compact for token in ("시간", "때", "슬롯")):
+        _pending_schedule_decision.pop(session_key, None)
+        return "좋아요. 그럼 원하는 시간대를 다시 말해 주세요. 그 시간 기준으로 다시 확인해볼게요.", False
+
+    if not is_schedule_affirmative(text):
+        return None
+
+    draft = pending.get("draft")
+    if not isinstance(draft, dict):
+        _pending_schedule_decision.pop(session_key, None)
+        return "저장하려던 일정 정보를 다시 찾지 못했어요. 한 번만 다시 말해 주세요.", False
+
+    slot = pending.get("recommended_slot")
+    if not isinstance(slot, dict):
+        slot = None
+
+    saved = save_event_draft(user_id, draft, slot=slot)
+    _pending_schedule_decision.pop(session_key, None)
+    return str(saved.get("message") or "일정을 저장했어요."), True
+
+
 def _handle_route_time_query(text: str, user_id: str, session_id: str | None = None) -> tuple[str, bool, dict[str, Any] | None]:
     destination = _extract_route_destination(text)
     if not destination:
@@ -1449,13 +1701,74 @@ def _handle_relative_alarm(text: str, user_id: str) -> tuple[str, bool]:
     delta = timedelta(minutes=amount) if unit == "분" else timedelta(hours=amount)
     now = now_local()
     trigger_dt = now + delta
-    add_alarm(
+    meta = _alarm_metadata(text, default_title=f"{_format_relative_alarm_label(amount, unit)} 뒤 알림")
+    create_or_update_alarm(
         user_id=user_id,
         trigger_at=trigger_dt.isoformat(timespec="seconds"),
-        title=f"{_format_relative_alarm_label(amount, unit)} 뒤 알람",
+        title=meta["title"],
         alarm_type="relative",
+        delivery_mode=meta["delivery_mode"],
+        priority=meta["priority"],
+        reason=meta["reason"],
+        source_text=meta["source_text"],
+        dedupe_key=f"relative:{user_id}:{trigger_dt.isoformat(timespec='minutes')}:{meta['title']}",
+        payload={"route": "today", "kind": "relative"},
     )
-    return f"{_format_relative_alarm_label(amount, unit)} 뒤인 {_format_alarm_datetime(trigger_dt, base=now)}에 알람으로 알려드릴게요.", True
+    mode_label = "소리 알람" if meta["delivery_mode"] == "alarm" else "알림"
+    return f"{_format_relative_alarm_label(amount, unit)} 뒤인 {_format_alarm_datetime(trigger_dt, base=now)}에 '{meta['title']}' {mode_label}으로 알려드릴게요.", True
+
+
+def _handle_explicit_alarm_or_reminder(text: str, user_id: str) -> tuple[str, bool]:
+    base = now_local()
+    if "모레" in text:
+        base = base + timedelta(days=2)
+    elif "내일" in text:
+        base = base + timedelta(days=1)
+
+    hour, minute, is_pm = _parse_explicit_time(text)
+    if hour is None:
+        return "몇 시에 맞출지 말해 주세요. 예를 들면 내일 오전 7시에 알람 맞춰줘처럼요.", False
+
+    if is_pm and 1 <= hour <= 11:
+        hour += 12
+    elif not is_pm and hour == 12:
+        hour = 0
+
+    trigger_dt = base.replace(hour=hour % 24, minute=minute, second=0, microsecond=0)
+    now = now_local()
+    if not is_pm and 1 <= hour <= 11 and trigger_dt <= now and base.date() == now.date():
+        trigger_dt = base.replace(hour=hour + 12, minute=minute, second=0, microsecond=0)
+    if trigger_dt <= now:
+        trigger_dt = trigger_dt + timedelta(days=1)
+
+    wake = _is_wake_alarm_text(text)
+    meta = _alarm_metadata(text, wake=wake, default_title="알림")
+    create_or_update_alarm(
+        user_id=user_id,
+        trigger_at=trigger_dt.isoformat(timespec="seconds"),
+        title=meta["title"],
+        alarm_type="wake_up" if wake else "reminder",
+        delivery_mode=meta["delivery_mode"],
+        priority=meta["priority"],
+        reason=meta["reason"],
+        source_text=meta["source_text"],
+        dedupe_key=f"{'wake_up' if wake else 'reminder'}:{user_id}:{trigger_dt.isoformat(timespec='minutes')}:{meta['title']}",
+        payload={"route": "aria" if wake else "today", "kind": "explicit_alarm"},
+    )
+    mode_label = "깨우는 알람" if wake else ("소리 알람" if meta["delivery_mode"] == "alarm" else "알림")
+    reply = f"{_format_alarm_datetime(trigger_dt)}에 '{meta['title']}' {mode_label}으로 맞췄어."
+
+    if wake:
+        try:
+            sleep_hours = 7.5
+            bedtime_dt = trigger_dt - timedelta(hours=sleep_hours)
+            if bedtime_dt > now_local():
+                bedtime_label = _format_korean_time(bedtime_dt)
+                reply += f" {int(sleep_hours)}시간 반 자려면 오늘 {bedtime_label}쯤 자는 게 좋아."
+        except Exception:
+            pass
+
+    return reply, True
 
 
 def _handle_wake_recommend(text: str, user_id: str) -> tuple[str, bool]:
@@ -1477,7 +1790,24 @@ def _handle_wake_recommend(text: str, user_id: str) -> tuple[str, bool]:
     if not wake_time or not first_event:
         return "그 날엔 아직 일정이 없어서 기상 시간을 추천하기는 어려워요. 일정을 먼저 넣어 주시면 계산해 드릴게요.", False
 
-    add_alarm(user_id=user_id, trigger_at=wake_time.isoformat(timespec="seconds"), title="기상", alarm_type="wake_up")
+    event_title = str(first_event.get("title") or "").strip()
+    meta = _alarm_metadata(
+        text,
+        wake=True,
+        default_title=f"{event_title} 준비" if event_title else "기상",
+    )
+    create_or_update_alarm(
+        user_id=user_id,
+        trigger_at=wake_time.isoformat(timespec="seconds"),
+        title=meta["title"],
+        alarm_type="wake_up",
+        delivery_mode="alarm",
+        priority=meta["priority"],
+        reason=meta["reason"] or (f"{event_title} 일정에 맞춘 기상 알람" if event_title else None),
+        source_text=meta["source_text"],
+        dedupe_key=f"wake_recommend:{user_id}:{wake_time.isoformat(timespec='minutes')}",
+        payload={"route": "aria", "kind": "wake_recommend"},
+    )
 
     prev_day = base - timedelta(days=1)
     prev_str = prev_day.strftime("%Y-%m-%d")
@@ -1535,8 +1865,34 @@ def _handle_wake_up_at_time(text: str, user_id: str) -> tuple[str, bool]:
     if wake_dt <= now:
         wake_dt = wake_dt + timedelta(days=1)
 
-    add_alarm(user_id=user_id, trigger_at=wake_dt.isoformat(timespec="seconds"), title="기상", alarm_type="wake_up")
-    return f"{_format_alarm_datetime(wake_dt)}에 깨워드릴게요.", True
+    meta = _alarm_metadata(text, wake=True, default_title="기상")
+    create_or_update_alarm(
+        user_id=user_id,
+        trigger_at=wake_dt.isoformat(timespec="seconds"),
+        title=meta["title"],
+        alarm_type="wake_up",
+        delivery_mode="alarm",
+        priority=meta["priority"],
+        reason=meta["reason"],
+        source_text=meta["source_text"],
+        dedupe_key=f"wake_up:{user_id}:{wake_dt.isoformat(timespec='minutes')}:{meta['title']}",
+        payload={"route": "aria", "kind": "wake_up_at_time"},
+    )
+
+    wake_label = _format_alarm_datetime(wake_dt)
+    reply = f"{wake_label}에 '{meta['title']}' 알람 맞췄어."
+
+    # 취침 권장 시간 추가 (7.5시간 기준)
+    try:
+        sleep_hours = 7.5
+        bedtime_dt = wake_dt - timedelta(hours=sleep_hours)
+        if bedtime_dt > now_local():
+            bedtime_label = _format_korean_time(bedtime_dt)
+            reply += f" {int(sleep_hours)}시간 반 자려면 오늘 {bedtime_label}쯤 자는 게 좋아."
+    except Exception:
+        pass
+
+    return reply, True
 
 
 def _handle_day_plan(text: str, user_id: str) -> tuple[str, bool]:
@@ -1552,92 +1908,121 @@ def _handle_day_plan(text: str, user_id: str) -> tuple[str, bool]:
     return plan_from_text(client, text, base_date=base_date), True
 
 
-def _add_event_with_prealarm(
+def _gpt_action_reply(
+    original_text: str,
+    action_done: str,
     user_id: str,
-    title: str,
-    start_dt: datetime,
-    duration_minutes: int = 60,
-    location: str | None = None,
-) -> str:
-    """일정 추가 + 사전 알람 자동 생성. 응답 문장을 반환."""
-    end_dt = start_dt + timedelta(minutes=duration_minutes)
-    event_id = add_event(
-        user_id=user_id,
-        title=title,
-        start_at=start_dt.isoformat(timespec="seconds"),
-        end_at=end_dt.isoformat(timespec="seconds"),
-        location=location,
-        is_all_day=0,
-    )
-
-    time_str = _format_alarm_datetime(start_dt)
-    answer = f"'{title}' 일정을 {time_str}에 추가했어요."
-
-    # 사전 알람 자동 생성: 약속 N분 전에 미리 알려주는 비서 동작
-    lead_min = int(os.getenv("EVENT_PRE_ALARM_MINUTES", "30"))
-    if lead_min > 0:
-        pre_dt = start_dt - timedelta(minutes=lead_min)
-        if pre_dt > now_local() + timedelta(minutes=1):
-            try:
-                add_alarm(
-                    user_id=user_id,
-                    trigger_at=pre_dt.isoformat(timespec="seconds"),
-                    title=f"곧 일정: {title}",
-                    alarm_type="event_reminder",
-                    event_id=event_id,
-                )
-                answer += f" {lead_min}분 전에 미리 알려드릴게요."
-            except Exception:
-                pass
-
-    return answer
+    history: list[dict[str, Any]] | None = None,
+    session_id: str | None = None,
+) -> str | None:
+    """DB 저장 완료 후 GPT에게 자연스러운 응답 생성 위임."""
+    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    if not api_key:
+        return None
+    try:
+        client = OpenAI(api_key=api_key)
+        system_prompt = (
+            _build_server_general_prompt(user_id)
+            + f"\n\n[방금 완료된 작업]\n{action_done}\n"
+            "위 작업은 이미 저장 완료됐어. "
+            "사용자가 한 말에 자연스럽게 반응하면서 저장된 내용을 간단히 확인해줘. "
+            "1-2문장, 딱딱한 확인 문장은 피하고 대화하듯 말해."
+        )
+        messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+        messages.extend(_trim_history_for_chat(history))
+        messages.append({"role": "user", "content": original_text})
+        resp = client.chat.completions.create(
+            model=_server_chat_model(),
+            messages=messages,
+            temperature=0.9,
+            max_tokens=120,
+        )
+        return (resp.choices[0].message.content or "").strip() or None
+    except Exception:
+        return None
 
 
-def _handle_nlp_event_add(result: ParseResult, user_id: str) -> tuple[str, bool]:
-    title = result.title or "새 일정"
+def _handle_nlp_event_add(result: ParseResult, user_id: str, raw_text: str = "", history: list[dict[str, Any]] | None = None, session_id: str | None = None) -> tuple[str, bool]:
+    title = _clean_schedule_title(result.title or "새 일정")
     if not result.datetime_:
-        _ctx_set(_session_pending, user_id, user_id, {
-            "kind": "event_add", "title": title,
-            "duration": result.duration_minutes or 60, "location": result.location,
+        _ctx_set(_session_pending, session_id or user_id, user_id, {
+            "kind": "event_add",
+            "title": title,
+            "duration": result.duration_minutes or 60,
+            "location": result.location,
         })
-        return f"'{title}' 일정을 언제로 넣을까요? 날짜나 시간을 말씀해 주시면 바로 넣을게요.", False
+        return f"'{title}' 일정을 언제로 넣을까요? 날짜나 시간을 말씀해 주시면 바로 확인해볼게요.", False
 
-    answer = _add_event_with_prealarm(
+    start_dt = result.datetime_
+    duration = result.duration_minutes or 60
+    decision = evaluate_event_request(
         user_id=user_id,
         title=title,
-        start_dt=result.datetime_,
-        duration_minutes=result.duration_minutes or 60,
+        start_dt=start_dt,
+        duration_minutes=duration,
         location=result.location,
+        raw_text=raw_text or result.raw_text,
     )
-    return answer, True
+
+    action = str(decision.get("action") or "")
+    if action == "create":
+        saved = save_event_draft(user_id, decision.get("draft") or {})
+        fallback = str(saved.get("message") or decision.get("message") or "일정을 추가했어요.")
+    else:
+        session_key = session_id or user_id
+        _pending_schedule_decision[session_key] = decision
+        return str(decision.get("message") or "이 시간에 이미 일정이 있어요. 어떻게 할까요?"), False
+
+    if raw_text:
+        gpt = _gpt_action_reply(raw_text, f"일정 저장: '{title}' → {fallback}", user_id, history, session_id)
+        if gpt:
+            return gpt, True
+    return fallback, True
 
 
-def _handle_nlp_task_add(result: ParseResult, user_id: str) -> tuple[str, bool]:
+def _handle_nlp_task_add(result: ParseResult, user_id: str, raw_text: str = "", history: list[dict[str, Any]] | None = None, session_id: str | None = None) -> tuple[str, bool]:
     title = result.title or "새 할일"
     due_at = result.datetime_.isoformat(timespec="seconds") if result.datetime_ else None
     add_task(user_id=user_id, title=title, due_at=due_at)
 
-    if due_at and result.datetime_:
-        due_str = _format_alarm_datetime(result.datetime_)
-        return f"'{title}' 할일을 추가했어요. 기한: {due_str}", True
-    return f"'{title}' 할일을 추가했어요.", True
+    due_str = _format_alarm_datetime(result.datetime_) if result.datetime_ else None
+    fallback = f"'{title}' 할일을 추가했어요." + (f" 기한: {due_str}" if due_str else "")
+    if raw_text:
+        action = f"할일 저장: '{title}'" + (f" → 기한 {due_str}" if due_str else "")
+        gpt = _gpt_action_reply(raw_text, action, user_id, history, session_id)
+        if gpt:
+            return gpt, True
+    return fallback, True
 
 
 def _handle_nlp_reminder_set(result: ParseResult, user_id: str) -> tuple[str, bool]:
     if not result.datetime_:
         _ctx_set(_session_pending, user_id, user_id, {
-            "kind": "reminder_set", "title": result.title or "알림",
+            "kind": "reminder_set",
+            "title": result.title or "알림",
         })
         return "언제 알려드릴까요? 시간만 말씀하시면 돼요.", False
-    title = result.title or "알림"
-    add_alarm(
+    wake = _is_wake_alarm_text(result.raw_text)
+    meta = _alarm_metadata(
+        result.raw_text,
+        wake=wake,
+        default_title=result.title or "알림",
+    )
+    create_or_update_alarm(
         user_id=user_id,
         trigger_at=result.datetime_.isoformat(timespec="seconds"),
-        title=title,
-        alarm_type="reminder",
+        title=meta["title"],
+        alarm_type="wake_up" if wake else "reminder",
+        delivery_mode=meta["delivery_mode"],
+        priority=meta["priority"],
+        reason=meta["reason"],
+        source_text=meta["source_text"],
+        dedupe_key=f"{'wake_up' if wake else 'reminder'}:{user_id}:{result.datetime_.isoformat(timespec='minutes')}:{meta['title']}",
+        payload={"route": "aria" if wake else "today", "kind": "nlp_reminder"},
     )
     time_str = _format_alarm_datetime(result.datetime_)
-    return f"{time_str}에 알려드릴게요.", True
+    mode_label = "깨우는 알람" if wake else ("소리 알람" if meta["delivery_mode"] == "alarm" else "알림")
+    return f"{time_str}에 '{meta['title']}' {mode_label}으로 저장했어요.", True
 
 
 def _handle_nlp_event_query(result: ParseResult, user_id: str) -> tuple[str, bool]:
@@ -1669,6 +2054,20 @@ def _handle_nlp_event_query(result: ParseResult, user_id: str) -> tuple[str, boo
     date_label = "오늘" if target_date == now.date() else f"{target_date.month}월 {target_date.day}일"
     if not events:
         return f"{date_label}은 일정이 없어요.", False
+
+    if result.datetime_ and re.search(r"\d{1,2}\s*시|오전|오후|아침|저녁|밤|새벽|점심", result.raw_text):
+        target_dt = result.datetime_
+        overlapping = []
+        for ev in events:
+            start_dt = _safe_parse_iso(ev.get("start_at"))
+            end_dt = _safe_parse_iso(ev.get("end_at"))
+            if start_dt and end_dt and start_dt <= target_dt < end_dt:
+                overlapping.append(ev)
+        target_label = f"{date_label} {_format_korean_time(target_dt)}"
+        if not overlapping:
+            return f"{target_label}에는 잡힌 일정이 없어요.", False
+        lines = [f"• {_format_event_choice(ev)}" for ev in overlapping[:5]]
+        return f"{target_label}에는 일정 {len(overlapping)}개가 있어요:\n" + "\n".join(lines), False
 
     lines = []
     for ev in events[:5]:
@@ -1891,6 +2290,17 @@ def _handle_nlp_context_save(
     return f"'{saved_desc}' 메모해뒀어요!", True
 
 
+def _handle_speech_style_command(text: str, user_id: str) -> tuple[str, bool]:
+    compact = re.sub(r"\s+", "", text)
+    if re.search(r"(현재|지금|설정|말투).*(뭐|어떻게|알려|보여)|말투.*(상태|설정)", text):
+        return profile_summary(), False
+    if "반말" in compact:
+        return update_preference("speech_style", "casual"), True
+    if any(token in compact for token in ("존댓말", "존대", "높임말", "정중")):
+        return update_preference("speech_style", "formal"), True
+    return "말투는 반말이나 존댓말 중 하나로 정할 수 있어요.", False
+
+
 def _dispatch_nlp_intent(
     result: ParseResult,
     user_id: str,
@@ -1898,8 +2308,9 @@ def _dispatch_nlp_intent(
     history: list[dict[str, Any]] | None = None,
 ) -> tuple[str, bool]:
     intent = result.intent
+    raw = result.raw_text or ""
     if intent == NlpIntent.EVENT_ADD:
-        return _handle_nlp_event_add(result, user_id)
+        return _handle_nlp_event_add(result, user_id, raw_text=raw, history=history, session_id=session_id)
     if intent == NlpIntent.EVENT_DELETE:
         return _handle_nlp_event_delete(result, user_id)
     if intent == NlpIntent.EVENT_QUERY:
@@ -1907,7 +2318,7 @@ def _dispatch_nlp_intent(
     if intent == NlpIntent.EVENT_UPDATE:
         return _handle_nlp_event_update(result, user_id)
     if intent == NlpIntent.TASK_ADD:
-        return _handle_nlp_task_add(result, user_id)
+        return _handle_nlp_task_add(result, user_id, raw_text=raw, history=history, session_id=session_id)
     if intent == NlpIntent.TASK_DONE:
         return _handle_nlp_task_done(result, user_id)
     if intent == NlpIntent.TASK_DELETE:
@@ -2324,13 +2735,15 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         ("replan_day", r"(일정|할일|할\s*일|오늘).*(다시\s*짜|재조정|재정리|재배치)|겹치는\s*일정.*(정리|조정)|밀린\s*할\s*일.*(정리|배치)", _handle_replan, ()),
         ("memory_query", r"(나에\s*대해|내\s*정보|나\s*기억|기억.*뭐\s*있|뭐.*기억하|기억하고\s*있는|내\s*취향|내\s*습관)", _handle_memory_query, ()),
         ("memory_forget", r"(기억.*다\s*지워|기억.*초기화|기억.*삭제|다\s*잊어줘|잊어줘)", _handle_memory_forget, ()),
+        ("speech_style", r"(반말|존댓말|존대|높임말|정중).*(해줘|써줘|말해|바꿔|설정|고정)|말투.*(반말|존댓말|존대|높임말|정중|설정|상태|뭐|어떻게)", _handle_speech_style_command, ()),
         ("now_time", r"(지금|현재).*(몇시|시간)|몇시야|몇 시야", _handle_now_time, ()),
         ("weather_query", r"(오늘|지금|내일|모레).*(날씨|기온)|날씨(가|는|좀|어때|어떄| 어떠냐| 알려줘)|기온이", _handle_weather_query, ("우리집 위치",)),
         ("transport_selection", r"(차로|도보로|대중교통으로|지하철|버스).*(갈게|갈래|가|갈|타고)", _handle_transport_selection, ()),
         ("condition_check", r"(너무\s*피곤|컨디션이\s*안좋|기운이\s*없|지쳤어|잠을\s*못잤|잠을\s*\d+\s*시간)", _handle_condition_check, ()),
         ("relative_alarm", r"\d+\s*(분|시간)\s*(뒤|후|있다가|있다)", _handle_relative_alarm, ()),
+        ("explicit_alarm", r"(\d{1,2}\s*시(\s*\d{1,2}\s*분?|\s*반)?).*(알람|알림|알려|리마인드|깨워|일어나|기상)|(알람|알림|알려|리마인드|깨워|일어나|기상).*(\d{1,2}\s*시(\s*\d{1,2}\s*분?|\s*반)?)", _handle_explicit_alarm_or_reminder, ()),
         ("wake_up_at_time", r"(\d{1,2})\s*시(\s*\d{1,2}\s*분?|\s*반)?\s*(에)?\s*깨워|깨워.*(\d{1,2})\s*시", _handle_wake_up_at_time, ()),
-        ("wake_recommend", r"(오늘|내일|모레).*(깨워|기상|알람)", _handle_wake_recommend, ()),
+        ("wake_recommend", r"(오늘|내일|모레).*(몇\s*시|언제).*(깨워|기상|알람|일어나)|(깨워|기상|알람).*(추천|맞춰야|일어나야\s*해)", _handle_wake_recommend, ()),
     ]
 
     for name, pattern, handler, excludes in rules:
@@ -2389,6 +2802,21 @@ def respond_to_user_text(
             return payload
         # 시간 표현이 아니면 주제가 바뀐 것 — pending 버리고 정상 처리 계속
 
+    pending_schedule = _handle_pending_schedule_decision(text, user_id, session_id)
+    if pending_schedule:
+        answer, mutated = pending_schedule
+        answer = _apply_speech_style(answer, user_id=user_id)
+        _save_turn_safe(text, answer, user_id)
+        return {
+            "handled": True,
+            "intent": "schedule_decision",
+            "answer": answer,
+            "mutated": mutated,
+            "checked_at": now_iso(),
+            "history_used": len(history or []),
+            "session_id": session_id,
+        }
+
     # ── 복합 의도 분리 ("A하고 B해줘" → 순차 처리) ────────────────────────
     if not _no_split:
         parts = _split_multi_intents(text)
@@ -2410,6 +2838,7 @@ def respond_to_user_text(
                         mutated_any = True
             if answers:
                 combined = " 그리고 ".join(answers)
+                combined = _apply_speech_style(combined, user_id=user_id)
                 _save_turn_safe(text, combined, user_id)
                 return {
                     "handled": True,
@@ -2424,6 +2853,7 @@ def respond_to_user_text(
     try:
         if is_day_plan(text):
             answer, mutated = _handle_day_plan(text, user_id)
+            answer = _apply_speech_style(answer, user_id=user_id)
             payload = {
                 "handled": True,
                 "intent": "day_plan",
@@ -2439,11 +2869,12 @@ def respond_to_user_text(
                 except Exception as exc:
                     payload["post_sync_error"] = repr(exc)
             _save_turn_safe(text, answer, user_id)
-            return payload
+            return _style_payload_answer(payload, user_id)
 
         pending_route = _handle_pending_place_resolution(text, user_id, session_id)
         if pending_route:
             answer, mutated, client_action = pending_route
+            answer = _apply_speech_style(answer, user_id=user_id)
             payload = {
                 "handled": True,
                 "intent": "route_place_confirmation",
@@ -2456,10 +2887,11 @@ def respond_to_user_text(
             if client_action:
                 payload["client_action"] = client_action
             _save_turn_safe(text, answer, user_id)
-            return payload
+            return _style_payload_answer(payload, user_id)
 
         if _ROUTE_TIME_RE.search(text):
             answer, mutated, client_action = _handle_route_time_query(text, user_id, session_id=session_id)
+            answer = _apply_speech_style(answer, user_id=user_id)
             payload = {
                 "handled": True,
                 "intent": "route_time_query",
@@ -2472,11 +2904,12 @@ def respond_to_user_text(
             if client_action:
                 payload["client_action"] = client_action
             _save_turn_safe(text, answer, user_id)
-            return payload
+            return _style_payload_answer(payload, user_id)
 
         intent, result = _match_rule(text, user_id)
         if intent and result:
             answer, mutated = result
+            answer = _apply_speech_style(answer, user_id=user_id)
             payload = {
                 "handled": True,
                 "intent": intent,
@@ -2492,7 +2925,7 @@ def respond_to_user_text(
                 except Exception as exc:
                     payload["post_sync_error"] = repr(exc)
             _save_turn_safe(text, answer, user_id)
-            return payload
+            return _style_payload_answer(payload, user_id)
 
         # ── 시맨틱 라우터 — 정규식이 못 잡은 자연어 변형 처리 ────────────────
         # 규칙 핸들러에 매핑되는 인텐트만 여기서 직접 처리.
@@ -2514,6 +2947,7 @@ def respond_to_user_text(
             sem_intent, sem_score = get_router().route(text)
             if sem_intent and sem_intent in _SEMANTIC_HANDLERS:
                 answer, mutated = _SEMANTIC_HANDLERS[sem_intent](text, user_id)
+                answer = _apply_speech_style(answer, user_id=user_id)
                 payload = {
                     "handled": True,
                     "intent": f"sem_{sem_intent}",
@@ -2530,11 +2964,29 @@ def respond_to_user_text(
                     except Exception as exc:
                         payload["post_sync_error"] = repr(exc)
                 _save_turn_safe(text, answer, user_id)
-                return payload
+                return _style_payload_answer(payload, user_id)
         except Exception:
             pass
 
         nlp_result = nlp_parse(text)
+        if (
+            nlp_result.intent == NlpIntent.EVENT_ADD
+            and nlp_result.datetime_
+            and _looks_like_schedule_query(nlp_result.raw_text)
+        ):
+            nlp_result.intent = NlpIntent.EVENT_QUERY
+            nlp_result.needs_gpt = False
+            nlp_result.confidence = max(nlp_result.confidence, 0.75)
+
+        if (
+            nlp_result.intent == NlpIntent.REMINDER_SET
+            and nlp_result.datetime_
+            and _looks_like_personal_schedule(nlp_result.raw_text)
+        ):
+            nlp_result.intent = NlpIntent.EVENT_ADD
+            nlp_result.needs_gpt = False
+            nlp_result.confidence = max(nlp_result.confidence, 0.72)
+
         query_intents = {NlpIntent.EVENT_QUERY, NlpIntent.TASK_QUERY}
         if nlp_result.needs_gpt and nlp_result.intent in query_intents and nlp_result.confidence >= 0.25:
             nlp_result.needs_gpt = False
@@ -2546,6 +2998,7 @@ def respond_to_user_text(
                 nlp_result, user_id, session_id=session_id, history=history
             )
             if nlp_answer:
+                nlp_answer = _apply_speech_style(nlp_answer, user_id=user_id)
                 payload = {
                     "handled": True,
                     "intent": f"nlp_{nlp_result.intent}",
@@ -2562,7 +3015,7 @@ def respond_to_user_text(
                     except Exception as exc:
                         payload["post_sync_error"] = repr(exc)
                 _save_turn_safe(text, nlp_answer, user_id)
-                return payload
+                return _style_payload_answer(payload, user_id)
 
         if _skip_general_chat:
             return {
@@ -2573,6 +3026,7 @@ def respond_to_user_text(
 
         answer, chat_mutated = _handle_general_chat(text, user_id=user_id, history=history, session_id=session_id)
         if answer:
+            answer = _apply_speech_style(answer, user_id=user_id)
             try:
                 if nlp_result.intent != NlpIntent.UNKNOWN and nlp_result.confidence > 0.3:
                     from .nlp.model_trainer import add_sample
@@ -2588,6 +3042,7 @@ def respond_to_user_text(
                 "history_used": len(history or []),
                 "session_id": session_id,
             }
+            payload = _style_payload_answer(payload, user_id)
             if chat_mutated:
                 try:
                     payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from tests.test_support import temporary_sqlite_database
 
-from aria_core import location, weather
+from aria_core import location, user_profile, weather
 from aria_core.alarms import service as alarm_service
 from aria_core.alarms import worker as alarm_worker
 from aria_core.db import calendar
@@ -38,6 +38,8 @@ class SharedRuntimeContractTests(unittest.TestCase):
 
         desktop_alarm_service = importlib.import_module("alarm_service")
         self.assertIs(desktop_alarm_service.create_or_update_alarm, alarm_service.create_or_update_alarm)
+        desktop_user_profile = importlib.import_module("user_profile")
+        self.assertIs(desktop_user_profile.update_preference, user_profile.update_preference)
 
     def test_database_bootstrap_is_repeatable_and_fcm_tokens_use_shared_db(self) -> None:
         with temporary_sqlite_database() as db_path:

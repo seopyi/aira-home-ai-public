@@ -140,6 +140,12 @@ def parse(text: str, now: Optional[datetime] = None) -> ParseResult:
     threshold = _GPT_THRESHOLD_BY_INTENT.get(intent, _GPT_THRESHOLD)
     needs_gpt = confidence < threshold or intent == Intent.UNKNOWN
 
+    # 제목이 지저분하면 GPT로 — 문장 부호, 긴 어미, 10자 초과 등
+    if not needs_gpt and intent in (Intent.EVENT_ADD, Intent.TASK_ADD):
+        _DIRTY_TITLE_RE = re.compile(r"[?!,。.]\s*$|거든|이야|이잖|이에요|있어|해야|줘$|\s{2,}")
+        if title and (len(title) > 16 or _DIRTY_TITLE_RE.search(title)):
+            needs_gpt = True
+
     return ParseResult(
         raw_text=text,
         intent=intent,
@@ -170,7 +176,7 @@ def _adjust_confidence(
     # 일정 추가인데 날짜도 없고 제목도 없으면 깎음
     if intent == Intent.EVENT_ADD:
         if not has_datetime:
-            conf *= 0.7
+            conf *= 0.45  # datetime 없으면 GPT에 넘겨야 함 — 날짜 없는 일정 자동저장 방지
         if not has_title:
             conf *= 0.8
 

@@ -83,6 +83,30 @@ class PlanningContractTests(unittest.TestCase):
         self.assertIs(desktop_route, canonical_route)
         self.assertIs(desktop_wake, canonical_wake)
 
+    def test_flexible_event_conflict_recommends_an_available_slot(self) -> None:
+        with temporary_sqlite_database():
+            from aria_core.db.calendar import add_event
+            from apps.server.schedule_planner import evaluate_event_request
+
+            add_event(
+                user_id="default",
+                title="고정 회의",
+                start_at="2026-08-07T10:00:00",
+                end_at="2026-08-07T11:00:00",
+            )
+
+            result = evaluate_event_request(
+                user_id="default",
+                title="운동",
+                start_dt=datetime(2026, 8, 7, 10, 30),
+                duration_minutes=60,
+                raw_text="오전 10시 30분에 운동할래",
+            )
+
+            self.assertEqual(result["action"], "recommend_slot")
+            self.assertEqual(len(result["conflicts"]), 1)
+            self.assertGreaterEqual(result["recommended_slot"]["start_at"], "2026-08-07T11:00:00")
+
 
 if __name__ == "__main__":
     unittest.main()

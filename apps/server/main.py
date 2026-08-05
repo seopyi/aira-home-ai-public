@@ -20,15 +20,17 @@ from .runtime import runtime_snapshot, start_runtime_services
 from .sqlite_backup import backup_runtime_config, create_backup, list_backups
 from .usage_service import build_usage_dashboard_html, get_usage_dashboard_data
 
-
-from .api_router import api_router
-from aria_core.location import describe_current_home_location, get_current_home_location
-from aria_core.time_utils import APP_TIMEZONE_NAME, now_iso
-from aria_core.weather import get_weather_report
+from .api_router import api_router  # noqa: E402
+from aria_core.location import describe_current_home_location, get_current_home_location  # noqa: E402
+from aria_core.db.bootstrap import init_db  # noqa: E402
+from aria_core.time_utils import APP_TIMEZONE_NAME, now_iso  # noqa: E402
+from aria_core.user_profile import get_profile, profile_summary, update_preference  # noqa: E402
+from aria_core.weather import get_weather_report  # noqa: E402
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    init_db()
     start_runtime_services()
     from .routine_scheduler import start as start_routine_scheduler
     start_routine_scheduler()
@@ -127,6 +129,39 @@ def topology() -> dict[str, object]:
 @app.get("/server/runtime")
 def server_runtime() -> dict[str, object]:
     return runtime_snapshot()
+
+
+@app.get("/server/profile")
+def server_profile() -> dict[str, object]:
+    profile = get_profile()
+    return {
+        "ok": True,
+        "profile": profile,
+        "summary": profile_summary(),
+        "checked_at": now_iso(),
+    }
+
+
+@app.patch("/server/profile")
+def server_profile_update(payload: dict[str, object] = Body(...)) -> dict[str, object]:
+    key = str(payload.get("key") or "").strip()
+    value = str(payload.get("value") or "").strip()
+    if key not in {"ai_name", "user_name", "speech_style", "add_instruction", "remove_instruction"}:
+        return {
+            "ok": False,
+            "error": "unsupported_profile_key",
+            "message": "지원하지 않는 프로필 설정이에요.",
+            "checked_at": now_iso(),
+        }
+
+    message = update_preference(key, value)
+    return {
+        "ok": True,
+        "message": message,
+        "profile": get_profile(),
+        "summary": profile_summary(),
+        "checked_at": now_iso(),
+    }
 
 
 @app.get("/server/maintenance/backups")
@@ -335,30 +370,14 @@ def server_capture(payload: dict[str, object] = Body(...)) -> dict[str, object]:
         return {"ok": False, "reason": "empty_text"}
 
     nlp = nlp_parse(text)
-
-    if not nlp.needs_gpt:
-        result = respond_to_user_text(text, user_id=user_id)
-        return {
-            "ok": True,
-            "source": source,
-            "text": text,
-            "intent": result.get("intent"),
-            "answer": result.get("answer"),
-            "mutated": result.get("mutated", False),
-            "confidence": nlp.confidence,
-            "parsed": nlp.to_dict(),
-        }
-
-    # 신뢰도 낮으면 메모로 저장 (나중에 ARIA가 처리)
-    from aria_core.db.calendar import add_task  # noqa: E402
-    add_task(user_id=user_id, title=f"[캡처] {text[:80]}")
+    result = respond_to_user_text(text, user_id=user_id)
     return {
         "ok": True,
         "source": source,
         "text": text,
-        "intent": "captured_memo",
-        "answer": f"일단 캡처해 뒀어요. 나중에 정리할게요: {text[:40]}{'...' if len(text) > 40 else ''}",
-        "mutated": True,
+        "intent": result.get("intent"),
+        "answer": result.get("answer"),
+        "mutated": result.get("mutated", False),
         "confidence": nlp.confidence,
         "parsed": nlp.to_dict(),
     }
