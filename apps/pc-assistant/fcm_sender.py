@@ -1,4 +1,4 @@
-"""Compatibility adapter for the canonical FCM integration."""
+"""Compatibility exports for the canonical FCM integration."""
 
 import _aria_core_compat  # noqa: F401
 

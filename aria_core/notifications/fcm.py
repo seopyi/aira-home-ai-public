@@ -29,6 +29,7 @@ from __future__ import annotations
 import logging
 import os
 import uuid
+import json
 from datetime import datetime
 from typing import Optional
 
@@ -295,6 +296,15 @@ class FCMSender:
     def _send(self, title: str, body: str, data: Optional[dict] = None, sound: str = "default") -> int:
         return send_push_to_user(title, body, user_id=self.user_id, data=data, sound=sound)
 
+    def _send_alarm_to_user(self, alarm: dict, title: str, body: str, data: dict, sound: str) -> int:
+        return send_push_to_user(
+            title=title,
+            body=body,
+            user_id=str(alarm.get("user_id") or self.user_id),
+            data=data,
+            sound=sound,
+        )
+
     # ── 알람 ──────────────────────────────────────────────────────────────
 
     def alarm(self, alarm_title: str, alarm_id: str = "") -> int:
@@ -311,6 +321,66 @@ class FCMSender:
             body="일어날 시간이에요! 좋은 아침이에요.",
             data={"type": "wake_up", "alarm_id": alarm_id},
             sound="alarm",
+        )
+
+    def alarm_event(self, alarm: dict) -> int:
+        alarm_type = str(alarm.get("alarm_type") or "reminder")
+        delivery_mode = str(alarm.get("delivery_mode") or "notification")
+        alarm_id = str(alarm.get("id") or "")
+        event_id = str(alarm.get("event_id") or "")
+        task_id = str(alarm.get("task_id") or "")
+        route = None
+        extra: dict = {}
+        raw_payload = alarm.get("payload_json")
+        if raw_payload:
+            try:
+                extra = json.loads(str(raw_payload))
+                route = str(extra.get("route") or route or "")
+            except Exception:
+                extra = {}
+
+        if alarm_type == "wake_up":
+            title = "🌅 기상 알람"
+            body = str(alarm.get("title") or "일어날 시간이에요!")
+            route = route or "aria"
+        elif alarm_type == "schedule_reminder":
+            title = "📅 일정 알림"
+            body = str(alarm.get("title") or "곧 일정이 있어요.")
+            route = route or "schedule"
+        elif alarm_type == "departure_reminder":
+            title = "🚪 출발 준비"
+            body = str(alarm.get("title") or "출발 준비할 시간이에요.")
+            route = route or "briefing"
+        elif alarm_type == "sleep_briefing":
+            title = "🌙 취침 브리핑"
+            body = str(alarm.get("title") or "자기 전 브리핑을 확인해 주세요.")
+            route = route or "briefing"
+        else:
+            title = "⏰ 알림" if delivery_mode == "notification" else "⏰ 알람"
+            body = str(alarm.get("title") or "설정한 시간이 되었어요.")
+            route = route or "today"
+
+        data = {
+            "type": "alarm",
+            "alarm_id": alarm_id,
+            "alarm_type": alarm_type,
+            "delivery_mode": delivery_mode,
+            "priority": str(alarm.get("priority") or 1),
+            "event_id": event_id,
+            "task_id": task_id,
+            "route": route,
+            "trigger_at": str(alarm.get("trigger_at") or ""),
+        }
+        for key, value in extra.items():
+            if key not in data and value is not None:
+                data[key] = str(value)
+
+        return self._send_alarm_to_user(
+            alarm,
+            title=title,
+            body=body,
+            data=data,
+            sound="alarm" if delivery_mode == "alarm" else "default",
         )
 
     # ── 행동 감지 이벤트 ─────────────────────────────────────────────────

@@ -3,15 +3,19 @@ from __future__ import annotations
 import importlib
 import sqlite3
 import unittest
+from datetime import timedelta
 from unittest.mock import patch
 
 from tests.test_support import temporary_sqlite_database
 
 from aria_core import location, weather
+from aria_core.alarms import service as alarm_service
 from aria_core.alarms import worker as alarm_worker
+from aria_core.db import calendar
 from aria_core.db.bootstrap import init_db
 from aria_core.notifications import fcm
 from aria_core.reports import weekly
+from aria_core.time_utils import now_local
 
 
 class SharedRuntimeContractTests(unittest.TestCase):
@@ -31,6 +35,9 @@ class SharedRuntimeContractTests(unittest.TestCase):
         self.assertIs(desktop_report.get_weekly_report_text, weekly.get_weekly_report_text)
         self.assertIs(desktop_fcm.register_token, fcm.register_token)
         self.assertIs(desktop_init.init_db, init_db)
+
+        desktop_alarm_service = importlib.import_module("alarm_service")
+        self.assertIs(desktop_alarm_service.create_or_update_alarm, alarm_service.create_or_update_alarm)
 
     def test_database_bootstrap_is_repeatable_and_fcm_tokens_use_shared_db(self) -> None:
         with temporary_sqlite_database() as db_path:
@@ -61,6 +68,49 @@ class SharedRuntimeContractTests(unittest.TestCase):
 
         with patch.object(alarm_worker, "ARIA_TTS_BRIDGE_URL", ""):
             self.assertFalse(alarm_worker._deliver_via_tts_bridge(message))
+
+        self.assertFalse(alarm_worker._should_deliver_alarm_audio({"delivery_mode": "notification"}))
+        self.assertTrue(alarm_worker._should_deliver_alarm_audio({"delivery_mode": "alarm"}))
+
+    def test_event_reminders_are_deduplicated_updated_and_deleted_with_event(self) -> None:
+        with temporary_sqlite_database():
+            start = now_local().replace(microsecond=0) + timedelta(days=1)
+            event_id = calendar.add_event(
+                user_id="default",
+                title="계약 테스트 일정",
+                start_at=start.isoformat(),
+                end_at=(start + timedelta(hours=1)).isoformat(),
+            )
+
+            initial = calendar.list_alarms(
+                event_id=event_id,
+                alarm_type="schedule_reminder",
+                include_triggered=True,
+            )
+            self.assertEqual(len(initial), 2)
+            initial_ids = {alarm["id"] for alarm in initial}
+
+            moved_start = start + timedelta(hours=2)
+            calendar.update_event(
+                event_id,
+                start_at=moved_start.isoformat(),
+                end_at=(moved_start + timedelta(hours=1)).isoformat(),
+            )
+            updated = calendar.list_alarms(
+                event_id=event_id,
+                alarm_type="schedule_reminder",
+                include_triggered=True,
+            )
+            self.assertEqual(len(updated), 2)
+            self.assertEqual({alarm["id"] for alarm in updated}, initial_ids)
+
+            calendar.delete_event(event_id)
+            remaining = calendar.list_alarms(
+                event_id=event_id,
+                alarm_type="schedule_reminder",
+                include_triggered=True,
+            )
+            self.assertEqual(remaining, [])
 
 
 if __name__ == "__main__":

@@ -58,17 +58,26 @@ CREATE TABLE IF NOT EXISTS alarms (
     task_id TEXT,
     trigger_at TEXT NOT NULL,
     alarm_type TEXT,
+    delivery_mode TEXT DEFAULT 'notification',
     title TEXT,
+    reason TEXT,
+    source_text TEXT,
+    priority INTEGER DEFAULT 1,
+    dedupe_key TEXT,
+    payload_json TEXT,
     is_triggered INTEGER DEFAULT 0,
     escalation_count INTEGER DEFAULT 0,
     last_escalation_at TEXT,
     created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
     FOREIGN KEY (user_id) REFERENCES users(id),
     FOREIGN KEY (event_id) REFERENCES events(id),
     FOREIGN KEY (task_id) REFERENCES tasks(id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_alarms_trigger ON alarms(trigger_at, is_triggered);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_alarms_user_dedupe
+    ON alarms(user_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
 
 -- 수면 기록
 CREATE TABLE IF NOT EXISTS sleep_logs (

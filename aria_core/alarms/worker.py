@@ -44,6 +44,7 @@ USE_LOCAL_TTS = _env_flag("USE_LOCAL_TTS", False)
 def build_morning_wakeup_script(user_id: str = "default") -> str:
     try:
         from morning_script import build_morning_wakeup_script as desktop_builder
+
         return desktop_builder(user_id=user_id)
     except Exception:
         return "좋은 아침이에요. 일어날 시간입니다."
@@ -52,6 +53,7 @@ def build_morning_wakeup_script(user_id: str = "default") -> str:
 def get_wakeup_followup_scripts() -> list[str]:
     try:
         from morning_script import get_wakeup_followup_scripts as desktop_scripts
+
         return desktop_scripts()
     except Exception:
         return ["아직 일어나지 않았다면 이제 천천히 몸을 일으켜 주세요."]
@@ -59,6 +61,7 @@ def get_wakeup_followup_scripts() -> list[str]:
 
 def speak_tts(client: OpenAI | None, text: str) -> None:
     from tts_client import speak_tts as desktop_speak_tts
+
     desktop_speak_tts(client, text)
 
 try:
@@ -193,6 +196,16 @@ def _build_alarm_message(alarm: dict) -> str:
         return f"알람이에요. {title}"
 
 
+def _should_deliver_alarm_audio(alarm: dict) -> bool:
+    delivery_mode = (alarm.get("delivery_mode") or "").strip()
+    atype = (alarm.get("alarm_type") or "").strip()
+    if delivery_mode == "notification":
+        return False
+    if delivery_mode == "alarm":
+        return True
+    return atype in {"wake_up", "wake_up_follow"}
+
+
 def _deliver_via_tts_bridge(text: str) -> bool:
     if not ARIA_TTS_BRIDGE_URL:
         return False
@@ -271,11 +284,16 @@ def run_loop(poll_interval: int = 10):
                 msg = _build_alarm_message(alarm)
                 atype = (alarm.get("alarm_type") or "").strip()
                 logger.info("Trigger alarm id=%s type=%r title=%r", alarm["id"], atype, alarm.get("title"))
-                _deliver_alarm_audio(client, msg)
+                if _should_deliver_alarm_audio(alarm):
+                    _deliver_alarm_audio(client, msg)
+                else:
+                    logger.info("Alarm id=%s is notification-only; skipping TTS audio.", alarm["id"])
 
                 if _HAS_FCM:
                     try:
-                        if atype == "wake_up":
+                        if hasattr(_fcm, "alarm_event"):
+                            _fcm.alarm_event(alarm)
+                        elif atype == "wake_up":
                             _fcm.wake_up_alarm(alarm_id=alarm["id"])
                         else:
                             _fcm.alarm(
@@ -305,10 +323,14 @@ def run_loop(poll_interval: int = 10):
                     if escalation_count == 0:
                         follow_at = (now_local() + timedelta(minutes=5)).isoformat(timespec="seconds")
                         add_alarm(
-                            user_id="default",
+                            user_id=str(alarm.get("user_id") or "default"),
                             trigger_at=follow_at,
                             title="기상 재촉",
                             alarm_type="wake_up_follow",
+                            delivery_mode="alarm",
+                            priority=5,
+                            reason=str(alarm.get("reason") or alarm.get("title") or "기상 알람 후속 재촉"),
+                            source_text=str(alarm.get("source_text") or "wake_up_follow"),
                         )
                 elif atype == "wake_up_follow":
                     mark_alarm_triggered(alarm["id"])

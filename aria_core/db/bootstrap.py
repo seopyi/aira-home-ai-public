@@ -35,6 +35,23 @@ def init_db():
                 # 새 트랜잭션 시작
                 conn = get_conn()
                 cur = conn.cursor()
+        for stmt in [
+            "ALTER TABLE alarms ADD COLUMN IF NOT EXISTS delivery_mode TEXT DEFAULT 'notification'",
+            "ALTER TABLE alarms ADD COLUMN IF NOT EXISTS reason TEXT",
+            "ALTER TABLE alarms ADD COLUMN IF NOT EXISTS source_text TEXT",
+            "ALTER TABLE alarms ADD COLUMN IF NOT EXISTS priority INTEGER DEFAULT 1",
+            "ALTER TABLE alarms ADD COLUMN IF NOT EXISTS dedupe_key TEXT",
+            "ALTER TABLE alarms ADD COLUMN IF NOT EXISTS payload_json TEXT",
+            "ALTER TABLE alarms ADD COLUMN IF NOT EXISTS updated_at TEXT DEFAULT (CURRENT_TIMESTAMP)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_alarms_user_dedupe ON alarms(user_id, dedupe_key) WHERE dedupe_key IS NOT NULL",
+        ]:
+            try:
+                cur.execute(stmt)
+            except Exception as exc:
+                print(f"  [skip alarm migration] {exc}")
+                conn.rollback()
+                conn = get_conn()
+                cur = conn.cursor()
         # 기본 사용자
         try:
             cur.execute(
@@ -65,12 +82,26 @@ def init_db():
         for col, sql in [
             ("escalation_count", "ALTER TABLE alarms ADD COLUMN escalation_count INTEGER DEFAULT 0"),
             ("last_escalation_at", "ALTER TABLE alarms ADD COLUMN last_escalation_at TEXT"),
+            ("delivery_mode", "ALTER TABLE alarms ADD COLUMN delivery_mode TEXT DEFAULT 'notification'"),
+            ("reason", "ALTER TABLE alarms ADD COLUMN reason TEXT"),
+            ("source_text", "ALTER TABLE alarms ADD COLUMN source_text TEXT"),
+            ("priority", "ALTER TABLE alarms ADD COLUMN priority INTEGER DEFAULT 1"),
+            ("dedupe_key", "ALTER TABLE alarms ADD COLUMN dedupe_key TEXT"),
+            ("payload_json", "ALTER TABLE alarms ADD COLUMN payload_json TEXT"),
+            ("updated_at", "ALTER TABLE alarms ADD COLUMN updated_at TEXT"),
         ]:
             if col not in cols:
                 try:
                     conn.execute(sql)
                 except Exception:
                     pass
+        try:
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_alarms_user_dedupe "
+                "ON alarms(user_id, dedupe_key) WHERE dedupe_key IS NOT NULL"
+            )
+        except Exception as exc:
+            print(f"  [skip alarm dedupe index] {exc}")
         conn.commit()
         conn.close()
         print(f"DB init OK: {db_path}")

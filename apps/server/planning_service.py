@@ -4,9 +4,9 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .agenda_service import build_today_schedule_snapshot
-
+from aria_core.alarms.service import create_or_update_alarm
+from aria_core.db.calendar import list_alarms, list_events
 from aria_core.insights.condition import get_today_score
-from aria_core.db.calendar import add_alarm, list_alarms, list_events  # noqa: E402
 from aria_core.location import get_current_home_address
 from aria_core.planning.route import calculate_departure_time, get_route_times
 from aria_core.time_utils import now_iso, now_local
@@ -699,12 +699,23 @@ def ensure_proactive_alarms(user_id: str = "default") -> dict[str, Any]:
                 target_dt=reminder_dt,
                 event_id=str(event_id) if event_id else None,
             ):
-                add_alarm(
+                create_or_update_alarm(
                     user_id=user_id,
                     trigger_at=reminder_dt.isoformat(timespec="seconds"),
                     title=f"출발 준비: {departure_plan['event_title']}",
                     alarm_type="departure_reminder",
+                    delivery_mode="notification",
+                    priority=3,
+                    reason=f"{departure_plan['event_title']} 출발 10분 전 준비 알림",
+                    source_text="proactive_departure_plan",
                     event_id=event_id,
+                    dedupe_key=f"departure_reminder:{event_id or departure_plan['event_title']}:{reminder_dt.isoformat(timespec='minutes')}",
+                    payload={
+                        "route": "briefing",
+                        "briefing_type": "leave",
+                        "event_id": event_id,
+                        "event_title": departure_plan["event_title"],
+                    },
                 )
                 created.append(
                     {
@@ -725,12 +736,22 @@ def ensure_proactive_alarms(user_id: str = "default") -> dict[str, Any]:
             event_id=str(event_id) if event_id else None,
             window_minutes=30,
         ):
-            add_alarm(
+            create_or_update_alarm(
                 user_id=user_id,
                 trigger_at=bedtime_dt.isoformat(timespec="seconds"),
                 title="취침 브리핑",
                 alarm_type="sleep_briefing",
+                delivery_mode="notification",
+                priority=2,
+                reason="내일 일정과 수면 계획을 위한 취침 전 브리핑",
+                source_text="proactive_sleep_plan",
                 event_id=event_id,
+                dedupe_key=f"sleep_briefing:{event_id or bedtime_dt.date().isoformat()}",
+                payload={
+                    "route": "briefing",
+                    "briefing_type": "sleep",
+                    "event_id": event_id,
+                },
             )
             created.append(
                 {

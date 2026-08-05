@@ -1,4 +1,4 @@
-"""Compatibility and CLI entry point for the canonical alarm worker."""
+"""Compatibility exports for the canonical alarm worker."""
 
 import _aria_core_compat  # noqa: F401
 

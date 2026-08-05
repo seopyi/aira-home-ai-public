@@ -30,13 +30,12 @@ React Native 앱 전용 REST API 라우터 (/api/*)
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from aria_core.time_utils import now_local, now_iso
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-
-from aria_core.time_utils import now_local, now_iso
 from aria_core.db.calendar import (
     add_alarm,
     add_event,
@@ -46,6 +45,7 @@ from aria_core.db.calendar import (
     complete_task,
     delete_event,
     delete_task,
+    list_alarms,
     list_events,
     list_pending_alarms,
     list_tasks,
@@ -118,6 +118,10 @@ class AlarmIn(BaseModel):
     trigger_at: str
     title: str
     alarm_type: str = "custom"
+    delivery_mode: str = "notification"
+    priority: int = 1
+    reason: Optional[str] = None
+    source_text: Optional[str] = None
     event_id: Optional[str] = None
     task_id: Optional[str] = None
     user_id: str = DEFAULT_USER
@@ -253,13 +257,15 @@ def api_delete_task(task_id: str):
 # ─────────────────────────────────────────────────────────────────────────────
 
 @api_router.get("/alarms")
-def api_list_alarms(user_id: str = DEFAULT_USER):
+def api_list_alarms(user_id: str = DEFAULT_USER, days: int = 7):
     """
-    현재 시각 기준 아직 울리지 않은 대기 중 알람 목록.
-    앱에서 폴링하거나 wake-lock 처리 시 사용.
+    앱 표시용 예정 알람 목록.
+    실제 울릴 시간이 된 알람 폴링은 alarm_worker가 list_pending_alarms를 직접 사용한다.
     """
-    current_iso = now_iso()
-    return list_pending_alarms(now_iso=current_iso, user_id=user_id)
+    now = now_local()
+    start = now.isoformat(timespec="seconds")
+    end = (now + timedelta(days=max(1, min(days, 30)))).isoformat(timespec="seconds")
+    return list_alarms(user_id=user_id, start_date=start, end_date=end)
 
 
 @api_router.post("/alarms", status_code=201)
@@ -270,6 +276,10 @@ def api_create_alarm(body: AlarmIn):
         trigger_at=body.trigger_at,
         title=body.title,
         alarm_type=body.alarm_type,
+        delivery_mode=body.delivery_mode,
+        priority=body.priority,
+        reason=body.reason,
+        source_text=body.source_text,
         event_id=body.event_id,
         task_id=body.task_id,
     )
@@ -464,9 +474,9 @@ def api_today(user_id: str = DEFAULT_USER):
     # 미완료 할일
     tasks = list_tasks(user_id=user_id, include_completed=False)
 
-    # 대기 중 알람
+    # 오늘 남은 알람/리마인더
     current_iso = now.isoformat(timespec="seconds")
-    alarms = list_pending_alarms(now_iso=current_iso, user_id=user_id)
+    alarms = list_alarms(user_id=user_id, start_date=current_iso, end_date=today_end)
 
     # 최근 수면
     sleep_logs = list_sleep_logs(user_id=user_id, days=1)
@@ -606,7 +616,7 @@ def api_weekly_report(user_id: str = DEFAULT_USER, weeks_ago: int = 0):
     weeks_ago=1 : 지난 주
     """
     try:
-        from aria_core.reports.weekly import get_weekly_report_text
+        from weekly_report import get_weekly_report_text
         text = get_weekly_report_text(user_id=user_id, weeks_ago=weeks_ago)
         return {"weeks_ago": weeks_ago, "report": text}
     except Exception as e:
@@ -621,7 +631,7 @@ def api_monthly_report(user_id: str = DEFAULT_USER, months_ago: int = 0):
     months_ago=1 : 지난 달
     """
     try:
-        from aria_core.reports.weekly import get_monthly_report_text
+        from weekly_report import get_monthly_report_text
         text = get_monthly_report_text(user_id=user_id, months_ago=months_ago)
         return {"months_ago": months_ago, "report": text}
     except Exception as e:

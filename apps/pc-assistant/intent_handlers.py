@@ -655,6 +655,18 @@ def _build_relative_alarm_title(amount: int, unit: str) -> str:
     return f"{_format_relative_alarm_label(amount, unit)} 뒤 알람"
 
 
+def _legacy_wake_title(text: str) -> str:
+    if re.search(r"(학교|등교)", text):
+        return "학교 가기"
+    if "출근" in text or "회사" in text:
+        return "출근"
+    if "수업" in text:
+        return "수업 가기"
+    if "시험" in text:
+        return "시험 준비"
+    return "기상"
+
+
 def _handle_relative_alarm(text: str) -> str:
     m = re.search(r"(\d+)\s*(분|시간)\s*(뒤|후|있다가|있다)", text)
     if not m:
@@ -671,8 +683,15 @@ def _handle_relative_alarm(text: str) -> str:
     delta = timedelta(minutes=amount) if unit == "분" else timedelta(hours=amount)
     now = now_local()
     trigger_dt = now + delta
-    add_alarm(user_id="default", trigger_at=trigger_dt.isoformat(timespec="seconds"),
-              title=_build_relative_alarm_title(amount, unit), alarm_type="relative")
+    add_alarm(
+        user_id="default",
+        trigger_at=trigger_dt.isoformat(timespec="seconds"),
+        title=_build_relative_alarm_title(amount, unit),
+        alarm_type="relative",
+        delivery_mode="alarm" if "알람" in text else "notification",
+        priority=1,
+        source_text=text,
+    )
     return f"{_format_relative_alarm_label(amount, unit)} 뒤인 {_format_alarm_datetime(trigger_dt, base=now)}에 알람으로 알려드릴게요."
 
 
@@ -695,7 +714,16 @@ def _handle_wake_recommend(text: str) -> str:
     if not wake_time or not first_event:
         return "그 날엔 아직 일정이 없어서 기상 시간 추천이 어렵네요. 일정 먼저 넣어 주시면 계산해 드릴게요."
 
-    add_alarm(user_id="default", trigger_at=wake_time.isoformat(timespec="seconds"), title="기상", alarm_type="wake_up")
+    add_alarm(
+        user_id="default",
+        trigger_at=wake_time.isoformat(timespec="seconds"),
+        title=_legacy_wake_title(text),
+        alarm_type="wake_up",
+        delivery_mode="alarm",
+        priority=5,
+        reason=text,
+        source_text=text,
+    )
 
     prev_day = base - timedelta(days=1)
     prev_str = prev_day.strftime("%Y-%m-%d")
@@ -760,8 +788,17 @@ def _handle_wake_up_at_time(text: str) -> str:
     if wake_dt <= now:
         wake_dt += timedelta(days=1)
 
-    add_alarm(user_id="default", trigger_at=wake_dt.isoformat(timespec="seconds"), title="기상", alarm_type="wake_up")
-    return f"{_format_korean_time(wake_dt)}에 깨워줄게요."
+    add_alarm(
+        user_id="default",
+        trigger_at=wake_dt.isoformat(timespec="seconds"),
+        title=_legacy_wake_title(text),
+        alarm_type="wake_up",
+        delivery_mode="alarm",
+        priority=5,
+        reason=text,
+        source_text=text,
+    )
+    return f"{_format_korean_time(wake_dt)}에 '{_legacy_wake_title(text)}' 알람으로 깨워줄게요."
 
 
 def _handle_duplicate_events(text: str) -> str:

@@ -3,6 +3,7 @@
 SQLite / PostgreSQL 공통 (db.connection 추상화 사용)
 """
 
+import logging
 import uuid
 from datetime import datetime
 
@@ -10,6 +11,7 @@ from aria_core.db.connection import get_conn, Q, fetchall, fetchone, now_iso as 
 from aria_core.time_utils import now_local
 
 DEFAULT_USER = "default"
+logger = logging.getLogger(__name__)
 
 
 def _get_conn():
@@ -19,6 +21,22 @@ def _get_conn():
 def _row_to_dict(cursor, row):
     cols = [d[0] for d in cursor.description]
     return dict(zip(cols, row))
+
+
+def _sync_event_reminders_safely(event_id: str, user_id: str | None = None) -> None:
+    try:
+        from aria_core.alarms.service import sync_schedule_reminders_for_event
+        sync_schedule_reminders_for_event(event_id, user_id=user_id)
+    except Exception:
+        logger.exception("Failed to synchronize reminders for event %s", event_id)
+
+
+def _delete_event_reminders_safely(event_id: str, user_id: str | None = None) -> None:
+    try:
+        from aria_core.alarms.service import delete_event_linked_alarms
+        delete_event_linked_alarms(event_id, user_id=user_id)
+    except Exception:
+        logger.exception("Failed to delete reminders for event %s", event_id)
 
 
 # ========== Events ==========
@@ -70,6 +88,7 @@ def add_event(
     )
     conn.commit()
     conn.close()
+    _sync_event_reminders_safely(eid, user_id=user_id)
     return eid
 
 
@@ -88,10 +107,14 @@ def update_event(event_id: str, **kwargs):
     cur.execute(Q(f"UPDATE events SET {set_clause} WHERE id = ?"), vals + [event_id])
     conn.commit()
     conn.close()
+    updated = get_event(event_id)
+    _sync_event_reminders_safely(event_id, user_id=str(updated.get("user_id")) if updated else None)
 
 
 def delete_event(event_id: str):
     """일정 삭제"""
+    event = get_event(event_id)
+    _delete_event_reminders_safely(event_id, user_id=str(event.get("user_id")) if event else None)
     conn = _get_conn()
     cur = conn.cursor()
     cur.execute(Q("DELETE FROM events WHERE id = ?"), (event_id,))
@@ -191,6 +214,8 @@ def list_alarms(
     end_date: str | None = None,
     include_triggered: bool = False,
     alarm_type: str | None = None,
+    event_id: str | None = None,
+    dedupe_key: str | None = None,
 ) -> list[dict]:
     """알람 조회."""
     conn = _get_conn()
@@ -208,6 +233,12 @@ def list_alarms(
     if alarm_type:
         sql += " AND alarm_type = ?"
         params.append(alarm_type)
+    if event_id:
+        sql += " AND event_id = ?"
+        params.append(event_id)
+    if dedupe_key:
+        sql += " AND dedupe_key = ?"
+        params.append(dedupe_key)
     sql += " ORDER BY trigger_at"
     cur.execute(Q(sql), params)
     rows = fetchall(cur)
@@ -223,6 +254,12 @@ def add_alarm(
     alarm_type: str = "custom",
     event_id: str | None = None,
     task_id: str | None = None,
+    delivery_mode: str = "notification",
+    priority: int = 1,
+    reason: str | None = None,
+    source_text: str | None = None,
+    dedupe_key: str | None = None,
+    payload_json: str | None = None,
 ):
     """알람 추가"""
     conn = _get_conn()
@@ -231,13 +268,115 @@ def add_alarm(
     now = _now_iso()
     cur.execute(
         Q("""INSERT INTO alarms (id, user_id, event_id, task_id, trigger_at,
-           alarm_type, title, is_triggered, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)"""),
-        (aid, user_id, event_id, task_id, trigger_at, alarm_type, title, now),
+           alarm_type, delivery_mode, title, reason, source_text, priority,
+           dedupe_key, payload_json, is_triggered, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)"""),
+        (
+            aid,
+            user_id,
+            event_id,
+            task_id,
+            trigger_at,
+            alarm_type,
+            delivery_mode,
+            title,
+            reason,
+            source_text,
+            priority,
+            dedupe_key,
+            payload_json,
+            now,
+            now,
+        ),
     )
     conn.commit()
     conn.close()
     return aid
+
+
+def get_alarm(alarm_id: str) -> dict | None:
+    """알람 ID로 단건 조회."""
+    conn = _get_conn()
+    cur = conn.cursor()
+    cur.execute(Q("SELECT * FROM alarms WHERE id = ?"), (alarm_id,))
+    row = fetchone(cur)
+    conn.close()
+    return row
+
+
+def get_alarm_by_dedupe_key(
+    user_id: str,
+    dedupe_key: str,
+    include_triggered: bool = False,
+) -> dict | None:
+    """중복 방지 키로 알람 조회."""
+    alarms = list_alarms(
+        user_id=user_id,
+        include_triggered=include_triggered,
+        dedupe_key=dedupe_key,
+    )
+    return alarms[0] if alarms else None
+
+
+def update_alarm(alarm_id: str, **kwargs):
+    """알람 수정."""
+    allowed = (
+        "event_id",
+        "task_id",
+        "trigger_at",
+        "alarm_type",
+        "delivery_mode",
+        "title",
+        "reason",
+        "source_text",
+        "priority",
+        "dedupe_key",
+        "payload_json",
+        "is_triggered",
+        "escalation_count",
+        "last_escalation_at",
+    )
+    updates = [(k, v) for k, v in kwargs.items() if k in allowed]
+    if not updates:
+        return
+    conn = _get_conn()
+    cur = conn.cursor()
+    set_clause = ", ".join(f"{k} = ?" for k, _ in updates)
+    set_clause += ", updated_at = ?"
+    values = [v for _, v in updates] + [_now_iso(), alarm_id]
+    cur.execute(Q(f"UPDATE alarms SET {set_clause} WHERE id = ?"), values)
+    conn.commit()
+    conn.close()
+
+
+def delete_alarms(
+    user_id: str | None = None,
+    event_id: str | None = None,
+    alarm_type: str | None = None,
+    dedupe_key: str | None = None,
+):
+    """조건에 맞는 알람 삭제."""
+    clauses = []
+    params = []
+    if user_id:
+        clauses.append("user_id = ?")
+        params.append(user_id)
+    if event_id:
+        clauses.append("event_id = ?")
+        params.append(event_id)
+    if alarm_type:
+        clauses.append("alarm_type = ?")
+        params.append(alarm_type)
+    if dedupe_key:
+        clauses.append("dedupe_key = ?")
+        params.append(dedupe_key)
+    if not clauses:
+        return
+    conn = _get_conn()
+    cur = conn.cursor()
+    cur.execute(Q("DELETE FROM alarms WHERE " + " AND ".join(clauses)), params)
+    conn.commit()
+    conn.close()
 
 
 def list_pending_alarms(
