@@ -10,10 +10,10 @@
 - 푸시 알림 수신
 - 대화 기반 계획 결과를 모바일에서 소비
 
-## Planned Layout
+## Current Layout
 
-- `src`: 공용 앱 로직과 UI
-- `android`: Android 플랫폼 자산
-- `ios`: iOS 플랫폼 자산
+- `src`: 공용 영역을 위한 자리(현재 핵심 앱 로직은 플랫폼별 코드에 있음)
+- `android`: Jetpack Compose 기반 Android 클라이언트
+- `ios`: SwiftUI 기반 iOS 클라이언트
 
-초기 단계에서는 하나의 모바일 앱 코드베이스로 가고, 플랫폼별 자산만 내부에서 분리합니다.
+현재 iOS 구현을 빠르게 파악하려면 `../../docs/IOS_CURRENT_STATE_KO.md`를 먼저 읽습니다.

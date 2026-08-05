@@ -10,7 +10,14 @@ struct ScheduleView: View {
             AriaTheme.bg.ignoresSafeArea()
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
-                    ScheduleHeader(displayMonth: $displayMonth)
+                    ScheduleHeader(
+                        displayMonth: $displayMonth,
+                        onToday: {
+                            displayMonth = ScheduleDateTools.startOfMonth(Date())
+                            vm.selectDate(Date())
+                            vm.loadMonth(ScheduleDateTools.year(Date()), ScheduleDateTools.month(Date()))
+                        }
+                    )
                         .padding(.horizontal, 28)
                         .padding(.top, 20)
                     MonthFlowCalendar(
@@ -37,12 +44,20 @@ struct ScheduleView: View {
         }
         .onChange(of: displayMonth) { _, newMonth in
             vm.loadMonth(ScheduleDateTools.year(newMonth), ScheduleDateTools.month(newMonth))
+            if ScheduleDateTools.year(vm.selectedDate) != ScheduleDateTools.year(newMonth)
+                || ScheduleDateTools.month(vm.selectedDate) != ScheduleDateTools.month(newMonth) {
+                let target = Calendar.current.isDate(Date(), equalTo: newMonth, toGranularity: .month)
+                    ? Date()
+                    : newMonth
+                vm.selectDate(target)
+            }
         }
     }
 }
 
 private struct ScheduleHeader: View {
     @Binding var displayMonth: Date
+    let onToday: () -> Void
 
     var body: some View {
         HStack(alignment: .bottom) {
@@ -62,6 +77,8 @@ private struct ScheduleHeader: View {
             }
             Spacer()
             HStack(spacing: 10) {
+                Button("오늘", action: onToday)
+                    .font(AriaTheme.mono(10))
                 Button(action: { displayMonth = ScheduleDateTools.addMonths(displayMonth, -1) }) {
                     Image(systemName: "chevron.left")
                 }

@@ -115,14 +115,14 @@ def fetch_memories(
     conn = get_conn()
     if category:
         rows = fetchall(conn.cursor().execute(
-            Q("SELECT category, key, value, updated_at FROM user_memory "
+            Q("SELECT id, category, key, value, updated_at FROM user_memory "
               "WHERE user_id=? AND is_active=1 AND category=? "
               "ORDER BY updated_at DESC LIMIT ?"),
             [user_id, category, limit],
         ))
     else:
         rows = fetchall(conn.cursor().execute(
-            Q("SELECT category, key, value, updated_at FROM user_memory "
+            Q("SELECT id, category, key, value, updated_at FROM user_memory "
               "WHERE user_id=? AND is_active=1 "
               "ORDER BY updated_at DESC LIMIT ?"),
             [user_id, limit],

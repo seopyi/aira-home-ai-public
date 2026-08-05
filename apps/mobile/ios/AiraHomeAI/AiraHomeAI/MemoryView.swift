@@ -58,6 +58,17 @@ struct MemoryView: View {
                 // 목록
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 10) {
+                        if let mutationError = vm.mutationError {
+                            Text(mutationError)
+                                .font(AriaTheme.caption())
+                                .foregroundColor(AriaTheme.urgent)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(AriaTheme.urgent.opacity(0.08))
+                                )
+                        }
                         switch vm.loadState {
                         case .loading:
                             LoadingRow().padding(.top, 40)
@@ -85,6 +96,7 @@ struct MemoryView: View {
                     }
                     .padding(.horizontal, 22)
                 }
+                .refreshable { vm.load() }
             }
         }
         .onAppear { vm.load() }
@@ -209,6 +221,7 @@ class MemoryViewModel: ObservableObject {
     @Published var memories: [MemoryItem] = []
     @Published var loadState: LoadState = .loading
     @Published var filter: String? = nil
+    @Published var mutationError: String?
 
     var filtered: [MemoryItem] {
         guard let f = filter else { return memories }
@@ -223,13 +236,14 @@ class MemoryViewModel: ObservableObject {
 
     func load() {
         loadState = .loading
+        mutationError = nil
         Task {
             do {
                 let rows = try await api.listMemory()
                 memories = rows.compactMap { row -> MemoryItem? in
-                    guard let id = row["id"] as? String,
-                          let key = row["key"] as? String,
+                    guard let key = row["key"] as? String,
                           let value = row["value"] as? String else { return nil }
+                    let id = (row["id"] as? String) ?? key
                     let category = row["category"] as? String ?? "fact"
                     let updatedAt = (row["updated_at"] as? String).map { String($0.prefix(10)) } ?? ""
                     return MemoryItem(id: id, category: category, key: key, value: value, updatedAt: updatedAt)
@@ -243,15 +257,25 @@ class MemoryViewModel: ObservableObject {
 
     func forget(_ item: MemoryItem) {
         Task {
-            _ = try? await api.forgetMemory(key: item.key)
-            memories.removeAll { $0.id == item.id }
+            do {
+                _ = try await api.forgetMemory(key: item.key)
+                memories.removeAll { $0.id == item.id }
+                mutationError = nil
+            } catch {
+                mutationError = "기억을 삭제하지 못했어요: \(error.localizedDescription)"
+            }
         }
     }
 
     func forgetAll() {
         Task {
-            _ = try? await api.forgetAllMemory()
-            memories = []
+            do {
+                _ = try await api.forgetAllMemory()
+                memories = []
+                mutationError = nil
+            } catch {
+                mutationError = "기억을 초기화하지 못했어요: \(error.localizedDescription)"
+            }
         }
     }
 }

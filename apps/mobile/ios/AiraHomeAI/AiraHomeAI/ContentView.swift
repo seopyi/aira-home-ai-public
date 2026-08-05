@@ -4,25 +4,23 @@ struct ContentView: View {
     @StateObject private var ariaVm = AriaViewModel()
     @State private var selectedTab = 0
     @State private var showCapture = false
+    @State private var showBriefing = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            Group {
-                switch selectedTab {
-                case 0:
-                    HomeView(vm: ariaVm, onOpenSchedule: { selectedTab = 1 }, onCapture: { showCapture = true })
-                case 1:
-                    ScheduleView()
-                case 2:
-                    DayView()
-                case 3:
-                    InsightView()
-                case 4:
-                    SettingsView()
-                default:
-                    HomeView(vm: ariaVm, onOpenSchedule: { selectedTab = 1 }, onCapture: { showCapture = true })
-                }
+            TabView(selection: $selectedTab) {
+                HomeView(vm: ariaVm, onOpenSchedule: { selectedTab = 1 }, onCapture: { showCapture = true })
+                    .tag(0)
+                ScheduleView()
+                    .tag(1)
+                DayView()
+                    .tag(2)
+                InsightView()
+                    .tag(3)
+                SettingsView()
+                    .tag(4)
             }
+            .toolbar(.hidden, for: .tabBar)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             AriaTabBar(selected: $selectedTab)
@@ -32,6 +30,18 @@ struct ContentView: View {
             CaptureView(vm: ariaVm)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showBriefing) { BriefingView() }
+        .onReceive(NotificationCenter.default.publisher(for: .ariaOpenDestination)) { notification in
+            guard let action = notification.object as? String else { return }
+            switch action {
+            case "open_briefing": showBriefing = true
+            case "open_schedule": selectedTab = 1
+            case "open_today": selectedTab = 2
+            case "open_insight": selectedTab = 3
+            case "open_settings": selectedTab = 4
+            default: selectedTab = 0
+            }
         }
     }
 }

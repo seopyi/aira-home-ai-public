@@ -4,6 +4,17 @@ import UserNotifications
 import UIKit
 #endif
 
+#if canImport(FirebaseCore)
+import FirebaseCore
+#endif
+#if canImport(FirebaseMessaging)
+import FirebaseMessaging
+#endif
+
+extension Notification.Name {
+    static let ariaOpenDestination = Notification.Name("aria.openDestination")
+}
+
 @main
 struct AiraHomeAIApp: App {
     #if os(iOS)
@@ -27,15 +38,71 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        #if canImport(FirebaseCore) && canImport(FirebaseMessaging)
+        if FirebaseApp.app() == nil,
+           Bundle.main.path(forResource: "GoogleService-Info", ofType: "plist") != nil {
+            FirebaseApp.configure()
+            Messaging.messaging().delegate = self
+        }
+        #endif
+        Task { await Self.registerForRemoteNotificationsIfAuthorized() }
         return true
     }
 
-    // Enable this after adding the Push Notifications capability with a paid
-    // Apple Developer account. Personal Team builds cannot use APNs reliably.
+    static func requestNotificationAuthorization() async -> Bool {
+        do {
+            let granted = try await UNUserNotificationCenter.current().requestAuthorization(
+                options: [.alert, .sound, .badge]
+            )
+            if granted {
+                await MainActor.run {
+                    UIApplication.shared.registerForRemoteNotifications()
+                }
+            }
+            return granted
+        } catch {
+            print("[ARIA] 알림 권한 요청 실패: \(error)")
+            return false
+        }
+    }
+
+    private static func registerForRemoteNotificationsIfAuthorized() async {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        guard settings.authorizationStatus == .authorized
+                || settings.authorizationStatus == .provisional
+                || settings.authorizationStatus == .ephemeral else { return }
+        await MainActor.run {
+            UIApplication.shared.registerForRemoteNotifications()
+        }
+    }
+
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
-        let tokenStr = deviceToken.map { String(format: "%02x", $0) }.joined()
+        #if canImport(FirebaseMessaging)
+        guard FirebaseApp.app() != nil else {
+            print("[ARIA] Firebase 설정 파일이 없어 APNs 토큰을 서버에 등록하지 않았어요.")
+            return
+        }
+        Messaging.messaging().apnsToken = deviceToken
+        Messaging.messaging().token { token, error in
+            if let error {
+                print("[ARIA] FCM 토큰 발급 실패: \(error)")
+                return
+            }
+            guard let token, !token.isEmpty else { return }
+            Self.uploadFCMToken(token)
+        }
+        #else
+        print("[ARIA] FirebaseMessaging 패키지가 없어 APNs 토큰을 서버에 등록하지 않았어요.")
+        #endif
+    }
+
+    private static func uploadFCMToken(_ token: String) {
         Task {
-            try? await AriaAPI(baseUrl: AppSettings.shared.serverUrl).registerFCMToken(tokenStr)
+            do {
+                try await AriaAPI(baseUrl: AppSettings.shared.serverUrl).registerFCMToken(token)
+            } catch {
+                print("[ARIA] FCM 토큰 서버 등록 실패: \(error)")
+            }
         }
     }
 
@@ -59,10 +126,21 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let userInfo = response.notification.request.content.userInfo
-        // action 필드로 딥링크 처리 가능
-        // 예: userInfo["action"] == "open_briefing" → 브리핑 탭으로 이동
-        _ = userInfo
+        if let action = userInfo["action"] as? String, !action.isEmpty {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .ariaOpenDestination, object: action)
+            }
+        }
         completionHandler()
     }
 }
+
+#if canImport(FirebaseMessaging)
+extension AppDelegate: MessagingDelegate {
+    func messaging(_ messaging: Messaging, didReceiveRegistrationToken fcmToken: String?) {
+        guard let fcmToken, !fcmToken.isEmpty else { return }
+        Self.uploadFCMToken(fcmToken)
+    }
+}
+#endif
 #endif

@@ -25,8 +25,16 @@ struct HealthResponse: Decodable {
 struct AriaAPI {
     let baseUrl: String
 
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 20
+        configuration.timeoutIntervalForResource = 120
+        configuration.waitsForConnectivity = true
+        return URLSession(configuration: configuration)
+    }()
+
     init(baseUrl: String) {
-        self.baseUrl = baseUrl.hasSuffix("/") ? baseUrl : baseUrl + "/"
+        self.baseUrl = AppSettings.normalize(baseUrl)
     }
 
     func health() async throws -> HealthResponse {
@@ -83,10 +91,10 @@ struct AriaAPI {
     }
 
     func addWater(userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
-        try await request(method: "POST", path: "api/health/water?user_id=\(userId)", body: [:])
+        try await request(method: "POST", path: "api/health/water", params: ["user_id": userId], body: [:])
     }
 
-    func capture(text: String, userId: String = "default", source: String = "ios") async throws -> [String: Any] {
+    func capture(text: String, userId: String = AppSettings.shared.userId, source: String = "ios") async throws -> [String: Any] {
         try await request(method: "POST", path: "server/capture", body: [
             "text": text,
             "user_id": userId,
@@ -102,12 +110,9 @@ struct AriaAPI {
 
     func assistantStream(text: String, userId: String = AppSettings.shared.userId, sessionId: String? = nil) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
-            Task {
+            let task = Task {
                 do {
-                    guard let url = URL(string: baseUrl + "server/assistant/stream") else {
-                        continuation.finish(throwing: AriaError.invalidURL)
-                        return
-                    }
+                    let url = try buildURL("server/assistant/stream")
                     var req = URLRequest(url: url)
                     req.httpMethod = "POST"
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -116,20 +121,23 @@ struct AriaAPI {
                     if let sessionId { body["session_id"] = sessionId }
                     req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-                    let (bytes, resp) = try await URLSession.shared.bytes(for: req)
-                    if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                        continuation.finish(throwing: AriaError.httpError(http.statusCode))
-                        return
-                    }
+                    let (bytes, resp) = try await Self.session.bytes(for: req)
+                    guard let http = resp as? HTTPURLResponse else { throw AriaError.invalidResponse }
+                    guard (200..<300).contains(http.statusCode) else { throw AriaError.httpError(http.statusCode) }
 
                     for try await line in bytes.lines {
+                        try Task.checkCancellation()
                         guard line.hasPrefix("data: ") else { continue }
                         let payload = String(line.dropFirst(6))
                         if payload == "[DONE]" { break }
                         if let data = payload.data(using: .utf8),
-                           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                           let delta = json["delta"] as? String, !delta.isEmpty {
-                            continuation.yield(delta)
+                           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                            if let message = json["error"] as? String, !message.isEmpty {
+                                throw AriaError.serverError(message)
+                            }
+                            if let delta = json["delta"] as? String, !delta.isEmpty {
+                                continuation.yield(delta)
+                            }
                         }
                     }
                     continuation.finish()
@@ -137,6 +145,7 @@ struct AriaAPI {
                     continuation.finish(throwing: error)
                 }
             }
+            continuation.onTermination = { _ in task.cancel() }
         }
     }
 
@@ -165,25 +174,17 @@ struct AriaAPI {
     }
 
     func forgetMemory(key: String, userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
-        guard let url = URL(string: baseUrl + "api/memory/\(key)?user_id=\(userId)") else { throw AriaError.invalidURL }
-        var req = URLRequest(url: url)
-        req.httpMethod = "DELETE"
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw AriaError.httpError(http.statusCode)
-        }
-        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        let encodedKey = Self.encodePathComponent(key)
+        return try await request(
+            method: "DELETE",
+            path: "api/memory/\(encodedKey)",
+            params: ["user_id": userId],
+            body: nil
+        )
     }
 
     func forgetAllMemory(userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
-        guard let url = URL(string: baseUrl + "api/memory?user_id=\(userId)") else { throw AriaError.invalidURL }
-        var req = URLRequest(url: url)
-        req.httpMethod = "DELETE"
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw AriaError.httpError(http.statusCode)
-        }
-        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        try await request(method: "DELETE", path: "api/memory", params: ["user_id": userId], body: nil)
     }
 
     func chatHistory(userId: String = AppSettings.shared.userId, days: Int = 3) async throws -> [[String: Any]] {
@@ -211,10 +212,8 @@ struct AriaAPI {
 
     private func fetch(_ path: String, params: [String: String] = [:]) async throws -> Data {
         let url = try buildURL(path, params: params)
-        let (data, resp) = try await URLSession.shared.data(from: url)
-        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw AriaError.httpError(http.statusCode)
-        }
+        let (data, resp) = try await Self.session.data(from: url)
+        try Self.validate(resp, data: data)
         return data
     }
 
@@ -234,21 +233,41 @@ struct AriaAPI {
         return json
     }
 
-    private func request(method: String, path: String, body: [String: Any]?) async throws -> [String: Any] {
-        guard let url = URL(string: baseUrl + path) else { throw AriaError.invalidURL }
+    private func request(
+        method: String,
+        path: String,
+        params: [String: String] = [:],
+        body: [String: Any]?
+    ) async throws -> [String: Any] {
+        let url = try buildURL(path, params: params)
         var req = URLRequest(url: url)
         req.httpMethod = method
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw AriaError.httpError(http.statusCode)
-        }
+        let (data, resp) = try await Self.session.data(for: req)
+        try Self.validate(resp, data: data)
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw AriaError.invalidResponse
         }
         return json
+    }
+
+    private static func validate(_ response: URLResponse, data: Data) throws {
+        guard let http = response as? HTTPURLResponse else { throw AriaError.invalidResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let message = (json["detail"] as? String) ?? (json["error"] as? String)
+                if let message, !message.isEmpty { throw AriaError.serverError(message) }
+            }
+            throw AriaError.httpError(http.statusCode)
+        }
+    }
+
+    private static func encodePathComponent(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 }

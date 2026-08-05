@@ -2,9 +2,10 @@ import SwiftUI
 
 struct ConversationsView: View {
     @ObservedObject var vm: AriaViewModel
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .topTrailing) {
             AriaTheme.bg.ignoresSafeArea()
 
             if vm.chatHistory.isEmpty {
@@ -12,6 +13,15 @@ struct ConversationsView: View {
             } else {
                 chatList
             }
+
+            Button(action: { dismiss() }) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 22))
+                    .foregroundColor(AriaTheme.textDim)
+                    .padding(20)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("닫기")
         }
         .onAppear { vm.loadChatHistory() }
     }

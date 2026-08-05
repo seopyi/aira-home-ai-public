@@ -1,9 +1,15 @@
 import SwiftUI
 
-struct CaptureItem: Identifiable {
-    let id = UUID()
+struct CaptureItem: Identifiable, Codable {
+    let id: UUID
     let text: String
     let createdAt: Date
+
+    init(id: UUID = UUID(), text: String, createdAt: Date) {
+        self.id = id
+        self.text = text
+        self.createdAt = createdAt
+    }
 
     var timeAgo: String {
         let diff = Date().timeIntervalSince(createdAt)
@@ -80,13 +86,13 @@ struct CaptureView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
                         .background(
-                            Capsule().fill(inputText.trimmingCharacters(in: .whitespaces).isEmpty
+                            Capsule().fill(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 ? AriaTheme.mint.opacity(0.4)
                                 : AriaTheme.mint)
                         )
                     }
                     .buttonStyle(.plain)
-                    .disabled(inputText.trimmingCharacters(in: .whitespaces).isEmpty || vm.isSending)
+                    .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || vm.isSending)
                 }
                 .padding(.horizontal, 22)
 
@@ -152,7 +158,7 @@ struct CaptureView: View {
     }
 
     private func send() {
-        let text = inputText.trimmingCharacters(in: .whitespaces)
+        let text = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let item = vm.addPendingCapture(text)
         vm.sendCapture(item)

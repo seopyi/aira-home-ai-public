@@ -3,14 +3,26 @@ import Combine
 
 struct BriefingView: View {
     @StateObject private var vm = BriefingViewModel()
+    @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         ZStack {
             AriaTheme.bg.ignoresSafeArea()
             VStack(alignment: .leading, spacing: 0) {
-                Text("브리핑")
-                    .font(AriaTheme.title())
-                    .foregroundColor(AriaTheme.textPrimary)
+                HStack {
+                    Text("브리핑")
+                        .font(AriaTheme.title())
+                        .foregroundColor(AriaTheme.textPrimary)
+                    Spacer()
+                    Button(action: { dismiss() }) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 22))
+                            .foregroundColor(AriaTheme.textDim)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("닫기")
+                }
                     .padding(.horizontal, 22)
                     .padding(.top, 20)
                     .padding(.bottom, 4)
@@ -23,7 +35,7 @@ struct BriefingView: View {
 
                 // 브리핑 타입 선택
                 HStack(spacing: 10) {
-                    ForEach(BriefingType.allCases) { type in
+                    ForEach(visibleTypes) { type in
                         Button(action: { vm.select(type) }) {
                             Text(type.label)
                                 .font(.system(size: 13, weight: vm.selected == type ? .semibold : .regular))
@@ -83,6 +95,13 @@ struct BriefingView: View {
             }
         }
         .onAppear { vm.select(.today) }
+        .onChange(of: settings.sleepBriefingEnabled) { _, enabled in
+            if !enabled && vm.selected == .sleep { vm.select(.today) }
+        }
+    }
+
+    private var visibleTypes: [BriefingType] {
+        settings.sleepBriefingEnabled ? BriefingType.allCases : [.today, .leave]
     }
 }
 
@@ -113,6 +132,7 @@ class BriefingViewModel: ObservableObject {
     @Published var selected: BriefingType = .today
 
     private var api: AriaAPI { AriaAPI(baseUrl: AppSettings.shared.serverUrl) }
+    private var loadTask: Task<Void, Never>?
 
     func select(_ type: BriefingType) {
         selected = type
@@ -120,8 +140,9 @@ class BriefingViewModel: ObservableObject {
     }
 
     private func load(_ type: BriefingType) {
+        loadTask?.cancel()
         state = .loading
-        Task {
+        loadTask = Task {
             do {
                 let result: [String: Any]
                 switch type {
@@ -129,11 +150,14 @@ class BriefingViewModel: ObservableObject {
                 case .leave: result = try await api.briefingLeave()
                 case .sleep: result = try await api.briefingSleep()
                 }
+                try Task.checkCancellation()
                 let text = result["briefing"] as? String
                     ?? result["text"] as? String
                     ?? result["summary"] as? String
                     ?? "브리핑 내용을 불러왔어요."
                 state = .success(text)
+            } catch is CancellationError {
+                return
             } catch {
                 state = .error(error.localizedDescription)
             }

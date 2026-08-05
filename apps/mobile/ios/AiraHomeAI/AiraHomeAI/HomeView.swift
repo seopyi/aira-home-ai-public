@@ -2,9 +2,12 @@ import SwiftUI
 
 struct HomeView: View {
     @ObservedObject var vm: AriaViewModel
+    @ObservedObject private var settings = AppSettings.shared
     var onOpenSchedule: () -> Void
     var onCapture: () -> Void
     @State private var showSettings = false
+    @State private var showBriefing = false
+    @State private var showConversations = false
     @State private var composerText = ""
 
     private var keptItems: [HomeKeptItem] {
@@ -57,6 +60,7 @@ struct HomeView: View {
                         .padding(.top, 6)
 
                     HomeGreeting(
+                        displayName: settings.displayName,
                         conversationCount: vm.chatHistory.count,
                         rememberedCount: rememberedCount,
                         statusLine: vm.homeStatusMessage
@@ -73,11 +77,28 @@ struct HomeView: View {
                     .padding(.horizontal, 20)
                     .padding(.top, 14)
 
+                    HomeQuickActions(
+                        onBriefing: { showBriefing = true },
+                        onConversations: { showConversations = true },
+                        onSchedule: onOpenSchedule
+                    )
+                    .padding(.horizontal, 24)
+                    .padding(.top, 12)
+
                     HomeKeptSection(items: keptItems, onOpenSchedule: onOpenSchedule)
                         .padding(.horizontal, 22)
                         .padding(.top, 18)
 
-                    HomeConversationSection(messages: conversationRows)
+                    if let tasks = vm.homeSnapshot?.tasks, !tasks.isEmpty {
+                        HomeTasksSection(tasks: tasks, onComplete: vm.completeTask)
+                            .padding(.horizontal, 22)
+                            .padding(.top, 22)
+                    }
+
+                    HomeConversationSection(
+                        messages: conversationRows,
+                        onOpenAll: { showConversations = true }
+                    )
                         .padding(.horizontal, 28)
                         .padding(.top, 26)
 
@@ -86,6 +107,8 @@ struct HomeView: View {
             }
         }
         .sheet(isPresented: $showSettings) { SettingsView() }
+        .sheet(isPresented: $showBriefing) { BriefingView() }
+        .sheet(isPresented: $showConversations) { ConversationsView(vm: vm) }
         .onAppear {
             vm.refreshTodayLine()
             vm.loadChatHistory()
@@ -170,13 +193,14 @@ private struct OrbStatusSection: View {
 }
 
 private struct HomeGreeting: View {
+    let displayName: String
     let conversationCount: Int
     let rememberedCount: Int
     let statusLine: String
 
     var body: some View {
         VStack(spacing: 10) {
-            Text("안녕, 진.")
+            Text("안녕, \(displayName).")
                 .font(AriaTheme.editorial(34))
                 .foregroundColor(AriaTheme.textPrimary)
             Text(subtitle)
@@ -224,12 +248,13 @@ private struct HomeComposer: View {
                 .frame(width: 1, height: 16)
 
             Button(action: onCapture) {
-                Image(systemName: "mic")
+                Image(systemName: "square.and.pencil")
                     .font(.system(size: 16, weight: .medium))
                     .foregroundColor(AriaTheme.mint)
                     .frame(width: 26, height: 26)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("빠른 캡처")
 
             Button(action: onSend) {
                 Image(systemName: "arrow.up")
@@ -255,6 +280,45 @@ private struct HomeComposer: View {
 
     private var sendEnabled: Bool {
         !isSending && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+private struct HomeQuickActions: View {
+    let onBriefing: () -> Void
+    let onConversations: () -> Void
+    let onSchedule: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            QuickActionButton(icon: "text.alignleft", label: "브리핑", action: onBriefing)
+            QuickActionButton(icon: "bubble.left.and.bubble.right", label: "전체 대화", action: onConversations)
+            QuickActionButton(icon: "calendar", label: "일정", action: onSchedule)
+        }
+    }
+}
+
+private struct QuickActionButton: View {
+    let icon: String
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                Text(label)
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundColor(AriaTheme.textSecondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 9)
+            .background(
+                Capsule()
+                    .fill(AriaTheme.surface)
+                    .overlay(Capsule().strokeBorder(AriaTheme.hairline, lineWidth: 1))
+            )
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -317,8 +381,56 @@ private struct HomeKeptCard: View {
     }
 }
 
+private struct HomeTasksSection: View {
+    let tasks: [[String: Any]]
+    let onComplete: ([String: Any]) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Text("할 일")
+                    .font(AriaTheme.label())
+                    .tracking(1.6)
+                    .foregroundColor(AriaTheme.textDim)
+                Rectangle().fill(AriaTheme.hairline).frame(height: 1)
+                Text("\(tasks.count)개")
+                    .font(AriaTheme.mono(10))
+                    .foregroundColor(AriaTheme.textDim)
+            }
+
+            ForEach(Array(tasks.prefix(4).enumerated()), id: \.offset) { _, task in
+                Button(action: { onComplete(task) }) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "circle")
+                            .font(.system(size: 18))
+                            .foregroundColor(AriaTheme.sage)
+                        Text(task["title"] as? String ?? "할 일")
+                            .font(.system(size: 14))
+                            .foregroundColor(AriaTheme.textPrimary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .lineLimit(2)
+                        Text("완료")
+                            .font(AriaTheme.mono(9))
+                            .foregroundColor(AriaTheme.textDim)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(AriaTheme.surface)
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(task["title"] as? String ?? "할 일") 완료")
+            }
+        }
+    }
+}
+
 private struct HomeConversationSection: View {
     let messages: [HomeConversationRow]
+    let onOpenAll: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -330,10 +442,11 @@ private struct HomeConversationSection: View {
                 Rectangle()
                     .fill(AriaTheme.hairline)
                     .frame(height: 1)
-                Text("실시간")
+                Button("전체 보기", action: onOpenAll)
                     .font(AriaTheme.label())
                     .tracking(1.2)
-                    .foregroundColor(AriaTheme.textDim)
+                    .foregroundColor(AriaTheme.mint.opacity(0.8))
+                    .buttonStyle(.plain)
             }
             if messages.isEmpty {
                 EmptyState(icon: "bubble.left.and.bubble.right", title: "최근 대화가 없어요", subtitle: "대화를 시작하면 서버 기록 그대로 표시돼요.")

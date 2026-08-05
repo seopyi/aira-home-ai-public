@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if os(iOS)
+import UIKit
+#endif
 
 struct ChatMessage: Identifiable {
     let id: UUID
@@ -58,10 +61,15 @@ class AriaViewModel: ObservableObject {
     @Published var chatHistory: [ChatMessage] = []
 
     private let settings: AppSettings
+    private let pendingCapturesKey = "aria_pending_captures"
     let sessionId = UUID().uuidString
 
     init(settings: AppSettings = .shared) {
         self.settings = settings
+        if let data = UserDefaults.standard.data(forKey: pendingCapturesKey),
+           let saved = try? JSONDecoder().decode([CaptureItem].self, from: data) {
+            self.pendingCaptures = saved
+        }
     }
 
     var api: AriaAPI { AriaAPI(baseUrl: settings.serverUrl) }
@@ -78,7 +86,7 @@ class AriaViewModel: ObservableObject {
                     return ChatMessage(id: UUID(), role: role, content: content, createdAt: createdAt)
                 }
             } catch {
-                // 서버 오프라인 시 기존 receipts 유지
+                homeStatusMessage = "최근 대화를 불러오지 못했어요. 서버 연결을 확인해 주세요."
             }
         }
     }
@@ -92,7 +100,7 @@ class AriaViewModel: ObservableObject {
                 homeStatusMessage = emotionalStatus(snap)
                 urgentItem = buildUrgentItem(today)
             } catch {
-                // Keep existing message — server may be offline
+                homeStatusMessage = "서버에 연결하지 못했어요. 설정에서 연결 상태를 확인해 주세요."
             }
         }
     }
@@ -101,15 +109,17 @@ class AriaViewModel: ObservableObject {
     func addPendingCapture(_ text: String) -> CaptureItem {
         let item = CaptureItem(text: text, createdAt: Date())
         pendingCaptures.insert(item, at: 0)
+        persistPendingCaptures()
         return item
     }
 
     func removeCapture(_ item: CaptureItem) {
         pendingCaptures.removeAll { $0.id == item.id }
+        persistPendingCaptures()
     }
 
     func send(_ text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         isSending = true
         streamingText = ""
@@ -140,10 +150,12 @@ class AriaViewModel: ObservableObject {
                     )
                 }
                 loadChatHistory()
+                successFeedback()
             } catch {
                 if let idx = receipts.firstIndex(where: { $0.id == cardId }) {
                     receipts[idx] = ReceiptCard(title: "오류", subtitle: error.localizedDescription, id: cardId)
                 }
+                failureFeedback()
             }
         }
     }
@@ -153,16 +165,19 @@ class AriaViewModel: ObservableObject {
         Task {
             defer { isSending = false }
             do {
-                let result = try await api.capture(text: item.text)
+                let result = try await api.capture(text: item.text, userId: settings.userId)
                 let intent = result["intent"] as? String ?? "capture"
                 let answer = result["answer"] as? String ?? "캡처를 저장했어요."
                 let title = intent == "captured_memo" ? "캡처됨" : "처리됨: \(intent)"
 
                 receipts.insert(ReceiptCard(title: title, subtitle: answer), at: 0)
                 pendingCaptures.removeAll { $0.id == item.id }
+                persistPendingCaptures()
                 refreshTodayLine()
+                successFeedback()
             } catch {
                 receipts.insert(ReceiptCard(title: "캡처 실패", subtitle: error.localizedDescription), at: 0)
+                failureFeedback()
             }
         }
     }
@@ -173,8 +188,10 @@ class AriaViewModel: ObservableObject {
             do {
                 _ = try await api.completeTask(id)
                 refreshTodayLine()
+                successFeedback()
             } catch {
                 receipts.insert(ReceiptCard(title: "완료 실패", subtitle: error.localizedDescription), at: 0)
+                failureFeedback()
             }
         }
     }
@@ -322,6 +339,27 @@ class AriaViewModel: ObservableObject {
         }
         return nil
     }
+
+    private func successFeedback() {
+        #if os(iOS)
+        guard settings.hapticResponseEnabled else { return }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        #endif
+    }
+
+    private func failureFeedback() {
+        #if os(iOS)
+        guard settings.hapticResponseEnabled else { return }
+        UINotificationFeedbackGenerator().notificationOccurred(.error)
+        #endif
+    }
+
+    private func persistPendingCaptures() {
+        let limited = Array(pendingCaptures.prefix(50))
+        if let data = try? JSONEncoder().encode(limited) {
+            UserDefaults.standard.set(data, forKey: pendingCapturesKey)
+        }
+    }
 }
 
 // MARK: - DayViewModel
@@ -339,6 +377,8 @@ class DayViewModel: ObservableObject {
     @Published var monthEventCounts: [String: Int] = [:]
 
     private let settings: AppSettings
+    private var dayLoadTask: Task<Void, Never>?
+    private var monthLoadTask: Task<Void, Never>?
 
     init(settings: AppSettings = .shared) {
         self.settings = settings
@@ -347,17 +387,24 @@ class DayViewModel: ObservableObject {
     var api: AriaAPI { AriaAPI(baseUrl: settings.serverUrl) }
 
     func loadDay(_ date: Date) {
+        dayLoadTask?.cancel()
         dayState = .loading
         let dateStr = isoDate(date)
-        Task {
+        dayLoadTask = Task {
             do {
                 let events = try await api.listEvents(
                     startDate: "\(dateStr)T00:00:00",
                     endDate: "\(dateStr)T23:59:59"
                 )
+                try Task.checkCancellation()
                 let todayEvents = events.filter { ($0["start_at"] as? String)?.hasPrefix(dateStr) == true }
-                let summary = try? await api.today()
+                let summary: [String: Any]? = Calendar.current.isDateInToday(date)
+                    ? (try? await api.today())
+                    : nil
+                try Task.checkCancellation()
                 dayState = .success(events: todayEvents, summary: summary)
+            } catch is CancellationError {
+                return
             } catch {
                 dayState = .error(error.localizedDescription)
             }
@@ -365,22 +412,34 @@ class DayViewModel: ObservableObject {
     }
 
     func loadMonth(_ year: Int, _ month: Int) {
-        Task {
+        monthLoadTask?.cancel()
+        monthLoadTask = Task {
             do {
-                let events = try await api.listEvents(days: 60)
+                let calendar = Calendar.current
+                guard let firstDay = calendar.date(from: DateComponents(year: year, month: month, day: 1)),
+                      let nextMonth = calendar.date(byAdding: .month, value: 1, to: firstDay),
+                      let lastDay = calendar.date(byAdding: .day, value: -1, to: nextMonth) else { return }
+                let events = try await api.listEvents(
+                    startDate: "\(isoDate(firstDay))T00:00:00",
+                    endDate: "\(isoDate(lastDay))T23:59:59"
+                )
+                try Task.checkCancellation()
                 var counts: [String: Int] = [:]
-                let cal = Calendar.current
                 for ev in events {
                     guard let startAt = ev["start_at"] as? String else { continue }
                     let dayStr = String(startAt.prefix(10))
                     guard let date = iso8601Date(dayStr) else { continue }
-                    let comps = cal.dateComponents([.year, .month], from: date)
+                    let comps = calendar.dateComponents([.year, .month], from: date)
                     if comps.year == year && comps.month == month {
                         counts[dayStr, default: 0] += 1
                     }
                 }
                 monthEventCounts = counts
-            } catch {}
+            } catch is CancellationError {
+                return
+            } catch {
+                monthEventCounts = [:]
+            }
         }
     }
 
@@ -425,26 +484,33 @@ class InsightViewModel: ObservableObject {
     func refresh() {
         state = .loading
         Task {
-            do {
-                async let planning = api.planningToday()
-                async let sleep = api.sleepStats()
-                async let today = api.today()
-                async let weekly = api.weeklyReport()
-                let (p, s, t, w) = try await (planning, sleep, today, weekly)
-                var merged = p
-                merged["sleep_stats"] = s
-                merged["today"] = t
-                merged["weekly_report"] = w
-                if var condition = merged["condition"] as? [String: Any],
-                   condition["avg_sleep"] == nil,
-                   let avgSleep = s["avg_sleep_hours"] {
-                    condition["avg_sleep"] = "\(avgSleep)h"
-                    merged["condition"] = condition
-                }
-                state = .success(merged)
-            } catch {
-                state = .error(error.localizedDescription)
+            async let planningRequest = try? api.planningToday()
+            async let sleepRequest = try? api.sleepStats()
+            async let todayRequest = try? api.today()
+            async let weeklyRequest = try? api.weeklyReport()
+            let (planning, sleep, today, weekly) = await (
+                planningRequest,
+                sleepRequest,
+                todayRequest,
+                weeklyRequest
+            )
+
+            guard planning != nil || sleep != nil || today != nil || weekly != nil else {
+                state = .error("인사이트 데이터를 불러오지 못했어요. 서버 연결을 확인해 주세요.")
+                return
             }
+
+            var merged = planning ?? [:]
+            if let sleep { merged["sleep_stats"] = sleep }
+            if let today { merged["today"] = today }
+            if let weekly { merged["weekly_report"] = weekly }
+            if var condition = merged["condition"] as? [String: Any],
+               condition["avg_sleep"] == nil,
+               let avgSleep = sleep?["avg_sleep_hours"] {
+                condition["avg_sleep"] = "\(avgSleep)h"
+                merged["condition"] = condition
+            }
+            state = .success(merged)
         }
     }
 }
