@@ -1,7 +1,10 @@
 import SwiftUI
+import Combine
 
 struct DayView: View {
     @StateObject private var vm = DayViewModel()
+    @State private var scrollProxy: ScrollViewProxy? = nil
+    private let refreshTimer = Timer.publish(every: 8, on: .main, in: .common).autoconnect()
 
     private var stops: [LineStop] {
         switch vm.dayState {
@@ -12,84 +15,191 @@ struct DayView: View {
         }
     }
 
+    private var nowY: CGFloat { DayDataTools.nowY(for: vm.selectedDate) }
+    private var isToday: Bool { Calendar.current.isDateInToday(vm.selectedDate) }
+
     var body: some View {
         ZStack(alignment: .top) {
             AriaTheme.bg.ignoresSafeArea()
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: 18) {
-                    if case .loading = vm.dayState {
-                        LoadingRow()
-                            .padding(.horizontal, 28)
-                    } else if case .error(let message) = vm.dayState {
-                        ErrorRow(message: message)
-                            .padding(.horizontal, 28)
-                    }
 
-                    ZStack(alignment: .topLeading) {
-                        DayCanvas(stops: stops, nowY: DayDataTools.nowY(for: vm.selectedDate))
-                        ForEach(stops) { stop in
-                            LineStopView(stop: stop)
+            ScrollView(showsIndicators: false) {
+                ScrollViewReader { proxy in
+                    VStack(spacing: 18) {
+                        if case .loading = vm.dayState {
+                            LoadingRow()
+                                .padding(.horizontal, 28)
+                        } else if case .error(let message) = vm.dayState {
+                            ErrorRow(message: message)
+                                .padding(.horizontal, 28)
                         }
-                        if stops.isEmpty, case .success = vm.dayState {
-                            EmptyState(icon: "waveform.path.ecg", title: "기록된 흐름이 없어요", subtitle: "이 날짜에 저장된 일정, 알림, 할 일이 없어요.")
+
+                        ZStack(alignment: .topLeading) {
+                            DayCanvas(stops: stops, nowY: nowY)
+                            ForEach(stops) { stop in
+                                LineStopView(stop: stop)
+                            }
+                            if stops.isEmpty, case .success = vm.dayState {
+                                EmptyState(
+                                    icon: "waveform.path.ecg",
+                                    title: "기록된 흐름이 없어요",
+                                    subtitle: "이 날짜에 저장된 일정, 알림, 할 일이 없어요."
+                                )
                                 .padding(.horizontal, 28)
                                 .padding(.top, 180)
+                            }
+
+                            // 현재 시각 스크롤 앵커 — offset이 아닌 padding으로 레이아웃 위치 이동
+                            Color.clear
+                                .frame(width: 1, height: 1)
+                                .id("now-anchor")
+                                .padding(.top, nowY)
                         }
+                        .frame(height: 1280)
+                        .padding(.bottom, 90)
                     }
-                    .frame(height: 1280)
-                    .padding(.bottom, 90)
+                    .padding(.top, 112)
+                    .onAppear {
+                        scrollProxy = proxy
+                        scrollToNow(proxy: proxy, animated: false)
+                    }
                 }
-                .padding(.top, 112)
             }
-            DayHeader(date: vm.selectedDate, count: stops.count)
+
+            DayHeader(
+                date: vm.selectedDate,
+                count: stops.count,
+                isToday: isToday,
+                onPrev: {
+                    let prev = Calendar.current.date(byAdding: .day, value: -1, to: vm.selectedDate) ?? vm.selectedDate
+                    vm.loadDay(prev)
+                },
+                onNext: {
+                    let next = Calendar.current.date(byAdding: .day, value: 1, to: vm.selectedDate) ?? vm.selectedDate
+                    guard next <= Date() else { return }
+                    vm.loadDay(next)
+                },
+                onToday: {
+                    vm.loadDay(Date())
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        if let p = scrollProxy { scrollToNow(proxy: p, animated: true) }
+                    }
+                }
+            )
         }
         .onAppear {
             vm.loadDay(vm.selectedDate)
         }
+        .onReceive(refreshTimer) { _ in
+            vm.loadDay(vm.selectedDate, showLoading: false)
+        }
+    }
+
+    private func scrollToNow(proxy: ScrollViewProxy, animated: Bool) {
+        guard isToday else { return }
+        let work = { proxy.scrollTo("now-anchor", anchor: .center) }
+        if animated {
+            withAnimation(.easeInOut(duration: 0.5)) { work() }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { work() }
+        }
     }
 }
+
+// MARK: - Header
 
 private struct DayHeader: View {
     let date: Date
     let count: Int
+    let isToday: Bool
+    let onPrev: () -> Void
+    let onNext: () -> Void
+    let onToday: () -> Void
+
+    private var isFuture: Bool {
+        Calendar.current.startOfDay(for: date) > Calendar.current.startOfDay(for: Date())
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("오늘의 라인")
+                Text("타임라인")
                     .font(AriaTheme.label())
                     .tracking(1.5)
                     .foregroundColor(AriaTheme.mint)
                 Spacer()
-                Text(DayDataTools.rangeLabel(for: date))
-                    .font(AriaTheme.mono(10))
-                    .tracking(1.4)
-                    .foregroundColor(AriaTheme.textDim)
+                // 날짜 이동 컨트롤
+                HStack(spacing: 0) {
+                    Button(action: onPrev) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(AriaTheme.textSecondary)
+                            .frame(width: 32, height: 28)
+                    }
+                    if !isToday {
+                        Button(action: onToday) {
+                            Text("오늘")
+                                .font(AriaTheme.label())
+                                .tracking(0.8)
+                                .foregroundColor(AriaTheme.mint)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(AriaTheme.mint.opacity(0.12), in: Capsule())
+                        }
+                    }
+                    Button(action: onNext) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(isFuture ? AriaTheme.hairline : AriaTheme.textSecondary)
+                            .frame(width: 32, height: 28)
+                    }
+                    .disabled(isFuture)
+                }
+                .buttonStyle(.plain)
             }
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(DayDataTools.dateTitle(date))
                     .font(AriaTheme.editorial(32))
                     .foregroundColor(AriaTheme.textPrimary)
                 Text("· \(DayDataTools.weekday(date))")
-                    .font(AriaTheme.editorial(30))
+                    .font(AriaTheme.editorial(28))
                     .foregroundColor(AriaTheme.textDim)
+                if isToday {
+                    Text("TODAY")
+                        .font(AriaTheme.mono(9))
+                        .tracking(1.2)
+                        .foregroundColor(AriaTheme.mint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(AriaTheme.mint.opacity(0.12), in: Capsule())
+                }
             }
             .padding(.top, 6)
+
             HStack(spacing: 18) {
-                Legend(label: "Body", color: AriaTheme.mint)
-                Legend(label: "Mind", color: AriaTheme.gold)
+                Legend(label: "이벤트", color: AriaTheme.gold)
+                Legend(label: "알림", color: AriaTheme.mint)
+                Legend(label: "할일", color: AriaTheme.sage)
                 Spacer()
-                Text("\(count)개 기억됨")
-                    .font(AriaTheme.label())
-                    .tracking(1.2)
-                    .foregroundColor(AriaTheme.textDim)
+                if count > 0 {
+                    Text("\(count)개")
+                        .font(AriaTheme.label())
+                        .tracking(1.2)
+                        .foregroundColor(AriaTheme.textDim)
+                }
             }
             .padding(.top, 14)
         }
         .padding(.horizontal, 28)
         .padding(.top, 12)
         .padding(.bottom, 18)
-        .background(LinearGradient(colors: [AriaTheme.bg, AriaTheme.bg.opacity(0.88), .clear], startPoint: .top, endPoint: .bottom))
+        .background(
+            LinearGradient(
+                colors: [AriaTheme.bg, AriaTheme.bg.opacity(0.88), .clear],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
     }
 }
 
@@ -98,12 +208,14 @@ private struct Legend: View {
     let color: Color
 
     var body: some View {
-        HStack(spacing: 8) {
-            Capsule().fill(color).frame(width: 18, height: 3)
+        HStack(spacing: 6) {
+            Capsule().fill(color).frame(width: 14, height: 3)
             Text(label).font(AriaTheme.label()).foregroundColor(AriaTheme.textDim)
         }
     }
 }
+
+// MARK: - Canvas
 
 private struct DayCanvas: View {
     let stops: [LineStop]
@@ -113,24 +225,38 @@ private struct DayCanvas: View {
         Canvas { context, size in
             let xBody = size.width * 0.28
             let xMind = size.width * 0.68
+
+            // 시간 가이드 라인
             for (label, y) in DayDataTools.hourGuides {
                 var rule = Path()
                 rule.move(to: CGPoint(x: 0, y: y))
                 rule.addLine(to: CGPoint(x: size.width, y: y))
                 context.stroke(rule, with: .color(AriaTheme.hairline), lineWidth: 1)
-                context.draw(Text(label).font(AriaTheme.mono(9)).foregroundColor(AriaTheme.textDim), at: CGPoint(x: 38, y: y - 9))
+                context.draw(
+                    Text(label).font(AriaTheme.mono(9)).foregroundColor(AriaTheme.textDim),
+                    at: CGPoint(x: 38, y: y - 9)
+                )
             }
 
+            // 이벤트/알림 라인
             let bodyStops = stops.filter { $0.side == .left }.sorted { $0.y < $1.y }
             let mindStops = stops.filter { $0.side == .right }.sorted { $0.y < $1.y }
             drawLine(context: context, x: xBody, stops: bodyStops, color: AriaTheme.mint)
             drawLine(context: context, x: xMind, stops: mindStops, color: AriaTheme.gold.opacity(0.9))
 
+            // NOW 라인
             var now = Path()
             now.move(to: CGPoint(x: 0, y: nowY))
             now.addLine(to: CGPoint(x: size.width, y: nowY))
-            context.stroke(now, with: .color(AriaTheme.mint.opacity(0.35)), style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
-            context.draw(Text("NOW").font(AriaTheme.mono(10)).foregroundColor(AriaTheme.mint), at: CGPoint(x: size.width - 38, y: nowY - 10))
+            context.stroke(
+                now,
+                with: .color(AriaTheme.mint.opacity(0.35)),
+                style: StrokeStyle(lineWidth: 1, dash: [2, 3])
+            )
+            context.draw(
+                Text("NOW").font(AriaTheme.mono(10)).foregroundColor(AriaTheme.mint),
+                at: CGPoint(x: size.width - 38, y: nowY - 10)
+            )
         }
     }
 
@@ -143,16 +269,22 @@ private struct DayCanvas: View {
     }
 }
 
+// MARK: - Stop View
+
 private struct LineStopView: View {
     let stop: LineStop
 
-    private var x: CGFloat { stop.side == .left ? 0.28 : 0.68 }
-    private var labelX: CGFloat { stop.side == .left ? 0.15 : 0.82 }
+    private var lineXRatio: CGFloat { stop.side == .left ? 0.28 : 0.68 }
 
     var body: some View {
         GeometryReader { proxy in
-            let lineX = proxy.size.width * x
-            let textX = proxy.size.width * labelX
+            let w = proxy.size.width
+            let lineX = w * lineXRatio
+            let isLeft = stop.side == .left
+            // 텍스트 영역: 라인과 화면 엣지 사이 공간을 꽉 채움 (갭 8pt + 가장자리 여백 6pt)
+            let textWidth = isLeft ? lineX - 14 : w - lineX - 14
+            let textCenterX = isLeft ? (lineX - 14) / 2 : lineX + 14 + (w - lineX - 14) / 2
+
             ZStack {
                 Circle()
                     .fill(stop.highlight ? stop.color : AriaTheme.bg)
@@ -160,26 +292,31 @@ private struct LineStopView: View {
                     .shadow(color: stop.color.opacity(stop.highlight ? 0.8 : 0.25), radius: stop.highlight ? 18 : 8)
                     .frame(width: stop.highlight ? 14 : 8, height: stop.highlight ? 14 : 8)
                     .position(x: lineX, y: stop.y)
-                VStack(alignment: stop.side == .left ? .trailing : .leading, spacing: 2) {
+
+                VStack(alignment: isLeft ? .trailing : .leading, spacing: 2) {
                     Text(stop.time)
                         .font(AriaTheme.mono(10))
                         .tracking(0.8)
                         .foregroundColor(stop.color)
                     Text(stop.title)
-                        .font(stop.soft ? AriaTheme.editorial(13) : .system(size: 13, weight: stop.highlight ? .medium : .regular))
+                        .font(stop.soft
+                              ? AriaTheme.editorial(13)
+                              : .system(size: 13, weight: stop.highlight ? .medium : .regular))
                         .foregroundColor(stop.soft ? AriaTheme.textDim : AriaTheme.textPrimary)
                         .lineLimit(2)
                     Text(stop.meta)
                         .font(.system(size: 10))
                         .foregroundColor(AriaTheme.textDim)
-                        .lineLimit(2)
+                        .lineLimit(1)
                 }
-                .frame(width: 118, alignment: stop.side == .left ? .trailing : .leading)
-                .position(x: textX, y: stop.y + 4)
+                .frame(width: max(textWidth, 0), alignment: isLeft ? .trailing : .leading)
+                .position(x: textCenterX, y: stop.y + 4)
             }
         }
     }
 }
+
+// MARK: - Data Model
 
 private struct LineStop: Identifiable {
     enum Side { case left, right }
@@ -194,10 +331,15 @@ private struct LineStop: Identifiable {
     var soft = false
 }
 
+// MARK: - Data Tools
+
 private enum DayDataTools {
-    static let hourGuides: [(String, CGFloat)] = [
-        ("06:00", 70), ("09:00", 230), ("12:00", 430), ("15:00", 630), ("18:00", 840), ("21:00", 1040)
-    ]
+
+    // hourGuides는 y(forMinutes:)와 동일한 공식 사용 — 하드코딩 금지
+    static var hourGuides: [(String, CGFloat)] {
+        [(6, "06:00"), (9, "09:00"), (12, "12:00"), (15, "15:00"), (18, "18:00"), (21, "21:00")]
+            .map { (hour, label) in (label, y(forMinutes: Double(hour * 60))) }
+    }
 
     static func stops(events: [[String: Any]], summary: [String: Any]?, selectedDate: Date) -> [LineStop] {
         var result: [LineStop] = []
@@ -207,7 +349,7 @@ private enum DayDataTools {
             return LineStop(
                 time: time,
                 title: title(event) ?? "일정",
-                meta: event["location"] as? String ?? "서버 일정",
+                meta: event["location"] as? String ?? "",
                 y: y(for: time, fallbackIndex: index),
                 side: .right,
                 color: index == 0 ? AriaTheme.gold : AriaTheme.textSecondary,
@@ -246,10 +388,9 @@ private enum DayDataTools {
     }
 
     static func nowY(for date: Date) -> CGFloat {
-        guard Calendar.current.isDateInToday(date) else { return 1160 }
+        guard Calendar.current.isDateInToday(date) else { return 839 } // 18:00 기본값
         let comps = Calendar.current.dateComponents([.hour, .minute], from: Date())
-        let minutes = Double((comps.hour ?? 12) * 60 + (comps.minute ?? 0))
-        return y(forMinutes: minutes)
+        return y(forMinutes: Double((comps.hour ?? 12) * 60 + (comps.minute ?? 0)))
     }
 
     static func y(for time: String, fallbackIndex: Int) -> CGFloat {
@@ -260,40 +401,32 @@ private enum DayDataTools {
 
     static func y(forMinutes minutes: Double) -> CGFloat {
         let start = 6.0 * 60.0
-        let end = 23.0 * 60.0
+        let end   = 23.0 * 60.0
         let clamped = min(max(minutes, start), end)
         return 70 + CGFloat((clamped - start) / (end - start)) * 1090
     }
 
     static func dateTitle(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "ko_KR")
-        f.dateFormat = "M월 d일"
+        let f = DateFormatter(); f.locale = Locale(identifier: "ko_KR"); f.dateFormat = "M월 d일"
         return f.string(from: date)
     }
 
     static func weekday(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "ko_KR")
-        f.dateFormat = "E"
+        let f = DateFormatter(); f.locale = Locale(identifier: "ko_KR"); f.dateFormat = "E"
         return f.string(from: date)
-    }
-
-    static func rangeLabel(for date: Date) -> String {
-        Calendar.current.isDateInToday(date) ? "06:00 → 지금" : "06:00 → 23:00"
     }
 
     static func shortTime(_ iso: String?) -> String? {
         guard let iso, iso.count >= 16 else { return nil }
         let start = iso.index(iso.startIndex, offsetBy: 11)
-        let end = iso.index(start, offsetBy: 5, limitedBy: iso.endIndex) ?? iso.endIndex
+        let end   = iso.index(start, offsetBy: 5, limitedBy: iso.endIndex) ?? iso.endIndex
         return String(iso[start..<end])
     }
 
     static func title(_ item: [String: Any]) -> String? {
         for key in ["title", "label", "name", "text"] {
-            if let value = item[key] as? String, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return value
+            if let v = item[key] as? String, !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return v
             }
         }
         return nil

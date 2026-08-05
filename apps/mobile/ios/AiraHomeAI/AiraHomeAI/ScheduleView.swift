@@ -2,54 +2,201 @@ import SwiftUI
 import Combine
 
 struct ScheduleView: View {
+    @ObservedObject var ariaVm: AriaViewModel
     @StateObject private var vm = DayViewModel()
     @State private var displayMonth = ScheduleDateTools.startOfMonth(Date())
+    @State private var showQuickAdd = false
+    private let refreshTimer = Timer.publish(every: 8, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        ZStack {
-            AriaTheme.bg.ignoresSafeArea()
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
-                    ScheduleHeader(
-                        displayMonth: $displayMonth,
-                        onToday: {
-                            displayMonth = ScheduleDateTools.startOfMonth(Date())
-                            vm.selectDate(Date())
-                            vm.loadMonth(ScheduleDateTools.year(Date()), ScheduleDateTools.month(Date()))
-                        }
-                    )
-                        .padding(.horizontal, 28)
-                        .padding(.top, 20)
-                    MonthFlowCalendar(
-                        displayMonth: displayMonth,
-                        selectedDate: vm.selectedDate,
-                        counts: vm.monthEventCounts,
-                        onSelect: { date in vm.selectDate(date) }
-                    )
-                    .padding(.horizontal, 22)
-                    .padding(.top, 18)
-                    SelectedDaySummary(date: vm.selectedDate, state: vm.dayState)
-                        .padding(.horizontal, 28)
-                        .padding(.top, 28)
-                    MiniAgenda(state: vm.dayState, selectedDate: vm.selectedDate)
-                        .padding(.horizontal, 28)
+        ZStack(alignment: .bottomTrailing) {
+            ZStack {
+                AriaTheme.bg.ignoresSafeArea()
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ScheduleHeader(
+                            displayMonth: $displayMonth,
+                            onToday: {
+                                let today = Date()
+                                displayMonth = ScheduleDateTools.startOfMonth(today)
+                                vm.selectDate(today)
+                                vm.loadMonth(ScheduleDateTools.year(today), ScheduleDateTools.month(today))
+                            }
+                        )
+                            .padding(.horizontal, 28)
+                            .padding(.top, 20)
+                        MonthFlowCalendar(
+                            displayMonth: displayMonth,
+                            selectedDate: vm.selectedDate,
+                            counts: vm.monthEventCounts,
+                            onSelect: { date in vm.selectDate(date) }
+                        )
+                        .padding(.horizontal, 22)
                         .padding(.top, 18)
-                    Spacer().frame(height: 110)
+                        SelectedDaySummary(date: vm.selectedDate, state: vm.dayState)
+                            .padding(.horizontal, 28)
+                            .padding(.top, 28)
+                        MiniAgenda(state: vm.dayState, selectedDate: vm.selectedDate,
+                                   onCompleteTask: { task in
+                                       ariaVm.completeTask(task)
+                                       DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { vm.loadDay(vm.selectedDate) }
+                                   },
+                                   onDeleteTask: { task in
+                                       ariaVm.deleteTask(task)
+                                       DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { vm.loadDay(vm.selectedDate) }
+                                   })
+                            .padding(.horizontal, 28)
+                            .padding(.top, 18)
+                        Spacer().frame(height: 110)
+                    }
                 }
             }
+
+            // 일정 추가 FAB
+            Button(action: { withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) { showQuickAdd = true } }) {
+                HStack(spacing: 7) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 14, weight: .bold))
+                    Text("일정 추가")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundColor(.black)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 11)
+                .background(Capsule().fill(AriaTheme.mint))
+                .shadow(color: AriaTheme.mint.opacity(0.45), radius: 12, y: 4)
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 20)
+            .padding(.bottom, 96)
+            .opacity(showQuickAdd ? 0 : 1)
+        }
+        .sheet(isPresented: $showQuickAdd) {
+            QuickAddSheet(ariaVm: ariaVm, selectedDate: vm.selectedDate) {
+                // 추가 후 해당 날짜 새로고침
+                vm.loadDay(vm.selectedDate)
+                vm.loadMonth(ScheduleDateTools.year(displayMonth), ScheduleDateTools.month(displayMonth))
+            }
+            .presentationDetents([.height(320)])
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(24)
         }
         .onAppear {
             vm.loadMonth(ScheduleDateTools.year(displayMonth), ScheduleDateTools.month(displayMonth))
             vm.loadDay(vm.selectedDate)
         }
+        .onReceive(refreshTimer) { _ in
+            vm.loadDay(vm.selectedDate, showLoading: false)
+            vm.loadMonth(ScheduleDateTools.year(displayMonth), ScheduleDateTools.month(displayMonth))
+        }
         .onChange(of: displayMonth) { _, newMonth in
             vm.loadMonth(ScheduleDateTools.year(newMonth), ScheduleDateTools.month(newMonth))
-            if ScheduleDateTools.year(vm.selectedDate) != ScheduleDateTools.year(newMonth)
-                || ScheduleDateTools.month(vm.selectedDate) != ScheduleDateTools.month(newMonth) {
-                let target = Calendar.current.isDate(Date(), equalTo: newMonth, toGranularity: .month)
-                    ? Date()
-                    : newMonth
-                vm.selectDate(target)
+        }
+    }
+}
+
+// MARK: - Quick Add Sheet
+
+private struct QuickAddSheet: View {
+    @ObservedObject var ariaVm: AriaViewModel
+    let selectedDate: Date
+    let onDone: () -> Void
+
+    @FocusState private var focused: Bool
+    @State private var text = ""
+    @State private var sent = false
+    @Environment(\.dismiss) private var dismiss
+
+    private var dateSuggestion: String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ko_KR")
+        f.dateFormat = "M월 d일"
+        return Calendar.current.isDateInToday(selectedDate)
+            ? "오늘"
+            : f.string(from: selectedDate)
+    }
+
+    var body: some View {
+        ZStack {
+            AriaTheme.bg.ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("일정 추가")
+                        .font(AriaTheme.title())
+                        .foregroundColor(AriaTheme.textPrimary)
+                    Text("\(dateSuggestion) · 자연어로 말해주세요")
+                        .font(AriaTheme.caption())
+                        .foregroundColor(AriaTheme.textDim)
+                }
+                .padding(.top, 8)
+
+                ZStack(alignment: .topLeading) {
+                    if text.isEmpty {
+                        Text("예: \(dateSuggestion) 오후 3시 치과")
+                            .font(AriaTheme.body())
+                            .foregroundColor(AriaTheme.textDim)
+                            .padding(.top, 14)
+                            .padding(.leading, 16)
+                            .allowsHitTesting(false)
+                    }
+                    TextEditor(text: $text)
+                        .font(AriaTheme.body())
+                        .foregroundColor(AriaTheme.textPrimary)
+                        .scrollContentBackground(.hidden)
+                        .padding(12)
+                        .frame(height: 90)
+                        .focused($focused)
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(AriaTheme.surface)
+                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(focused ? AriaTheme.mint.opacity(0.5) : AriaTheme.hairline, lineWidth: 1))
+                )
+                .animation(.easeInOut(duration: 0.2), value: focused)
+
+                Button(action: send) {
+                    HStack(spacing: 8) {
+                        if ariaVm.isSending {
+                            ProgressView().tint(.black).scaleEffect(0.8)
+                        } else if sent {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 14, weight: .bold))
+                        } else {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 14, weight: .bold))
+                        }
+                        Text(ariaVm.isSending ? "처리 중..." : sent ? "추가됨" : "ARIA에게 보내기")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundColor(.black)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(Capsule().fill(
+                        text.trimmingCharacters(in: .whitespaces).isEmpty
+                            ? AriaTheme.mint.opacity(0.35)
+                            : AriaTheme.mint
+                    ))
+                }
+                .buttonStyle(.plain)
+                .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty || ariaVm.isSending)
+            }
+            .padding(.horizontal, 24)
+        }
+        .onAppear { focused = true }
+    }
+
+    private func send() {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        let item = ariaVm.addPendingCapture(trimmed)
+        sent = true
+        text = ""
+        focused = false
+        ariaVm.sendCapture(item) {
+            Task { @MainActor in
+                onDone()
+                dismiss()
             }
         }
     }
@@ -62,7 +209,7 @@ private struct ScheduleHeader: View {
     var body: some View {
         HStack(alignment: .bottom) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("흐름 · 월간")
+                Text("캘린더 · 월간")
                     .font(AriaTheme.label())
                     .tracking(1.5)
                     .foregroundColor(AriaTheme.mint)
@@ -156,12 +303,15 @@ private struct MonthFlowCell: View {
     var body: some View {
         Button(action: onTap) {
             VStack(spacing: 8) {
-                Text("\(day)")
-                    .font(AriaTheme.editorial(17, weight: selected ? .medium : .light))
-                    .foregroundColor(selected ? AriaTheme.bg : AriaTheme.textPrimary)
-                    .frame(width: selected ? 28 : nil, height: selected ? 28 : nil)
-                    .background(selected ? Circle().fill(AriaTheme.mint) : nil)
-                    .shadow(color: selected ? AriaTheme.mint.opacity(0.7) : .clear, radius: 14)
+                ZStack {
+                    Circle()
+                        .fill(selected ? AriaTheme.mint : Color.clear)
+                        .shadow(color: selected ? AriaTheme.mint.opacity(0.6) : .clear, radius: 10)
+                    Text("\(day)")
+                        .font(AriaTheme.editorial(17, weight: selected ? .medium : .light))
+                        .foregroundColor(selected ? AriaTheme.bg : AriaTheme.textPrimary)
+                }
+                .frame(width: 28, height: 28)  // 항상 고정 크기 — 선택 여부와 무관
                 HStack(spacing: 2) {
                     ForEach(0..<max(min(count, 5), 0), id: \.self) { index in
                         Circle()
@@ -246,6 +396,8 @@ private struct SelectedDaySummary: View {
 private struct MiniAgenda: View {
     let state: DayViewModel.DayState
     let selectedDate: Date
+    var onCompleteTask: (([String: Any]) -> Void)? = nil
+    var onDeleteTask: (([String: Any]) -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -260,8 +412,17 @@ private struct MiniAgenda: View {
                     EmptyState(icon: "moon", title: "기록된 일정이 없어요", subtitle: "이 날은 아직 조용해요.")
                         .padding(.top, 24)
                 } else {
+                    // 색상 범례
+                    AgendaLegend(rows: rows)
+                        .padding(.bottom, 14)
+
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
-                        AgendaRow(item: item, showDivider: index < rows.count - 1)
+                        AgendaRow(
+                            item: item,
+                            showDivider: index < rows.count - 1,
+                            onComplete: item.kind == .task ? { onCompleteTask?(item.source) } : nil,
+                            onDelete: item.kind == .task ? { onDeleteTask?(item.source) } : nil
+                        )
                     }
                 }
             case .idle:
@@ -276,26 +437,74 @@ private struct MiniAgenda: View {
             AgendaItem(
                 time: ScheduleDateTools.shortTime($0["start_at"] as? String) ?? "종일",
                 title: ScheduleDateTools.title($0) ?? "일정",
-                tint: AriaTheme.mint
+                tint: AriaTheme.mint,
+                kind: .event,
+                source: $0
             )
         }
 
         if ScheduleDateTools.isSameDay(selectedDate, Date()) {
-            rows += ScheduleDateTools.list(summary?["tasks"]).prefix(4).map {
-                AgendaItem(time: "할 일", title: ScheduleDateTools.title($0) ?? "미완료 항목", tint: AriaTheme.gold)
-            }
+            rows += ScheduleDateTools.list(summary?["tasks"])
+                .filter { !((($0["title"] as? String) ?? "").hasPrefix("[캡처]")) }
+                .prefix(5).map {
+                    AgendaItem(
+                        time: "할 일",
+                        title: ScheduleDateTools.title($0) ?? "미완료 항목",
+                        tint: AriaTheme.gold,
+                        kind: .task,
+                        source: $0
+                    )
+                }
             rows += ScheduleDateTools.list(summary?["alarms"]).prefix(3).map {
-                AgendaItem(time: ScheduleDateTools.shortTime($0["trigger_at"] as? String) ?? "알림", title: ScheduleDateTools.title($0) ?? "알림", tint: AriaTheme.rose)
+                AgendaItem(
+                    time: ScheduleDateTools.shortTime($0["trigger_at"] as? String) ?? "알림",
+                    title: ScheduleDateTools.title($0) ?? "알림",
+                    tint: AriaTheme.rose,
+                    kind: .alarm,
+                    source: $0
+                )
             }
         }
 
-        return rows.prefix(10).map { $0 }
+        return rows.prefix(12).map { $0 }
+    }
+}
+
+private struct AgendaLegend: View {
+    let rows: [AgendaItem]
+
+    private var hasEvents: Bool { rows.contains { $0.kind == .event } }
+    private var hasTasks: Bool  { rows.contains { $0.kind == .task } }
+    private var hasAlarms: Bool { rows.contains { $0.kind == .alarm } }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            if hasEvents  { LegendDot(color: AriaTheme.mint, label: "이벤트") }
+            if hasTasks   { LegendDot(color: AriaTheme.gold, label: "할 일") }
+            if hasAlarms  { LegendDot(color: AriaTheme.rose, label: "알람") }
+            Spacer()
+        }
+    }
+}
+
+private struct LegendDot: View {
+    let color: Color
+    let label: String
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(label).font(AriaTheme.label()).foregroundColor(AriaTheme.textDim)
+        }
     }
 }
 
 private struct AgendaRow: View {
     let item: AgendaItem
     let showDivider: Bool
+    var onComplete: (() -> Void)? = nil
+    var onDelete: (() -> Void)? = nil
+
+    @State private var completing = false
 
     var body: some View {
         HStack(spacing: 16) {
@@ -308,23 +517,51 @@ private struct AgendaRow: View {
                 .frame(width: 6, height: 6)
             Text(item.title)
                 .font(.system(size: 14))
-                .foregroundColor(AriaTheme.textPrimary)
+                .foregroundColor(completing ? AriaTheme.textDim : AriaTheme.textPrimary)
+                .strikethrough(completing)
                 .lineLimit(2)
             Spacer()
-            Image(systemName: "chevron.right")
-                .font(.system(size: 12))
-                .foregroundColor(AriaTheme.textDim)
+            if item.kind == .task {
+                Button(action: {
+                    completing = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { onComplete?() }
+                }) {
+                    Image(systemName: completing ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 18))
+                        .foregroundColor(completing ? AriaTheme.mint : AriaTheme.textDim)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12))
+                    .foregroundColor(AriaTheme.hairline)
+            }
         }
         .padding(.vertical, 14)
         .overlay(showDivider ? Rectangle().fill(AriaTheme.hairline).frame(height: 1) : nil, alignment: .bottom)
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            if item.kind == .task {
+                Button(role: .destructive) { onDelete?() } label: {
+                    Label("삭제", systemImage: "trash")
+                }
+                Button { onComplete?() } label: {
+                    Label("완료", systemImage: "checkmark")
+                }
+                .tint(AriaTheme.mint)
+            }
+        }
     }
 }
+
+private enum AgendaKind { case event, task, alarm }
 
 private struct AgendaItem: Identifiable {
     let id = UUID()
     let time: String
     let title: String
     let tint: Color
+    let kind: AgendaKind
+    let source: [String: Any]
 }
 
 struct EmptyState: View {

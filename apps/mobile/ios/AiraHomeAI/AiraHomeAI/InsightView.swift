@@ -34,65 +34,93 @@ private struct InsightContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !InsightDataTools.hasAnyData(data) {
-                EmptyState(icon: "chart.xyaxis.line", title: "아직 인사이트 데이터가 없어요", subtitle: "수면, 수분, 할 일 기록이 쌓이면 여기서만 표시돼요.")
-                    .padding(.horizontal, 28)
-                    .padding(.top, 64)
+                EmptyState(
+                    icon: "chart.xyaxis.line",
+                    title: "아직 인사이트가 없어요",
+                    subtitle: "수면, 일정, 할 일 기록이 며칠 쌓이면 ARIA가 패턴을 발견해줄게요."
+                )
+                .padding(.horizontal, 28)
+                .padding(.top, 64)
             } else {
-                EditorialInsightHero(data: data)
+                // 헤더
+                InsightPageHeader(data: data)
                     .padding(.horizontal, 28)
-                    .padding(.top, 28)
+                    .padding(.top, 24)
+
+                // 1. 수면 차트
                 InsightDividerTitle(label: "수면", right: InsightDataTools.sleepRight(data))
                     .padding(.horizontal, 28)
                     .padding(.top, 28)
                 SleepStickChart(series: InsightDataTools.sleepSeries(data))
                     .padding(.horizontal, 28)
                     .padding(.top, 12)
-                InsightDividerTitle(label: "수분", right: InsightDataTools.waterRight(data))
-                    .padding(.horizontal, 28)
-                    .padding(.top, 28)
-                HydrationEditorialPanel(cups: InsightDataTools.waterCups(data))
-                    .padding(.horizontal, 28)
-                    .padding(.top, 12)
-                InsightDividerTitle(label: "할 일", right: InsightDataTools.taskRight(data))
-                    .padding(.horizontal, 28)
-                    .padding(.top, 28)
-                TasksSparkPanel(series: InsightDataTools.taskSeries(data), remaining: InsightDataTools.remainingTasks(data), total: InsightDataTools.totalTasks(data))
-                    .padding(.horizontal, 28)
-                    .padding(.top, 14)
-                if let pattern = InsightDataTools.patternText(data) {
-                    InsightPatternEssay(text: pattern, confidence: InsightDataTools.conditionLabel(data))
+
+                // 2. 이번 주 리포트
+                if let report = InsightDataTools.weeklyReport(data) {
+                    InsightDividerTitle(label: "이번 주")
                         .padding(.horizontal, 28)
-                        .padding(.top, 30)
+                        .padding(.top, 36)
+                    WeeklyReportPanel(text: report)
+                        .padding(.horizontal, 28)
+                        .padding(.top, 14)
                 }
+
+                // 3. ARIA 발견한 패턴 (맨 아래)
+                let signals = InsightDataTools.signalBlocks(data)
+                if !signals.isEmpty {
+                    InsightDividerTitle(label: "ARIA가 발견한 것")
+                        .padding(.horizontal, 28)
+                        .padding(.top, 36)
+                    ForEach(Array(signals.enumerated()), id: \.offset) { _, block in
+                        AnalysisBlock(icon: block.icon, label: block.label, text: block.text, color: block.color)
+                            .padding(.horizontal, 28)
+                            .padding(.top, 18)
+                    }
+                }
+
+                Text("컨디션 · \(InsightDataTools.conditionLabel(data))")
+                    .font(AriaTheme.label())
+                    .tracking(1.2)
+                    .foregroundColor(AriaTheme.textDim)
+                    .padding(.horizontal, 28)
+                    .padding(.top, 32)
             }
         }
     }
 }
 
-private struct EditorialInsightHero: View {
+private struct InsightPageHeader: View {
     let data: [String: Any]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("인사이트 · 7일")
+        HStack(alignment: .firstTextBaseline) {
+            Text("인사이트")
+                .font(AriaTheme.editorial(32))
+                .foregroundColor(AriaTheme.textPrimary)
+            Text("· 7일")
+                .font(AriaTheme.editorial(28))
+                .foregroundColor(AriaTheme.textDim)
+            Spacer()
+            Text(InsightDataTools.conditionLabel(data))
                 .font(AriaTheme.label())
-                .tracking(1.6)
+                .tracking(1.2)
                 .foregroundColor(AriaTheme.mint)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("요즘").font(AriaTheme.editorial(38))
-                Text(InsightDataTools.heroMiddle(data)).font(AriaTheme.editorial(38)).foregroundColor(AriaTheme.textSecondary)
-                Text(InsightDataTools.heroLast(data)).font(AriaTheme.editorial(38)).foregroundColor(AriaTheme.mint)
-            }
-            .foregroundColor(AriaTheme.textPrimary)
-            if let body = InsightDataTools.heroBody(data) {
-                Text(body)
-                    .font(.system(size: 13))
-                    .foregroundColor(AriaTheme.textDim)
-                    .lineSpacing(5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: 320, alignment: .leading)
-            }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(AriaTheme.mint.opacity(0.1), in: Capsule())
         }
+    }
+}
+
+private struct WeeklyReportPanel: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(AriaTheme.editorial(17))
+            .foregroundColor(AriaTheme.textSecondary)
+            .lineSpacing(8)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -152,143 +180,88 @@ private struct SleepStickChart: View {
     }
 }
 
-private struct HydrationEditorialPanel: View {
-    let cups: Int?
 
-    var body: some View {
-        if let cups {
-            hydration(cups: cups)
-        } else {
-            EmptyState(icon: "drop", title: "수분 기록이 없어요", subtitle: "오늘 물 기록이 들어오면 표시돼요.")
-                .padding(.vertical, 12)
-        }
-    }
 
-    private func hydration(cups: Int) -> some View {
-        HStack(spacing: 28) {
-            ZStack {
-                Circle().stroke(AriaTheme.hairline, lineWidth: 2)
-                Circle()
-                    .trim(from: 0, to: min(CGFloat(cups) / 8.0, 1.0))
-                    .stroke(AriaTheme.mint, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                VStack(spacing: 0) {
-                    Text("\(cups)").font(AriaTheme.editorial(34)).foregroundColor(AriaTheme.textPrimary)
-                    Text("/ 8").font(AriaTheme.mono(9)).tracking(1.5).foregroundColor(AriaTheme.textDim)
-                }
-            }
-            .frame(width: 124, height: 124)
-            VStack(alignment: .leading, spacing: 16) {
-                Text("오늘 \(cups)잔 마셨고,\n\(max(8 - cups, 0))잔 남았어.")
-                    .font(AriaTheme.editorial(22))
-                    .foregroundColor(AriaTheme.textPrimary)
-                    .lineSpacing(5)
-                HStack(spacing: 6) {
-                    ForEach(Array(InsightDataTools.waterBars(cups).enumerated()), id: \.offset) { index, value in
-                        Capsule()
-                            .fill((index == 6 ? AriaTheme.mint : AriaTheme.textSecondary).opacity(index == 6 ? 1 : 0.35))
-                            .frame(width: 12, height: 24 * CGFloat(value))
-                            .frame(height: 24, alignment: .bottom)
-                    }
-                }
-            }
-        }
-    }
-}
-
-private struct TasksSparkPanel: View {
-    let series: [CGFloat]
-    let remaining: Int?
-    let total: Int?
-
-    var body: some View {
-        if let remaining, let total {
-            VStack(alignment: .leading, spacing: 10) {
-                Canvas { context, size in
-                    guard series.count > 1 else { return }
-                    let maxValue = (series.max() ?? CGFloat(max(total, 1))) * 1.2
-                    func point(_ value: CGFloat, _ index: Int) -> CGPoint {
-                        CGPoint(x: CGFloat(index) / CGFloat(series.count - 1) * size.width, y: size.height - 4 - value / maxValue * (size.height - 18))
-                    }
-                    var line = Path()
-                    line.move(to: point(series[0], 0))
-                    for index in series.indices.dropFirst() { line.addLine(to: point(series[index], index)) }
-                    context.stroke(line, with: .color(AriaTheme.mint), style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
-                }
-                .frame(height: 76)
-                HStack(alignment: .bottom) {
-                    Text("\(remaining)").font(AriaTheme.editorial(24)).foregroundColor(AriaTheme.textPrimary)
-                    Text("/ \(total)").font(AriaTheme.editorial(22)).foregroundColor(AriaTheme.textDim)
-                    Spacer()
-                    Text("today load").font(AriaTheme.mono(10)).tracking(0.8).foregroundColor(AriaTheme.textDim)
-                }
-            }
-        } else {
-            EmptyState(icon: "checklist", title: "할 일 데이터가 없어요", subtitle: "오늘 할 일이 서버에 생기면 표시돼요.")
-                .padding(.vertical, 12)
-        }
-    }
-}
-
-private struct InsightPatternEssay: View {
+private struct AnalysisBlock: View {
+    let icon: String
+    let label: String
     let text: String
-    let confidence: String
+    let color: Color
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            InsightDividerTitle(label: "발견한 패턴")
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(color)
+                Text(label)
+                    .font(AriaTheme.label())
+                    .tracking(1.2)
+                    .foregroundColor(color)
+            }
             Text(text)
                 .font(AriaTheme.editorial(17))
                 .foregroundColor(AriaTheme.textSecondary)
                 .lineSpacing(7)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("컨디션 · \(confidence)")
-                .font(AriaTheme.label())
-                .tracking(1.2)
-                .foregroundColor(AriaTheme.textDim)
         }
     }
+}
+
+private struct AnalysisBlockData {
+    let icon: String
+    let label: String
+    let text: String
+    let color: Color
 }
 
 private enum InsightDataTools {
     static func hasAnyData(_ data: [String: Any]) -> Bool {
         conditionScore(data) != nil
             || sleepAverage(data) != nil
-            || waterCups(data) != nil
-            || remainingTasks(data) != nil
-            || patternText(data) != nil
     }
 
-    static func heroMiddle(_ data: [String: Any]) -> String {
-        guard let score = conditionScore(data) else { return "기록이" }
-        if score >= 75 { return "몸 상태가" }
-        if score >= 55 { return "조금 느리게" }
-        return "평소보다 무겁게"
+    static func weeklyReport(_ data: [String: Any]) -> String? {
+        let weekly = dict(data["weekly_report"])
+        if let report = string(weekly["report"]), !report.isEmpty { return report }
+        if let advice = string(dict(data["condition"])["advice"]), !advice.isEmpty { return advice }
+        return nil
     }
 
-    static func heroLast(_ data: [String: Any]) -> String {
-        guard let score = conditionScore(data) else { return "없어." }
-        if score >= 75 { return "괜찮아." }
-        if score >= 55 { return "움직여." }
-        return "느껴져."
+    static func signalBlocks(_ data: [String: Any]) -> [AnalysisBlockData] {
+        list(data["signals"]).prefix(3).compactMap { signal in
+            guard let msg = string(signal["message"]), !msg.isEmpty else { return nil }
+            let category = string(signal["category"]) ?? ""
+            return AnalysisBlockData(icon: iconFor(category), label: labelFor(category), text: msg, color: colorFor(category))
+        }
     }
 
-    static func heroBody(_ data: [String: Any]) -> String? {
-        let condition = dict(data["condition"])
-        if let advice = string(condition["advice"]), !advice.isEmpty {
-            return advice
+    private static func iconFor(_ category: String) -> String {
+        switch category {
+        case "sleep":    return "moon.stars"
+        case "exercise": return "figure.walk"
+        case "task":     return "checklist"
+        case "focus":    return "scope"
+        default:         return "waveform.path.ecg"
         }
-        var parts: [String] = []
-        if let avg = sleepAverage(data) {
-            parts.append("최근 평균 수면은 \(format(avg))시간")
+    }
+
+    private static func colorFor(_ category: String) -> Color {
+        switch category {
+        case "sleep":    return AriaTheme.gold
+        case "exercise": return AriaTheme.sage
+        default:         return AriaTheme.mint
         }
-        if let cups = waterCups(data) {
-            parts.append("오늘 물은 \(cups)잔")
+    }
+
+    private static func labelFor(_ category: String) -> String {
+        switch category {
+        case "sleep":    return "수면 패턴"
+        case "exercise": return "활동 패턴"
+        case "task":     return "할일 패턴"
+        case "focus":    return "집중 패턴"
+        default:         return "패턴"
         }
-        if let tasks = remainingTasks(data) {
-            parts.append("할 일은 \(tasks)개")
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: ", ") + "예요."
     }
 
     static func sleepRight(_ data: [String: Any]) -> String? {
@@ -305,57 +278,6 @@ private enum InsightDataTools {
         guard let start = hourValue(string(sleep["avg_sleep_time"])),
               let duration = sleepAverage(data) else { return [] }
         return [(start, min(start + duration, 33.4))]
-    }
-
-    static func waterRight(_ data: [String: Any]) -> String? {
-        guard let cups = waterCups(data) else { return nil }
-        return "목표의 \(Int(min(CGFloat(cups) / 8.0, 1.0) * 100))%"
-    }
-
-    static func waterCups(_ data: [String: Any]) -> Int? {
-        let condition = dict(data["condition"])
-        let today = dict(data["today"])
-        return int(condition["water_cups"]) ?? int(today["water_cups"])
-    }
-
-    static func waterBars(_ cups: Int) -> [Double] {
-        let level = max(Double(cups) / 8.0, 0)
-        return [level]
-    }
-
-    static func taskRight(_ data: [String: Any]) -> String? {
-        guard let remaining = remainingTasks(data), let total = totalTasks(data) else { return nil }
-        return "\(remaining) / \(total)"
-    }
-
-    static func remainingTasks(_ data: [String: Any]) -> Int? {
-        let today = dict(data["today"])
-        guard today.keys.contains("tasks") else { return nil }
-        return list(today["tasks"]).count
-    }
-
-    static func totalTasks(_ data: [String: Any]) -> Int? {
-        let snapshot = dict(data["snapshot"])
-        let remaining = remainingTasks(data)
-        guard let dueToday = int(snapshot["due_today_count"]) ?? remaining else { return nil }
-        return max(dueToday, remaining ?? 0)
-    }
-
-    static func taskSeries(_ data: [String: Any]) -> [CGFloat] {
-        guard let remaining = remainingTasks(data), let total = totalTasks(data) else { return [] }
-        return [CGFloat(total), CGFloat(remaining)]
-    }
-
-    static func patternText(_ data: [String: Any]) -> String? {
-        let signals = list(dict(data["signals"]).isEmpty ? data["signals"] : nil)
-        if let first = signals.first, let message = string(first["message"]), !message.isEmpty {
-            return message
-        }
-        let weekly = dict(data["weekly_report"])
-        if let report = string(weekly["report"]), !report.isEmpty {
-            return String(report.prefix(120))
-        }
-        return nil
     }
 
     static func conditionLabel(_ data: [String: Any]) -> String {

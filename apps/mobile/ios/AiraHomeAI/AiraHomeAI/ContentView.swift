@@ -8,19 +8,22 @@ struct ContentView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            TabView(selection: $selectedTab) {
-                HomeView(vm: ariaVm, onOpenSchedule: { selectedTab = 1 }, onCapture: { showCapture = true })
-                    .tag(0)
-                ScheduleView()
-                    .tag(1)
-                DayView()
-                    .tag(2)
-                InsightView()
-                    .tag(3)
-                SettingsView()
-                    .tag(4)
+            Group {
+                switch selectedTab {
+                case 0:
+                    HomeView(vm: ariaVm, onOpenSchedule: { selectedTab = 1 }, onCapture: { showCapture = true })
+                case 1:
+                    ScheduleView(ariaVm: ariaVm)
+                case 2:
+                    DayView()
+                case 3:
+                    InsightView()
+                case 4:
+                    MemoryView()
+                default:
+                    HomeView(vm: ariaVm, onOpenSchedule: { selectedTab = 1 }, onCapture: { showCapture = true })
+                }
             }
-            .toolbar(.hidden, for: .tabBar)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             AriaTabBar(selected: $selectedTab)
@@ -39,7 +42,7 @@ struct ContentView: View {
             case "open_schedule": selectedTab = 1
             case "open_today": selectedTab = 2
             case "open_insight": selectedTab = 3
-            case "open_settings": selectedTab = 4
+            case "open_memory", "open_settings": selectedTab = 4
             default: selectedTab = 0
             }
         }
@@ -51,10 +54,10 @@ private struct AriaTabBar: View {
 
     private let items: [(String, String, Int)] = [
         ("circle.grid.2x2", "ARIA", 0),
-        ("square.grid.3x3", "흐름", 1),
-        ("waveform.path.ecg", "오늘", 2),
+        ("square.grid.3x3", "캘린더", 1),
+        ("waveform.path.ecg", "타임라인", 2),
         ("chart.xyaxis.line", "인사이트", 3),
-        ("gearshape", "설정", 4)
+        ("brain", "메모리", 4)
     ]
 
     var body: some View {

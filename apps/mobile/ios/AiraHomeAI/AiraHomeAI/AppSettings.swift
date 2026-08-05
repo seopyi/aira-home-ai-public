@@ -66,8 +66,14 @@ class AppSettings: ObservableObject {
         if !lowercased.hasPrefix("http://") && !lowercased.hasPrefix("https://") {
             s = "http://" + s
         }
-        if !s.hasSuffix("/") { s += "/" }
-        return s
+        guard var components = URLComponents(string: s) else {
+            return s.hasSuffix("/") ? s : s + "/"
+        }
+        components.path = "/"
+        components.query = nil
+        components.fragment = nil
+        let normalized = components.url?.absoluteString ?? s
+        return normalized.hasSuffix("/") ? normalized : normalized + "/"
     }
 
     static func isValidServerURL(_ raw: String) -> Bool {

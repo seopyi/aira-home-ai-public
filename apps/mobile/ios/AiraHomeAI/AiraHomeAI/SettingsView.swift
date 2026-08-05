@@ -1,15 +1,17 @@
 import SwiftUI
-import UserNotifications
 
 struct SettingsView: View {
     @ObservedObject private var settings = AppSettings.shared
     @State private var urlInput = ""
     @State private var userIdInput = ""
-    @State private var displayNameInput = ""
     @State private var statusMessage = ""
     @State private var isTesting = false
-    @State private var notificationStatus = "확인 중"
+    @State private var sleepBriefing = true
+    @State private var hapticResponse = false
     @State private var showMemory = false
+    @State private var speechStyle = "formal"
+    @State private var isLoadingProfile = false
+    @State private var isSavingSpeechStyle = false
 
     var body: some View {
         ZStack {
@@ -33,28 +35,28 @@ struct SettingsView: View {
                         }
 
                         SettingsGroup {
-                            SettingsInfoRow(icon: "keyboard", tint: AriaTheme.mint, label: "iPhone 입력", value: "텍스트")
-                            SettingsInfoRow(icon: "house", tint: AriaTheme.purple, label: "집 음성 기능", value: "PC 클라이언트")
-                            SettingsInfoRow(icon: "brain.head.profile", tint: AriaTheme.amber, label: "AI 처리", value: "ARIA 서버")
+                            SettingsSpeechStyleRow(
+                                selectedStyle: speechStyle,
+                                isLoading: isLoadingProfile || isSavingSpeechStyle,
+                                onSelect: updateSpeechStyle
+                            )
                         }
 
                         SettingsGroup {
-                            SettingsToggleRow(icon: "moon", tint: Color(red: 0.39, green: 0.39, blue: 1.0), label: "취침 브리핑 표시", isOn: sleepBriefingBinding)
-                            SettingsToggleRow(icon: "iphone.radiowaves.left.and.right", tint: AriaTheme.textSecondary, label: "진동 응답", isOn: hapticResponseBinding)
+                            SettingsInfoRow(icon: "mic", tint: AriaTheme.mint, label: "웨이크워드", value: "ARIA")
+                            SettingsInfoRow(icon: "waveform", tint: AriaTheme.purple, label: "노이즈 필터", value: "중간")
+                            SettingsInfoRow(icon: "timer", tint: AriaTheme.amber, label: "침묵 타임아웃", value: "2.5초")
                         }
 
                         SettingsGroup {
-                            Button(action: requestNotificationPermission) {
-                                SettingsRowShell(icon: "bell.badge", tint: AriaTheme.mint, label: "알림 권한") {
-                                    Text(notificationStatus)
-                                        .font(.system(size: 12))
-                                        .foregroundColor(AriaTheme.textDim)
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundColor(AriaTheme.textDim.opacity(0.7))
-                                }
-                            }
-                            .buttonStyle(.plain)
+                            SettingsToggleRow(icon: "moon", tint: Color(red: 0.39, green: 0.39, blue: 1.0), label: "취침 브리핑", isOn: $sleepBriefing)
+                            SettingsToggleRow(icon: "iphone.radiowaves.left.and.right", tint: AriaTheme.textSecondary, label: "진동 응답", isOn: $hapticResponse)
+                        }
+
+                        SettingsGroup {
+                            SettingsInfoRow(icon: "brain.head.profile", tint: AriaTheme.mint, label: "AI 모델", value: "GPT-4o + 로컬 NLP")
+                            SettingsInfoRow(icon: "shippingbox", tint: AriaTheme.amber, label: "STT 엔진", value: "faster-whisper")
+                            SettingsInfoRow(icon: "speaker.wave.2", tint: AriaTheme.purple, label: "TTS 엔진", value: "edge-tts")
                         }
 
                         // 사용자 데이터
@@ -69,20 +71,9 @@ struct SettingsView: View {
                             .buttonStyle(.plain)
                         }
 
-                        // 사용자 프로필
+                        // 사용자 ID
                         VStack(alignment: .leading, spacing: 10) {
-                            AriaSectionHeader(title: "사용자 프로필")
-                            TextField("홈에서 부를 이름", text: $displayNameInput)
-                                .autocorrectionDisabled()
-                                .font(.system(size: 14))
-                                .foregroundColor(AriaTheme.textPrimary)
-                                .padding(14)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(AriaTheme.surface)
-                                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
-                                )
-
+                            AriaSectionHeader(title: "사용자 ID")
                             TextField("default", text: $userIdInput)
                                 .autocorrectionDisabled()
                                 .font(.system(size: 13, weight: .medium, design: .monospaced))
@@ -98,11 +89,8 @@ struct SettingsView: View {
                                 #endif
 
                             Button("저장") {
-                                settings.updateDisplayName(displayNameInput)
                                 settings.updateUserId(userIdInput)
-                                displayNameInput = settings.displayName
-                                userIdInput = settings.userId
-                                statusMessage = "프로필 저장됨: \(settings.displayName) / \(settings.userId)"
+                                statusMessage = "사용자 ID 저장됨: \(settings.userId)"
                             }
                             .buttonStyle(PrimarySmallButtonStyle())
                         }
@@ -170,63 +158,12 @@ struct SettingsView: View {
         .onAppear {
             urlInput = settings.serverUrl
             userIdInput = settings.userId
-            displayNameInput = settings.displayName
-            refreshNotificationStatus()
-        }
-    }
-
-    private var sleepBriefingBinding: Binding<Bool> {
-        Binding(
-            get: { settings.sleepBriefingEnabled },
-            set: { settings.updateSleepBriefingEnabled($0) }
-        )
-    }
-
-    private var hapticResponseBinding: Binding<Bool> {
-        Binding(
-            get: { settings.hapticResponseEnabled },
-            set: { settings.updateHapticResponseEnabled($0) }
-        )
-    }
-
-    private func refreshNotificationStatus() {
-        UNUserNotificationCenter.current().getNotificationSettings { current in
-            DispatchQueue.main.async {
-                switch current.authorizationStatus {
-                case .authorized, .provisional, .ephemeral:
-                    #if canImport(FirebaseMessaging)
-                    notificationStatus = "허용됨"
-                    #else
-                    notificationStatus = "권한 허용 · FCM 미설정"
-                    #endif
-                case .denied:
-                    notificationStatus = "차단됨"
-                case .notDetermined:
-                    notificationStatus = "설정 필요"
-                @unknown default:
-                    notificationStatus = "확인 필요"
-                }
-            }
-        }
-    }
-
-    private func requestNotificationPermission() {
-        Task {
-            let granted = await AppDelegate.requestNotificationAuthorization()
-            if granted {
-                refreshNotificationStatus()
-            } else {
-                notificationStatus = "차단됨"
-            }
+            loadProfile()
         }
     }
 
     private func testConnection() {
         let url = AppSettings.normalize(urlInput)
-        guard AppSettings.isValidServerURL(url) else {
-            statusMessage = "올바른 http 또는 https 서버 주소를 입력해 주세요."
-            return
-        }
         if isPhysicalDevice && AppSettings.isLocalhost(url) {
             statusMessage = "실기기에서는 localhost 대신 Mac mini IP를 입력해야 해요."
             return
@@ -244,13 +181,53 @@ struct SettingsView: View {
     }
 
     private func save() {
-        guard AppSettings.isValidServerURL(urlInput) else {
-            statusMessage = "올바른 http 또는 https 서버 주소를 입력해 주세요."
-            return
-        }
         settings.updateServerUrl(urlInput)
-        urlInput = settings.serverUrl
         statusMessage = "저장 완료: \(settings.serverUrl)"
+        loadProfile()
+    }
+
+    private func loadProfile() {
+        isLoadingProfile = true
+        Task {
+            defer { isLoadingProfile = false }
+            do {
+                let result = try await AriaAPI(baseUrl: settings.serverUrl).profile()
+                if let profile = result["profile"] as? [String: Any],
+                   let style = profile["speech_style"] as? String {
+                    speechStyle = style == "casual" ? "casual" : "formal"
+                }
+            } catch {
+                statusMessage = "말투 설정 불러오기 실패: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func updateSpeechStyle(_ nextStyle: String) {
+        guard nextStyle == "formal" || nextStyle == "casual" else { return }
+        guard speechStyle != nextStyle else { return }
+
+        let previous = speechStyle
+        speechStyle = nextStyle
+        isSavingSpeechStyle = true
+
+        Task {
+            defer { isSavingSpeechStyle = false }
+            do {
+                let result = try await AriaAPI(baseUrl: settings.serverUrl).updateProfile(
+                    key: "speech_style",
+                    value: nextStyle
+                )
+                if let profile = result["profile"] as? [String: Any],
+                   let saved = profile["speech_style"] as? String {
+                    speechStyle = saved == "casual" ? "casual" : "formal"
+                }
+                let label = speechStyle == "casual" ? "반말" : "존댓말"
+                statusMessage = "말투 저장됨: \(label)"
+            } catch {
+                speechStyle = previous
+                statusMessage = "말투 저장 실패: \(error.localizedDescription)"
+            }
+        }
     }
 
     private var shouldWarnAboutLocalhost: Bool {
@@ -356,6 +333,61 @@ private struct SettingsGroup<Content: View>: View {
                 .fill(AriaTheme.surface)
                 .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
         )
+    }
+}
+
+private struct SettingsSpeechStyleRow: View {
+    let selectedStyle: String
+    let isLoading: Bool
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        SettingsRowShell(icon: "text.bubble", tint: AriaTheme.mint, label: "ARIA 말투") {
+            HStack(spacing: 6) {
+                SpeechStyleButton(
+                    title: "존댓말",
+                    isSelected: selectedStyle != "casual",
+                    isLoading: isLoading,
+                    action: { onSelect("formal") }
+                )
+                SpeechStyleButton(
+                    title: "반말",
+                    isSelected: selectedStyle == "casual",
+                    isLoading: isLoading,
+                    action: { onSelect("casual") }
+                )
+            }
+            .frame(width: 132)
+        }
+    }
+}
+
+private struct SpeechStyleButton: View {
+    let title: String
+    let isSelected: Bool
+    let isLoading: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(isSelected ? AriaTheme.bg : AriaTheme.textSecondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(
+                    Capsule()
+                        .fill(isSelected ? AriaTheme.mint.opacity(0.95) : AriaTheme.surface2)
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(isSelected ? AriaTheme.mint.opacity(0.35) : AriaTheme.hairline, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(isLoading)
     }
 }
 

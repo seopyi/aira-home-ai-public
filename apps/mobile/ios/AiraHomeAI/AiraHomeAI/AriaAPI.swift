@@ -191,6 +191,17 @@ struct AriaAPI {
         try await getList("server/chat/history", params: ["user_id": userId, "days": "\(days)"])
     }
 
+    func profile() async throws -> [String: Any] {
+        try await getDict("server/profile")
+    }
+
+    func updateProfile(key: String, value: String) async throws -> [String: Any] {
+        try await request(method: "PATCH", path: "server/profile", body: [
+            "key": key,
+            "value": value,
+        ])
+    }
+
     func registerFCMToken(_ token: String, userId: String = AppSettings.shared.userId) async throws {
         _ = try await request(method: "POST", path: "api/device/register", body: [
             "token": token,
