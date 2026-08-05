@@ -10,6 +10,7 @@ from config import (
     LOCAL_TTS_VOICE,
     OUTPUT_DEVICE,
     TTS_MODEL,
+    TTS_SPEED,
     TTS_VOICE,
     TTS1_USD_PER_1K_CHAR,
     USE_LOCAL_TTS,
@@ -69,6 +70,7 @@ def speak_tts(client: OpenAI | None, text: str, session_id: str | None = None) -
         voice=TTS_VOICE,
         input=text,
         response_format="wav",
+        speed=TTS_SPEED,
     )
     audio_bytes = audio_resp.read()
     data, samplerate = sf.read(io.BytesIO(audio_bytes), dtype="float32")

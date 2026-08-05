@@ -128,6 +128,7 @@ class WakeWordListener:
 
         self._running = False
         self._last_triggered_at = 0.0
+        self._paused_until = 0.0
         self._model = None
         self._model_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
@@ -148,7 +149,23 @@ class WakeWordListener:
         logger.info("WakeWordListener stop")
 
     def pause(self, duration: float) -> None:
-        self._last_triggered_at = time.time() + duration - self._cooldown
+        until = time.time() + max(0.0, duration)
+        self._paused_until = max(self._paused_until, until)
+        self._last_triggered_at = max(self._last_triggered_at, until - self._cooldown)
+        self._drain_audio_queue()
+
+    def resume(self, cooldown: float = 0.0) -> None:
+        until = time.time() + max(0.0, cooldown)
+        self._paused_until = until
+        self._last_triggered_at = until - self._cooldown
+        self._drain_audio_queue()
+
+    def _drain_audio_queue(self) -> None:
+        while True:
+            try:
+                self._audio_queue.get_nowait()
+            except queue.Empty:
+                break
 
     def _normalize_text(self, text: str) -> str:
         text = (text or "").lower().strip()
@@ -223,7 +240,24 @@ class WakeWordListener:
             or compact_keyword in compact_text
         )
 
+    def _play_activation_sound(self) -> None:
+        try:
+            sr = 44100
+            # 두 음 연속 (낮은음 → 높은음) — 부드러운 웨이크 확인음
+            def tone(freq: float, duration: float, fade: float = 0.015) -> np.ndarray:
+                t = np.linspace(0, duration, int(sr * duration), endpoint=False)
+                wave = 0.22 * np.sin(2 * np.pi * freq * t)
+                fade_samples = int(sr * fade)
+                wave[:fade_samples] *= np.linspace(0, 1, fade_samples)
+                wave[-fade_samples:] *= np.linspace(1, 0, fade_samples)
+                return wave.astype(np.float32)
+            sound = np.concatenate([tone(660, 0.07), np.zeros(int(sr * 0.03), dtype=np.float32), tone(880, 0.10)])
+            sd.play(sound, samplerate=sr, blocking=True)
+        except Exception:
+            pass
+
     def _dispatch_wake(self, payload: dict[str, Any]) -> None:
+        self._play_activation_sound()
         try:
             self._on_wake(payload)
         except TypeError:
@@ -432,6 +466,15 @@ class WakeWordListener:
                     except queue.Empty:
                         continue
 
+                    if time.time() < self._paused_until:
+                        speech_frames = []
+                        overlap_buffer = []
+                        lead_in_buffer.clear()
+                        consecutive_speech = 0
+                        consecutive_silence = 0
+                        in_speech = False
+                        continue
+
                     frame = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32767.0
                     frame_rms = float(np.sqrt(np.mean(frame ** 2))) if frame.size else 0.0
 
@@ -477,6 +520,9 @@ class WakeWordListener:
             logger.exception("Wake-word microphone stream error")
 
     def _process_speech(self, model, frames: list[bytes], *, sample_rate: int) -> None:
+        if time.time() < self._paused_until:
+            return
+
         if time.time() - self._last_triggered_at < self._cooldown:
             return
 

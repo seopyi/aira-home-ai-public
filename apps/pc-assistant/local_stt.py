@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from config import LOCAL_STT_BEAM_SIZE, LOCAL_STT_VAD_MIN_SILENCE_MS
 from audio_enhancement import enhance_for_stt
 
 logger = logging.getLogger("local_stt")
@@ -81,7 +82,6 @@ _API_FALLBACK_ON_WEAK_LOCAL = (
 )
 _MIN_LANGUAGE_PROB = _env_float("LOCAL_STT_MIN_LANGUAGE_PROB", 0.55)
 _WEAK_RETRY_MIN_SEC = _env_float("LOCAL_STT_WEAK_RETRY_MIN_SEC", 0.9)
-_BEAM_SIZE = _env_int("LOCAL_STT_BEAM_SIZE", 5)
 
 
 def _audio_stats(audio_data: np.ndarray, sample_rate: int) -> dict[str, float]:
@@ -276,9 +276,9 @@ def transcribe(audio_path: Path, language: str = "ko") -> str:
         segments, info = model.transcribe(
             audio_data,
             language=language,
-            beam_size=max(1, _BEAM_SIZE),
+            beam_size=max(1, int(LOCAL_STT_BEAM_SIZE)),
             vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 500},
+            vad_parameters={"min_silence_duration_ms": max(150, int(LOCAL_STT_VAD_MIN_SILENCE_MS))},
             initial_prompt=_INITIAL_PROMPT,
             condition_on_previous_text=False,
             no_speech_threshold=0.65,
