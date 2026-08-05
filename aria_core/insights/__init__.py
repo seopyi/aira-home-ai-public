@@ -1,0 +1,1 @@
+"""Shared life-insight calculations."""
