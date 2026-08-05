@@ -1,0 +1,7 @@
+-r apps/server/requirements.txt
+
+# FastAPI/Starlette's in-process test client contract.
+httpx>=0.27.0,<1.0.0
+
+# Required when importing the desktop FastAPI form routes in smoke tests.
+python-multipart>=0.0.9

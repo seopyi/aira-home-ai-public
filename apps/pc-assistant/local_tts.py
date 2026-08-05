@@ -80,6 +80,43 @@ def speak(
         return _speak_pyttsx3(text)
 
 
+def synth_pcm(text: str, voice: str = DEFAULT_VOICE):
+    """
+    edge-tts 합성 결과를 재생하지 않고 (float32 numpy, samplerate)로 반환.
+    풀듀플렉스 경로에서 AEC 참조 신호로 쓰기 위함. 실패 시 None.
+    """
+    if not text or not text.strip():
+        return None
+    try:
+        loop = asyncio.new_event_loop()
+        try:
+            mp3_bytes = loop.run_until_complete(_edge_tts_bytes(text, voice))
+        finally:
+            loop.close()
+        if not mp3_bytes:
+            return None
+
+        import soundfile as sf
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+                tmp_path = tmp.name
+                tmp.write(mp3_bytes)
+            data, samplerate = sf.read(tmp_path, dtype="float32")
+            if getattr(data, "ndim", 1) > 1:
+                data = data.mean(axis=1)
+            return data, int(samplerate)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
+    except Exception:
+        logger.exception("synth_pcm 실패")
+        return None
+
+
 def stop() -> None:
     """현재 재생 중인 TTS가 있으면 즉시 중단."""
     try:

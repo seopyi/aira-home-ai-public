@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+import unittest
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from tests.test_support import ensure_test_import_paths
+
+
+ensure_test_import_paths()
+
+from apps.server.main import app  # noqa: E402
+from apps.server.api_router import api_router as server_api_router  # noqa: E402
+from api_router import api_router as desktop_api_router  # noqa: E402
+
+
+class ServerStartupContractTests(unittest.TestCase):
+    def test_server_import_does_not_add_pc_assistant_to_path(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        code = (
+            "import sys; from apps.server.main import app; "
+            "assert not any(p.replace('\\\\','/').endswith('apps/pc-assistant') for p in sys.path); "
+            "assert len(app.openapi()['paths']) == 56"
+        )
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(root)
+        completed = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_required_routes_are_registered(self) -> None:
+        openapi_paths = app.openapi()["paths"]
+        route_methods = {
+            (path, method.upper())
+            for path, operations in openapi_paths.items()
+            for method in operations
+        }
+
+        required_routes = {
+            ("/health", "GET"),
+            ("/api/today", "GET"),
+            ("/api/events", "GET"),
+            ("/api/tasks", "GET"),
+            ("/server/assistant/respond", "POST"),
+            ("/server/assistant/stream", "POST"),
+        }
+        self.assertTrue(required_routes.issubset(route_methods))
+
+    def test_route_paths_are_unique_per_http_method(self) -> None:
+        operation_ids = [
+            operation.get("operationId")
+            for operations in app.openapi()["paths"].values()
+            for operation in operations.values()
+            if isinstance(operation, dict)
+        ]
+        self.assertNotIn(None, operation_ids)
+        self.assertEqual(len(operation_ids), len(set(operation_ids)))
+
+    def test_desktop_adapter_reuses_server_owned_api_router(self) -> None:
+        self.assertIs(desktop_api_router, server_api_router)
+
+    def test_openapi_path_count_remains_stable(self) -> None:
+        self.assertEqual(len(app.openapi()["paths"]), 56)
+
+
+if __name__ == "__main__":
+    unittest.main()

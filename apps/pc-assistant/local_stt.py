@@ -1,49 +1,116 @@
 """
-로컬 STT - faster-whisper 기반 (무료, 오프라인)
+로컬 STT - faster-whisper / mlx-whisper 기반 (무료, 오프라인)
 
 OpenAI Whisper API 대신 사용 → STT 비용 $0
 
-모델 크기별 특성 (CPU 기준):
+백엔드 (STT_BACKEND = auto | mlx | faster):
+  mlx    : Apple Silicon 전용 (Metal GPU 가속). M4에서 large-v3-turbo가
+           실시간 몇 배속으로 돌아 정확도·속도 모두 최상.
+           pip install mlx-whisper
+  faster : CPU (CTranslate2 int8). Windows/Linux/인텔맥.
+  auto   : macOS+Apple Silicon이고 mlx-whisper 설치돼 있으면 mlx, 아니면 faster.
+
+faster-whisper 모델 크기 (CPU 기준):
   tiny  : ~75MB, 한국어 정확도 낮음, 웨이크워드 전용
   base  : ~150MB, 한국어 95~97% 정확도, 일반 명령어 충분
   small : ~480MB, 한국어 98% 정확도, 느림
   medium: ~1.5GB, 거의 API 수준, 매우 느림 (N100 권장 아님)
-
-권장: base (균형잡힌 정확도 + 속도)
 """
 from __future__ import annotations
 
 import logging
+import os
+import platform
+import sys
 import threading
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 
+from audio_enhancement import enhance_for_stt
+
 logger = logging.getLogger("local_stt")
 
 _MODEL = None
 _MODEL_LOCK = threading.Lock()
 _MODEL_SIZE = "base"
+_INITIAL_PROMPT = (
+    "아리아 개인 AI 비서와의 한국어 음성 대화입니다. "
+    "자주 나오는 말: 아리아, 일정, 할 일, 알람, 깨워줘, 브리핑, 날씨, "
+    "출발, 집, 오늘, 내일, 모레, 오전, 오후."
+)
+_COMMON_FALSE_TRANSCRIPTS = {
+    "시청해주셔서 감사합니다",
+    "시청해 주셔서 감사합니다",
+    "감사합니다",
+    "고맙습니다",
+}
 
 
-def _prepare_audio(audio_data: np.ndarray) -> np.ndarray:
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+_API_FALLBACK_ON_WEAK_LOCAL = (
+    _env_bool("STT_API_FALLBACK_ON_WEAK_LOCAL", True)
+    and bool(os.getenv("OPENAI_API_KEY", "").strip())
+)
+_MIN_LANGUAGE_PROB = _env_float("LOCAL_STT_MIN_LANGUAGE_PROB", 0.55)
+_WEAK_RETRY_MIN_SEC = _env_float("LOCAL_STT_WEAK_RETRY_MIN_SEC", 0.9)
+_BEAM_SIZE = _env_int("LOCAL_STT_BEAM_SIZE", 5)
+
+
+def _audio_stats(audio_data: np.ndarray, sample_rate: int) -> dict[str, float]:
     arr = np.asarray(audio_data, dtype=np.float32)
     if arr.ndim > 1:
         arr = arr.mean(axis=1)
     if arr.size == 0:
-        return arr
+        return {"duration": 0.0, "rms": 0.0, "activity": 0.0}
+    rms = float(np.sqrt(np.mean(arr ** 2)))
+    activity_gate = max(0.006, rms * 0.55)
+    activity = float(np.mean(np.abs(arr) >= activity_gate))
+    return {
+        "duration": arr.size / float(sample_rate or 16000),
+        "rms": rms,
+        "activity": activity,
+    }
 
-    arr = arr - float(np.mean(arr))
-    rms = float(np.sqrt(np.mean(arr ** 2))) if arr.size else 0.0
-    gate = max(0.003, rms * 0.15)
-    arr = np.where(np.abs(arr) < gate, arr * 0.35, arr)
 
-    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
-    if peak > 1e-6:
-        arr = arr * min(4.0, 0.82 / peak)
+def _sounds_like_speech(audio_data: np.ndarray, sample_rate: int) -> bool:
+    stats = _audio_stats(audio_data, sample_rate)
+    if stats["duration"] < _WEAK_RETRY_MIN_SEC:
+        return False
+    if stats["rms"] < 0.0045 and stats["activity"] < 0.12:
+        return False
+    return stats["activity"] >= 0.08
 
-    return np.clip(arr, -1.0, 1.0)
+
+def _prepare_audio(audio_data: np.ndarray, sample_rate: int) -> np.ndarray:
+    return enhance_for_stt(audio_data, sample_rate)
 
 
 def set_model_size(size: str) -> None:
@@ -76,33 +143,110 @@ def _get_model():
     return _MODEL
 
 
+_QUICK_MODEL = None
+_QUICK_MODEL_LOCK = threading.Lock()
+
+
+def transcribe_array_quick(audio: np.ndarray, sample_rate: int = 16000) -> str:
+    """
+    시맨틱 엔드포인팅용 초고속 부분 전사.
+    품질보다 속도 우선 (beam 1, 경량 모델). 실패 시 빈 문자열.
+    """
+    global _QUICK_MODEL
+    try:
+        with _QUICK_MODEL_LOCK:
+            if _QUICK_MODEL is None:
+                from faster_whisper import WhisperModel
+                size = os.getenv("ENDPOINT_STT_MODEL", "base")
+                logger.info("엔드포인팅 STT [%s] 로딩 중...", size)
+                _QUICK_MODEL = WhisperModel(size, device="cpu", compute_type="int8")
+        arr = np.asarray(audio, dtype=np.float32)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=1)
+        segments, _ = _QUICK_MODEL.transcribe(
+            arr,
+            language="ko",
+            beam_size=1,
+            vad_filter=False,
+            condition_on_previous_text=False,
+            temperature=0.0,
+        )
+        return " ".join(s.text.strip() for s in segments).strip()
+    except Exception:
+        logger.debug("quick transcribe 실패", exc_info=True)
+        return ""
+
+
+# ─────────────────────────────────────────────
+# MLX 백엔드 (Apple Silicon Metal 가속)
+# ─────────────────────────────────────────────
+
+_STT_BACKEND = os.getenv("STT_BACKEND", "auto").strip().lower()
+_MLX_STT_MODEL = os.getenv("MLX_STT_MODEL", "mlx-community/whisper-large-v3-turbo")
+_mlx_ready: bool | None = None
+
+
+def _use_mlx() -> bool:
+    global _mlx_ready
+    if _mlx_ready is not None:
+        return _mlx_ready
+    if _STT_BACKEND == "faster":
+        _mlx_ready = False
+        return False
+    is_apple_silicon = sys.platform == "darwin" and platform.machine() == "arm64"
+    if _STT_BACKEND == "auto" and not is_apple_silicon:
+        _mlx_ready = False
+        return False
+    try:
+        import mlx_whisper  # noqa: F401
+        _mlx_ready = True
+        logger.info("STT 백엔드: mlx-whisper (%s)", _MLX_STT_MODEL)
+    except ImportError:
+        if _STT_BACKEND == "mlx":
+            logger.warning("STT_BACKEND=mlx인데 mlx-whisper 미설치 → faster-whisper 사용. pip install mlx-whisper")
+        _mlx_ready = False
+    return _mlx_ready
+
+
+def _transcribe_mlx(audio_data: np.ndarray, language: str) -> str | None:
+    """mlx-whisper 전사. 실패 시 None (faster-whisper 폴백 신호)."""
+    try:
+        import mlx_whisper
+        result = mlx_whisper.transcribe(
+            audio_data,
+            path_or_hf_repo=_MLX_STT_MODEL,
+            language=language,
+            initial_prompt=_INITIAL_PROMPT,
+            condition_on_previous_text=False,
+        )
+        text = str(result.get("text") or "").strip()
+        if text.replace(".", "").strip() in _COMMON_FALSE_TRANSCRIPTS:
+            logger.info("MLX STT 흔한 무음 환각 필터링: %r", text)
+            return ""
+        logger.info("MLX STT: %r", text)
+        return text
+    except Exception:
+        logger.exception("MLX STT 오류 → faster-whisper 폴백")
+        return None
+
+
 def transcribe(audio_path: Path, language: str = "ko") -> str:
     """
-    faster-whisper로 음성 파일 → 텍스트 변환.
-
-    Parameters
-    ----------
-    audio_path : Path
-        WAV 파일 경로 (16kHz mono 권장)
-    language : str
-        언어 코드 (기본 "ko")
+    로컬 음성 파일 → 텍스트 변환.
+    Apple Silicon + mlx-whisper면 Metal 가속, 아니면 faster-whisper CPU.
 
     Returns
     -------
     str
-        인식된 텍스트. 실패 시 빈 문자열.
+        인식된 텍스트. 빈 문자열 = 무음/노이즈, None = API 폴백 신호.
     """
-    model = _get_model()
-    if model is None:
-        return None  # 모델 로드 실패 → None으로 API 폴백 신호
-
     try:
         audio_data, sr = sf.read(str(audio_path), dtype="float32")
-        audio_data = _prepare_audio(audio_data)
+        audio_data = _prepare_audio(audio_data, int(sr or 16000))
         if audio_data.ndim > 1:
             audio_data = audio_data.mean(axis=1)  # 스테레오 → 모노
 
-        # 16kHz 리샘플 (faster-whisper 요구)
+        # 16kHz 리샘플 (whisper 계열 공통 요구)
         if sr != 16000:
             try:
                 import scipy.signal as signal
@@ -111,19 +255,58 @@ def transcribe(audio_path: Path, language: str = "ko") -> str:
                 )
             except ImportError:
                 logger.warning("scipy 미설치 → 리샘플 생략. 정확도 저하 가능")
+    except Exception:
+        logger.exception("오디오 로드 오류")
+        return None
+
+    # ── MLX 경로: 대형 모델이라 신뢰도 폴백 로직 불필요, API 폴백도 안 씀 ──
+    if _use_mlx():
+        mlx_text = _transcribe_mlx(audio_data, language)
+        if mlx_text is not None:
+            return mlx_text
+        # mlx 오류 시 faster-whisper로 계속 진행
+
+    model = _get_model()
+    if model is None:
+        return None  # 모델 로드 실패 → None으로 API 폴백 신호
+
+    try:
+        sounds_like_speech = _sounds_like_speech(audio_data, 16000)
 
         segments, info = model.transcribe(
             audio_data,
             language=language,
-            beam_size=5,
+            beam_size=max(1, _BEAM_SIZE),
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 500},
+            initial_prompt=_INITIAL_PROMPT,
+            condition_on_previous_text=False,
+            no_speech_threshold=0.65,
+            compression_ratio_threshold=2.4,
+            log_prob_threshold=-1.0,
         )
-        text = " ".join(seg.text.strip() for seg in segments).strip()
+        segment_list = list(segments)
+        text = " ".join(seg.text.strip() for seg in segment_list).strip()
+        if text.replace(".", "").strip() in _COMMON_FALSE_TRANSCRIPTS:
+            logger.info("로컬 STT 흔한 무음 환각 필터링: %r", text)
+            return ""
+
+        language_probability = float(getattr(info, "language_probability", 0.0) or 0.0)
+        if _API_FALLBACK_ON_WEAK_LOCAL:
+            if sounds_like_speech and not text:
+                logger.warning("로컬 STT가 발화 후보를 빈 텍스트로 반환해 API 폴백을 요청합니다.")
+                return None
+            if text and language_probability < _MIN_LANGUAGE_PROB:
+                logger.warning(
+                    "로컬 STT 언어 신뢰도가 낮아 API 폴백을 요청합니다. text=%r prob=%.2f",
+                    text,
+                    language_probability,
+                )
+                return None
 
         logger.info(
             "로컬 STT: %r (언어=%s, 신뢰도=%.2f)",
-            text, info.language, info.language_probability,
+            text, info.language, language_probability,
         )
         return text
 

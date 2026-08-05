@@ -1,0 +1,498 @@
+import SwiftUI
+
+struct HomeView: View {
+    @ObservedObject var vm: AriaViewModel
+    @ObservedObject private var settings = AppSettings.shared
+    var onOpenSchedule: () -> Void
+    var onCapture: () -> Void
+    @State private var showSettings = false
+    @State private var showBriefing = false
+    @State private var showConversations = false
+    @State private var composerText = ""
+
+    private var keptItems: [HomeKeptItem] {
+        var items: [HomeKeptItem] = []
+
+        if let urgent = vm.urgentItem {
+            items.append(.init(
+                title: "곧 시작",
+                time: urgent.timeDescription,
+                message: urgent.title.isEmpty ? "가까운 일정이 있어요." : urgent.title,
+                tint: AriaTheme.rose,
+                kind: .schedule
+            ))
+        }
+
+        if let snapshot = vm.homeSnapshot {
+            items.append(.init(title: "오늘 일정", time: "\(snapshot.eventCount)개", message: snapshot.scheduleLine, tint: AriaTheme.gold, kind: .schedule))
+            items.append(.init(title: "알림", time: "\(snapshot.alarmCount)개", message: snapshot.remindersLine, tint: AriaTheme.mint, kind: .schedule))
+            items.append(.init(title: "할 일", time: "\(snapshot.taskCount)개", message: snapshot.notesLine, tint: AriaTheme.sage, kind: .task))
+        }
+
+        items += vm.pendingCaptures.prefix(2).map {
+            HomeKeptItem(title: "처리 대기", time: $0.timeAgo, message: $0.text, tint: AriaTheme.warn, kind: .capture)
+        }
+
+        items += vm.receipts.prefix(2).map {
+            HomeKeptItem(title: $0.title, time: "방금", message: $0.subtitle, tint: AriaTheme.mint, kind: .receipt)
+        }
+
+        return Array(items.prefix(5))
+    }
+
+    private var rememberedCount: Int {
+        if let snapshot = vm.homeSnapshot {
+            return snapshot.eventCount + snapshot.taskCount + snapshot.alarmCount + vm.pendingCaptures.count + vm.receipts.count
+        }
+        return vm.pendingCaptures.count + vm.receipts.count
+    }
+
+    var body: some View {
+        ZStack {
+            AriaTheme.bg.ignoresSafeArea()
+
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HomeEditorialHeader(onSettings: { showSettings = true })
+                        .padding(.top, 8)
+
+                    OrbStatusSection(status: vm.isSending ? "응답 중" : "대기 중", active: vm.isSending)
+                        .padding(.top, 6)
+
+                    HomeGreeting(
+                        displayName: settings.displayName,
+                        conversationCount: vm.chatHistory.count,
+                        rememberedCount: rememberedCount,
+                        statusLine: vm.homeStatusMessage
+                    )
+                    .padding(.horizontal, 28)
+                    .padding(.top, 2)
+
+                    HomeComposer(
+                        text: $composerText,
+                        isSending: vm.isSending,
+                        onSend: sendComposer,
+                        onCapture: onCapture
+                    )
+                    .padding(.horizontal, 20)
+                    .padding(.top, 14)
+
+                    HomeQuickActions(
+                        onBriefing: { showBriefing = true },
+                        onConversations: { showConversations = true },
+                        onSchedule: onOpenSchedule
+                    )
+                    .padding(.horizontal, 24)
+                    .padding(.top, 12)
+
+                    HomeKeptSection(items: keptItems, onOpenSchedule: onOpenSchedule)
+                        .padding(.horizontal, 22)
+                        .padding(.top, 18)
+
+                    if let tasks = vm.homeSnapshot?.tasks, !tasks.isEmpty {
+                        HomeTasksSection(tasks: tasks, onComplete: vm.completeTask)
+                            .padding(.horizontal, 22)
+                            .padding(.top, 22)
+                    }
+
+                    HomeConversationSection(
+                        messages: conversationRows,
+                        onOpenAll: { showConversations = true }
+                    )
+                        .padding(.horizontal, 28)
+                        .padding(.top, 26)
+
+                    Spacer().frame(height: 110)
+                }
+            }
+        }
+        .sheet(isPresented: $showSettings) { SettingsView() }
+        .sheet(isPresented: $showBriefing) { BriefingView() }
+        .sheet(isPresented: $showConversations) { ConversationsView(vm: vm) }
+        .onAppear {
+            vm.refreshTodayLine()
+            vm.loadChatHistory()
+        }
+    }
+
+    private var conversationRows: [HomeConversationRow] {
+        let history = vm.chatHistory.suffix(5).map {
+            HomeConversationRow(speaker: $0.isUser ? "나" : "ARIA", message: $0.content, time: $0.shortTime, emphasized: !$0.isUser)
+        }
+
+        if !history.isEmpty {
+            return Array(history)
+        }
+
+        if !vm.receipts.isEmpty {
+            return vm.receipts.prefix(4).map {
+                HomeConversationRow(speaker: $0.title, message: $0.subtitle, time: "방금", emphasized: $0.title == "ARIA")
+            }
+        }
+
+        return []
+    }
+
+    private func sendComposer() {
+        let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        composerText = ""
+        vm.send(text)
+    }
+}
+
+private struct HomeEditorialHeader: View {
+    let onSettings: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text("A R I A")
+                .font(AriaTheme.label())
+                .tracking(4)
+                .foregroundColor(AriaTheme.gold)
+            Spacer()
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(AriaTheme.mint)
+                    .frame(width: 5, height: 5)
+                    .shadow(color: AriaTheme.mint.opacity(0.9), radius: 8)
+                Text("집에서 듣는 중")
+                    .font(AriaTheme.mono(10))
+                    .tracking(1.4)
+                    .foregroundColor(AriaTheme.textDim)
+            }
+            Button(action: onSettings) {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(AriaTheme.textSecondary)
+                    .frame(width: 30, height: 30)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 28)
+        .padding(.bottom, 4)
+    }
+}
+
+private struct OrbStatusSection: View {
+    let status: String
+    let active: Bool
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            AriaPresenceOrb(diameter: active ? 198 : 190, calm: !active)
+                .frame(maxWidth: .infinity)
+            Text(status)
+                .font(AriaTheme.mono(10))
+                .tracking(1.4)
+                .foregroundColor(AriaTheme.mint.opacity(0.62))
+                .padding(.bottom, 10)
+        }
+        .frame(height: 210)
+    }
+}
+
+private struct HomeGreeting: View {
+    let displayName: String
+    let conversationCount: Int
+    let rememberedCount: Int
+    let statusLine: String
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Text("안녕, \(displayName).")
+                .font(AriaTheme.editorial(34))
+                .foregroundColor(AriaTheme.textPrimary)
+            Text(subtitle)
+                .font(.system(size: 13))
+                .foregroundColor(AriaTheme.textSecondary)
+                .multilineTextAlignment(.center)
+                .lineSpacing(5)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var subtitle: String {
+        if conversationCount > 0 || rememberedCount > 0 {
+            return "최근 대화 \(conversationCount)개를 이어보고 있어.\n오늘 챙길 건 \(rememberedCount)개로 정리했어."
+        }
+        return statusLine.isEmpty ? "아직 기록된 데이터가 없어." : statusLine
+    }
+}
+
+private struct HomeComposer: View {
+    @Binding var text: String
+    let isSending: Bool
+    let onSend: () -> Void
+    let onCapture: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            TextField("ARIA에게 한 줄 남기기...", text: $text, axis: .vertical)
+                .font(.system(size: 13))
+                .foregroundColor(AriaTheme.textPrimary)
+                .tint(AriaTheme.mint)
+                .lineLimit(1...3)
+                .submitLabel(.send)
+                .onSubmit(onSend)
+                .disabled(isSending)
+
+            if isSending {
+                ProgressView()
+                    .tint(AriaTheme.mint)
+                    .scaleEffect(0.8)
+            }
+
+            Rectangle()
+                .fill(AriaTheme.hairline)
+                .frame(width: 1, height: 16)
+
+            Button(action: onCapture) {
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundColor(AriaTheme.mint)
+                    .frame(width: 26, height: 26)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("빠른 캡처")
+
+            Button(action: onSend) {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(.black)
+                    .frame(width: 26, height: 26)
+                    .background(Circle().fill(sendEnabled ? AriaTheme.mint : AriaTheme.textDim))
+            }
+            .buttonStyle(.plain)
+            .disabled(!sendEnabled)
+        }
+        .padding(.leading, 20)
+        .padding(.trailing, 12)
+        .padding(.vertical, 10)
+        .frame(minHeight: 52)
+        .background(
+            Capsule()
+                .fill(AriaTheme.bg.opacity(0.88))
+                .overlay(Capsule().strokeBorder(AriaTheme.hairline.opacity(1.5), lineWidth: 1))
+                .shadow(color: .black.opacity(0.35), radius: 20, x: 0, y: 8)
+        )
+    }
+
+    private var sendEnabled: Bool {
+        !isSending && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+private struct HomeQuickActions: View {
+    let onBriefing: () -> Void
+    let onConversations: () -> Void
+    let onSchedule: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            QuickActionButton(icon: "text.alignleft", label: "브리핑", action: onBriefing)
+            QuickActionButton(icon: "bubble.left.and.bubble.right", label: "전체 대화", action: onConversations)
+            QuickActionButton(icon: "calendar", label: "일정", action: onSchedule)
+        }
+    }
+}
+
+private struct QuickActionButton: View {
+    let icon: String
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                Text(label)
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundColor(AriaTheme.textSecondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 9)
+            .background(
+                Capsule()
+                    .fill(AriaTheme.surface)
+                    .overlay(Capsule().strokeBorder(AriaTheme.hairline, lineWidth: 1))
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct HomeKeptSection: View {
+    let items: [HomeKeptItem]
+    let onOpenSchedule: () -> Void
+
+    var body: some View {
+        VStack(spacing: 12) {
+            if items.isEmpty {
+                EmptyState(icon: "tray", title: "아직 정리된 항목이 없어요", subtitle: "서버에 저장된 일정, 알림, 할 일이 생기면 여기에 표시돼요.")
+                    .padding(.vertical, 22)
+            } else {
+                ForEach(items) { item in
+                    HomeKeptCard(item: item)
+                        .onTapGesture {
+                            if item.kind == .schedule { onOpenSchedule() }
+                        }
+                    }
+            }
+        }
+    }
+}
+
+private struct HomeKeptCard: View {
+    let item: HomeKeptItem
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 14) {
+            Circle()
+                .fill(item.tint)
+                .frame(width: 8, height: 8)
+                .shadow(color: item.tint.opacity(0.75), radius: 8)
+                .padding(.top, 6)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(item.title)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(AriaTheme.textPrimary)
+                    Spacer()
+                    Text(item.time)
+                        .font(AriaTheme.mono(10))
+                        .tracking(0.8)
+                        .foregroundColor(AriaTheme.textDim)
+                }
+                Text(item.message)
+                    .font(.system(size: 13))
+                    .foregroundColor(AriaTheme.textSecondary)
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(AriaTheme.surface)
+                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
+        )
+    }
+}
+
+private struct HomeTasksSection: View {
+    let tasks: [[String: Any]]
+    let onComplete: ([String: Any]) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Text("할 일")
+                    .font(AriaTheme.label())
+                    .tracking(1.6)
+                    .foregroundColor(AriaTheme.textDim)
+                Rectangle().fill(AriaTheme.hairline).frame(height: 1)
+                Text("\(tasks.count)개")
+                    .font(AriaTheme.mono(10))
+                    .foregroundColor(AriaTheme.textDim)
+            }
+
+            ForEach(Array(tasks.prefix(4).enumerated()), id: \.offset) { _, task in
+                Button(action: { onComplete(task) }) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "circle")
+                            .font(.system(size: 18))
+                            .foregroundColor(AriaTheme.sage)
+                        Text(task["title"] as? String ?? "할 일")
+                            .font(.system(size: 14))
+                            .foregroundColor(AriaTheme.textPrimary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .lineLimit(2)
+                        Text("완료")
+                            .font(AriaTheme.mono(9))
+                            .foregroundColor(AriaTheme.textDim)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(AriaTheme.surface)
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(task["title"] as? String ?? "할 일") 완료")
+            }
+        }
+    }
+}
+
+private struct HomeConversationSection: View {
+    let messages: [HomeConversationRow]
+    let onOpenAll: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Text("최근 대화")
+                    .font(AriaTheme.label())
+                    .tracking(1.6)
+                    .foregroundColor(AriaTheme.textDim)
+                Rectangle()
+                    .fill(AriaTheme.hairline)
+                    .frame(height: 1)
+                Button("전체 보기", action: onOpenAll)
+                    .font(AriaTheme.label())
+                    .tracking(1.2)
+                    .foregroundColor(AriaTheme.mint.opacity(0.8))
+                    .buttonStyle(.plain)
+            }
+            if messages.isEmpty {
+                EmptyState(icon: "bubble.left.and.bubble.right", title: "최근 대화가 없어요", subtitle: "대화를 시작하면 서버 기록 그대로 표시돼요.")
+                    .padding(.vertical, 18)
+            } else {
+                ForEach(messages) { message in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text(message.speaker)
+                                .font(AriaTheme.label())
+                                .tracking(1.2)
+                                .foregroundColor(message.speaker == "ARIA" ? AriaTheme.mint : AriaTheme.textDim)
+                            if !message.time.isEmpty {
+                                Text(message.time)
+                                    .font(AriaTheme.mono(9))
+                                    .tracking(0.8)
+                                    .foregroundColor(AriaTheme.textDim)
+                            }
+                        }
+                        Text(message.message)
+                            .font(message.emphasized ? AriaTheme.editorial(15) : .system(size: 15))
+                            .foregroundColor(message.emphasized ? AriaTheme.textSecondary : AriaTheme.textPrimary)
+                            .lineSpacing(5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.leading, message.speaker == "ARIA" ? 16 : 0)
+                }
+            }
+        }
+    }
+}
+
+private struct HomeKeptItem: Identifiable {
+    enum Kind { case schedule, task, capture, receipt }
+    let id = UUID()
+    let title: String
+    let time: String
+    let message: String
+    let tint: Color
+    let kind: Kind
+}
+
+private struct HomeConversationRow: Identifiable {
+    let id = UUID()
+    let speaker: String
+    let message: String
+    let time: String
+    let emphasized: Bool
+}

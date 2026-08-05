@@ -5,7 +5,7 @@ import threading
 import time
 from typing import Any
 
-from .bootstrap import ensure_pc_assistant_on_path
+from aria_core.time_utils import now_iso
 
 _alarm_thread: threading.Thread | None = None
 _watchdog_thread: threading.Thread | None = None
@@ -38,15 +38,11 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 
 def _now_stamp() -> str:
-    ensure_pc_assistant_on_path()
-    from time_utils import now_iso
-
     return now_iso()
 
 
 def _alarm_worker_runner(poll_interval: int) -> None:
-    ensure_pc_assistant_on_path()
-    from alarm_worker import run_loop
+    from aria_core.alarms.worker import run_loop
 
     try:
         run_loop(poll_interval=poll_interval)
@@ -146,6 +142,20 @@ def _ensure_watchdog() -> None:
 
 def start_runtime_services() -> dict[str, Any]:
     start_alarm_worker_if_enabled()
+
+    try:
+        import threading as _t
+        from aria_core.db.qa_cache import backfill_embeddings
+        _t.Thread(target=backfill_embeddings, daemon=True, name="qa-embed-backfill").start()
+    except Exception:
+        pass
+
+    try:
+        import threading as _t
+        from apps.server.nlp.semantic_router import get_router
+        _t.Thread(target=get_router, daemon=True, name="semantic-router-warmup").start()
+    except Exception:
+        pass
 
     if _env_flag("ARIA_SERVER_RUN_PROACTIVE_SCHEDULER", default=True):
         _runtime_state["proactive_scheduler_enabled"] = True

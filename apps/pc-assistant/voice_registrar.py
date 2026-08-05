@@ -1,7 +1,7 @@
 """
 음성 등록 도구 - 주인 목소리 프로필 생성
 
-등록한 임베딩 평균값을 data/voice_profile.pkl 에 저장.
+등록한 샘플별 임베딩과 평균값을 data/voice_profile.pkl 에 저장.
 
 사용법:
     python voice_registrar.py               # 기본 5샘플 등록
@@ -26,11 +26,12 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
+from app_runtime import data_dir
 
 # ── config ──────────────────────────────────────────────────────────────────
 from config import SAMPLE_RATE, CHANNELS, INPUT_DEVICE
 
-PROFILE_PATH = Path(__file__).parent / "data" / "voice_profile.pkl"
+PROFILE_PATH = data_dir() / "voice_profile.pkl"
 
 # 등록 시 사용할 샘플 문장 (다양성 확보용)
 SAMPLE_PROMPTS = [
@@ -124,6 +125,7 @@ def register(name: str, num_samples: int = 5) -> None:
     mean_emb = np.mean(embeddings, axis=0)
     data = {
         "name": name,
+        "embeddings": [emb.tolist() for emb in embeddings],
         "mean_embedding": mean_emb.tolist(),
         "num_samples": len(embeddings),
     }
@@ -157,7 +159,13 @@ def verify_test(num_tests: int = 3) -> None:
 
     with open(PROFILE_PATH, "rb") as f:
         data = pickle.load(f)
-    mean_emb = np.array(data["mean_embedding"])
+    embeddings = data.get("embeddings")
+    if embeddings:
+        profile_embs = np.asarray(embeddings, dtype=np.float32)
+        mean_emb = np.mean(profile_embs, axis=0)
+    else:
+        mean_emb = np.asarray(data["mean_embedding"], dtype=np.float32)
+        profile_embs = np.asarray([mean_emb], dtype=np.float32)
     name = data.get("name", "주인")
 
     print(f"\n🔍 화자 인증 테스트 (등록자: {name})")
@@ -174,10 +182,13 @@ def verify_test(num_tests: int = 3) -> None:
             from resemblyzer import preprocess_wav
             wav = preprocess_wav(audio, source_sr=SAMPLE_RATE)
             emb = encoder.embed_utterance(wav)
-            sim = float(
+            mean_sim = float(
                 np.dot(emb, mean_emb)
                 / (np.linalg.norm(emb) * np.linalg.norm(mean_emb) + 1e-9)
             )
+            sample_norms = np.linalg.norm(profile_embs, axis=1) + 1e-9
+            sample_sims = np.dot(profile_embs, emb) / (sample_norms * (np.linalg.norm(emb) + 1e-9))
+            sim = max(mean_sim, float(np.max(sample_sims)))
             scores.append(sim)
             status = "✅ 본인" if sim >= DEFAULT_THRESHOLD else "❌ 타인"
             print(f"   유사도: {sim:.3f}  {status}  (기준: {DEFAULT_THRESHOLD})\n")
@@ -208,6 +219,68 @@ def delete_profile() -> None:
     print(f"✅ 프로필 삭제 완료: {PROFILE_PATH}")
 
 
+# ── 샘플 추가 (기존 프로필 강화) ────────────────────────────────────────────────
+
+def add_samples(num_samples: int = 5) -> None:
+    """
+    기존 프로필에 샘플을 추가해 인식 정확도를 높인다.
+    등록 후 며칠 지나 "내 목소리가 잘 안 잡혀"라고 느낄 때 사용.
+    """
+    if not PROFILE_PATH.exists():
+        print("❌ 등록된 프로필이 없습니다. 먼저 python voice_registrar.py 로 등록하세요.")
+        sys.exit(1)
+
+    try:
+        from resemblyzer import VoiceEncoder
+        encoder = VoiceEncoder()
+    except ImportError:
+        print("❌ resemblyzer가 설치되지 않았습니다.\n   pip install resemblyzer")
+        sys.exit(1)
+
+    with open(PROFILE_PATH, "rb") as f:
+        data = pickle.load(f)
+
+    name = data.get("name", "주인")
+    existing_raw = data.get("embeddings") or [data["mean_embedding"]]
+    existing_embs: list[np.ndarray] = [np.asarray(e, dtype=np.float32) for e in existing_raw]
+
+    print(f"\n🎤 [{name}] 프로필 강화 — 기존 {len(existing_embs)}개 샘플에 {num_samples}개 추가")
+    print("   실제 사용 환경(같은 방, 같은 마이크)에서 진행하세요.\n")
+
+    # 기존 샘플 이후 번호부터 다른 프롬프트 사용
+    prompts = (SAMPLE_PROMPTS * 3)[len(existing_embs): len(existing_embs) + num_samples]
+
+    new_embs: list[np.ndarray] = list(existing_embs)
+    for i, prompt in enumerate(prompts, start=1):
+        print(f"   [{i}/{num_samples}] \"{prompt}\"")
+        input("   Enter를 누르고 말씀하세요... ")
+        audio = _record_sample(duration=4.0)
+        emb = _get_embedding(encoder, audio)
+        if emb is None:
+            print("   ↩ 건너뜁니다.\n")
+            continue
+        new_embs.append(emb)
+        print(f"   ✓ 추가됨 (현재 총 {len(new_embs)}개)\n")
+
+    if len(new_embs) == len(existing_embs):
+        print("⚠ 유효한 샘플이 없었어요. 프로필은 변경되지 않았습니다.")
+        return
+
+    mean_emb = np.mean(new_embs, axis=0)
+    save_data = {
+        "name": name,
+        "embeddings": [e.tolist() for e in new_embs],
+        "mean_embedding": mean_emb.tolist(),
+        "num_samples": len(new_embs),
+    }
+    with open(PROFILE_PATH, "wb") as f:
+        pickle.dump(save_data, f)
+
+    added = len(new_embs) - len(existing_embs)
+    print(f"✅ 완료! {added}개 추가 → 총 {len(new_embs)}개 샘플로 프로필 업데이트됨")
+    print("💡 python voice_registrar.py --verify  로 정확도를 확인해 보세요.")
+
+
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def _parse_args() -> argparse.Namespace:
@@ -217,9 +290,10 @@ def _parse_args() -> argparse.Namespace:
         "--samples",
         type=int,
         default=5,
-        help="등록 샘플 수 (기본 5, 권장 10)",
+        help="등록/추가 샘플 수 (기본 5, 권장 10)",
     )
     p.add_argument("--verify", action="store_true", help="유사도 테스트 (임계값 튜닝용)")
+    p.add_argument("--add-samples", action="store_true", help="기존 프로필에 샘플 추가 (정확도 향상)")
     p.add_argument("--delete", action="store_true", help="프로필 삭제")
     return p.parse_args()
 
@@ -231,5 +305,7 @@ if __name__ == "__main__":
         delete_profile()
     elif args.verify:
         verify_test()
+    elif args.add_samples:
+        add_samples(num_samples=args.samples)
     else:
         register(name=args.name, num_samples=args.samples)

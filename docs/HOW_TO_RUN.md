@@ -124,6 +124,9 @@ ipconfig getifaddr en0
 cd apps/pc-assistant
 python list_audio_devices.py
 
+# 현재 마이크 입력이 실제로 들어오는지 RMS 확인
+python check_audio_input.py
+
 # DB 초기화 (처음 한 번만)
 python init_db.py
 

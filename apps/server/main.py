@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Query
+from fastapi.responses import HTMLResponse, StreamingResponse
 
 from .agenda_service import build_today_briefing_text, build_today_schedule_snapshot
-from .assistant_service import respond_to_user_text
-from .bootstrap import ensure_pc_assistant_on_path
+from .assistant_service import respond_to_user_text, stream_assistant_response
+from .nlp import parse as nlp_parse
 from .planning_service import (
     build_leave_briefing_text,
     build_replan_summary_text,
@@ -17,18 +18,20 @@ from .planning_service import (
 from .maintenance_service import build_server_diagnostics
 from .runtime import runtime_snapshot, start_runtime_services
 from .sqlite_backup import backup_runtime_config, create_backup, list_backups
+from .usage_service import build_usage_dashboard_html, get_usage_dashboard_data
 
-ensure_pc_assistant_on_path()
 
-from api_router import api_router  # noqa: E402
-from home_location import describe_current_home_location, get_current_home_location  # noqa: E402
-from time_utils import APP_TIMEZONE_NAME, now_iso  # noqa: E402
-from weather_client import get_weather_report  # noqa: E402
+from .api_router import api_router
+from aria_core.location import describe_current_home_location, get_current_home_location
+from aria_core.time_utils import APP_TIMEZONE_NAME, now_iso
+from aria_core.weather import get_weather_report
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     start_runtime_services()
+    from .routine_scheduler import start as start_routine_scheduler
+    start_routine_scheduler()
     yield
 
 
@@ -150,19 +153,66 @@ def server_diagnostics() -> dict[str, object]:
     return build_server_diagnostics()
 
 
+@app.get("/server/admin/usage", response_class=HTMLResponse)
+def server_admin_usage(period: str = Query(default="today")) -> str:
+    return build_usage_dashboard_html(period=period)
+
+
+@app.get("/server/admin/usage.json")
+def server_admin_usage_json(period: str = Query(default="today")) -> dict[str, object]:
+    return get_usage_dashboard_data(period=period)
+
+
 @app.post("/server/assistant/respond")
 def server_assistant_respond(payload: dict[str, object] = Body(...)) -> dict[str, object]:
     user_text = str(payload.get("user_text") or "").strip()
     user_id = str(payload.get("user_id") or "default")
-    history = payload.get("history")
     session_id = payload.get("session_id")
-    safe_history = history if isinstance(history, list) else None
     safe_session = str(session_id) if session_id is not None else None
+
+    # caller가 history를 직접 보내면 그걸 쓰고, 없으면 DB에서 자동 로드
+    history = payload.get("history")
+    if not isinstance(history, list):
+        try:
+            from aria_core.db.chat_history import load_recent_history
+            history = load_recent_history(user_id=user_id, days=2, max_pairs=12)
+        except Exception:
+            history = None
+
     return respond_to_user_text(
         user_text,
         user_id=user_id,
-        history=safe_history,
+        history=history,
         session_id=safe_session,
+    )
+
+
+@app.post("/server/assistant/stream")
+def server_assistant_stream(payload: dict[str, object] = Body(...)):
+    """
+    스트리밍 SSE 엔드포인트. GPT 토큰을 실시간으로 클라이언트에 흘려보냄.
+    이벤트 형식: data: <chunk>\\n\\n  /  data: [DONE]\\n\\n
+    """
+    user_text = str(payload.get("user_text") or "").strip()
+    user_id = str(payload.get("user_id") or "default")
+    session_id = payload.get("session_id")
+    safe_session = str(session_id) if session_id is not None else None
+
+    history = payload.get("history")
+    if not isinstance(history, list):
+        try:
+            from aria_core.db.chat_history import load_recent_history
+            history = load_recent_history(user_id=user_id, days=2, max_pairs=12)
+        except Exception:
+            history = None
+
+    return StreamingResponse(
+        stream_assistant_response(user_text, user_id=user_id, history=history, session_id=safe_session),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
@@ -258,3 +308,103 @@ def server_proactive_sync(user_id: str = "default") -> dict[str, object]:
         **result,
         "runtime": runtime_snapshot(),
     }
+
+
+@app.get("/server/chat/history")
+def server_chat_history(user_id: str = "default", days: int = 3) -> list[dict[str, object]]:
+    try:
+        from aria_core.db.chat_history import load_recent_with_timestamps
+        return load_recent_with_timestamps(user_id=user_id, days=days, max_rows=60)
+    except Exception:
+        return []
+
+
+@app.post("/server/capture")
+def server_capture(payload: dict[str, object] = Body(...)) -> dict[str, object]:
+    """
+    모바일/외부에서 던진 텍스트를 받아 즉시 처리한다.
+    - NLP로 의도 파악 → 높은 신뢰도면 직접 저장
+    - 낮은 신뢰도면 [메모]로 저장하고 ARIA가 나중에 처리
+    - 항상 뭔가 저장되고, 저장된 내용을 응답으로 반환
+    """
+    text = str(payload.get("text") or "").strip()
+    user_id = str(payload.get("user_id") or "default")
+    source = str(payload.get("source") or "mobile")
+
+    if not text:
+        return {"ok": False, "reason": "empty_text"}
+
+    nlp = nlp_parse(text)
+
+    if not nlp.needs_gpt:
+        result = respond_to_user_text(text, user_id=user_id)
+        return {
+            "ok": True,
+            "source": source,
+            "text": text,
+            "intent": result.get("intent"),
+            "answer": result.get("answer"),
+            "mutated": result.get("mutated", False),
+            "confidence": nlp.confidence,
+            "parsed": nlp.to_dict(),
+        }
+
+    # 신뢰도 낮으면 메모로 저장 (나중에 ARIA가 처리)
+    from aria_core.db.calendar import add_task  # noqa: E402
+    add_task(user_id=user_id, title=f"[캡처] {text[:80]}")
+    return {
+        "ok": True,
+        "source": source,
+        "text": text,
+        "intent": "captured_memo",
+        "answer": f"일단 캡처해 뒀어요. 나중에 정리할게요: {text[:40]}{'...' if len(text) > 40 else ''}",
+        "mutated": True,
+        "confidence": nlp.confidence,
+        "parsed": nlp.to_dict(),
+    }
+
+
+# ── 루틴 API ────────────────────────────────────────────────────────────────
+
+@app.get("/server/routines")
+def get_routines(user_id: str = "default") -> list[dict[str, object]]:
+    try:
+        from aria_core.db.routines import list_routines
+        return list_routines(user_id)
+    except Exception:
+        return []
+
+
+@app.post("/server/routines")
+def add_routine(payload: dict[str, object] = Body(...)) -> dict[str, object]:
+    user_id = str(payload.get("user_id") or "default")
+    title = str(payload.get("title") or "").strip()
+    scheduled_time = str(payload.get("scheduled_time") or "").strip()
+    days_of_week = str(payload.get("days_of_week") or "all")
+    if not title or not scheduled_time:
+        return {"ok": False, "reason": "title and scheduled_time required"}
+    try:
+        from aria_core.db.routines import add_routine as _add
+        rid = _add(user_id=user_id, title=title, scheduled_time=scheduled_time, days_of_week=days_of_week)
+        return {"ok": True, "id": rid}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.delete("/server/routines/{routine_id}")
+def delete_routine(routine_id: str) -> dict[str, object]:
+    try:
+        from aria_core.db.connection import get_conn
+        conn = get_conn()
+        cur = conn.execute("DELETE FROM daily_routines WHERE id = ?", (routine_id,))
+        conn.commit()
+        conn.close()
+        return {"ok": cur.rowcount > 0}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.get("/server/routines/scheduler/status")
+def routine_scheduler_status() -> dict[str, object]:
+    from .routine_scheduler import is_alive
+    return {"alive": is_alive(), "checked_at": now_iso()}

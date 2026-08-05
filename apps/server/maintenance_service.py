@@ -4,14 +4,12 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from .bootstrap import ensure_pc_assistant_on_path
 from .runtime import runtime_snapshot
 from .sqlite_backup import backup_runtime_config, get_backup_dir, get_sqlite_db_path, list_backups
 
-ensure_pc_assistant_on_path()
 
-from home_location import describe_current_home_location, get_current_home_location  # noqa: E402
-from time_utils import now_iso  # noqa: E402
+from aria_core.location import describe_current_home_location, get_current_home_location
+from aria_core.time_utils import now_iso
 
 
 def _disk_usage_for(path: Path | None) -> dict[str, Any] | None:

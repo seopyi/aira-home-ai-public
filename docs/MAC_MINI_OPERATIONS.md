@@ -76,3 +76,5 @@ Do the restore only while the containers are stopped.
 ## Future PostgreSQL migration
 
 The current backup path is only for the SQLite phase. Once `DATABASE_URL` points to PostgreSQL, switch to PostgreSQL-native dump and restore jobs and disable the SQLite backup helper.
+
+For the Mac mini self-hosted PostgreSQL path, use [MAC_MINI_POSTGRES.md](/c:/Androidapp_Project_Personal/Ai_daily_manager/docs/MAC_MINI_POSTGRES.md).

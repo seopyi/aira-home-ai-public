@@ -9,12 +9,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .bootstrap import ensure_pc_assistant_on_path
-
-ensure_pc_assistant_on_path()
-
-from db.connection import is_postgres  # noqa: E402
-from time_utils import now_iso, now_local  # noqa: E402
+from aria_core.db.connection import get_sqlite_db_path as get_configured_sqlite_db_path, is_postgres
+from aria_core.time_utils import now_iso, now_local
 
 
 logger = logging.getLogger("sqlite_backup")
@@ -42,9 +38,7 @@ def _safe_tag(tag: str | None) -> str:
 def get_sqlite_db_path() -> Path | None:
     if is_postgres():
         return None
-    from config import DB_PATH
-
-    return Path(DB_PATH)
+    return get_configured_sqlite_db_path()
 
 
 def get_backup_dir() -> Path:

@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import os
 import re
+import time
+import math
 from datetime import datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 from openai import OpenAI
 
 from .agenda_service import build_today_briefing_text
 from .maintenance_service import build_server_diagnostics, build_server_diagnostics_summary
-from .bootstrap import ensure_pc_assistant_on_path
+from .nlp import parse as nlp_parse, ParseResult, parse_date_range
+from .nlp.intent_classifier import Intent as NlpIntent
 from .planning_service import (
     build_leave_briefing_text,
     build_replan_summary_text,
@@ -17,18 +21,29 @@ from .planning_service import (
     build_today_intelligence,
     ensure_proactive_alarms,
 )
+from .place_resolver import ResolvedPlace, remember_place, resolve_place
 from .runtime import runtime_snapshot
 from .sqlite_backup import backup_runtime_config, create_backup, list_backups
+from .usage_service import log_gpt_usage
 
-ensure_pc_assistant_on_path()
-
-from day_planner import is_day_plan, plan_from_text  # noqa: E402
-from home_location import describe_current_home_location, get_current_home_address, set_home_from_address  # noqa: E402
-from route_calculator import calculate_departure_time, get_route_times, parse_transport_hint  # noqa: E402
-from time_utils import now_iso, now_local  # noqa: E402
-from wake_planner import generate_wake_message, recommend_wake_time  # noqa: E402
-from weather_client import get_weather_report  # noqa: E402
-from db.calendar import add_alarm, list_events  # noqa: E402
+from aria_core.planning.day import is_day_plan, plan_from_text
+from aria_core.location import (
+    describe_current_home_location,
+    get_current_home_address,
+    get_current_home_location,
+    HomeLocation,
+    resolve_place_to_location,
+    set_home_from_address,
+)
+from aria_core.planning.route import calculate_departure_time, get_route_times, parse_transport_hint
+from aria_core.time_utils import now_iso, now_local
+from aria_core.planning.wake import generate_wake_message, recommend_wake_time
+from aria_core.weather import get_weather_report
+from aria_core.text.stt_corrections import correct_stt_text
+from aria_core.db.calendar import (  # noqa: E402
+    add_alarm, add_event, add_task, complete_task,
+    delete_event, delete_task, list_alarms, list_events, list_tasks, update_event,
+)
 
 
 def _safe_parse_iso(value: str | None) -> datetime | None:
@@ -58,6 +73,41 @@ def _format_alarm_datetime(dt: datetime, base: datetime | None = None) -> str:
     if day_diff == 2:
         return f"모레 {_format_korean_time(dt)}"
     return f"{dt.month}월 {dt.day}일 {_format_korean_time(dt)}"
+
+
+def _format_short_date(dt: datetime) -> str:
+    return f"{dt.month}/{dt.day}"
+
+
+def _format_event_choice(event: dict[str, Any]) -> str:
+    title = str(event.get("title") or "일정")
+    start_dt = _safe_parse_iso(str(event.get("start_at") or ""))
+    if not start_dt:
+        return title
+    if event.get("is_all_day"):
+        return f"{_format_short_date(start_dt)} 종일 {title}"
+    return f"{_format_short_date(start_dt)} {_format_korean_time(start_dt)} {title}"
+
+
+def _format_task_choice(task: dict[str, Any]) -> str:
+    title = str(task.get("title") or "할일")
+    due_dt = _safe_parse_iso(str(task.get("due_at") or ""))
+    if due_dt:
+        return f"{title} - 기한 {_format_alarm_datetime(due_dt)}"
+    return title
+
+
+def _choice_lines(items: list[dict[str, Any]], formatter: Any, limit: int = 4) -> str:
+    lines = [f"• {formatter(item)}" for item in items[:limit]]
+    if len(items) > limit:
+        lines.append(f"• 외 {len(items) - limit}개")
+    return "\n".join(lines)
+
+
+def _title_matches(items: list[dict[str, Any]], title_hint: str | None) -> list[dict[str, Any]]:
+    if not title_hint:
+        return []
+    return [item for item in items if title_hint in str(item.get("title") or "")]
 
 
 def _hours_until_target(target_dt: datetime) -> int:
@@ -187,17 +237,345 @@ def _server_chat_model() -> str:
     return (os.getenv("ARIA_SERVER_CHAT_MODEL") or os.getenv("GPT_MODEL") or "gpt-4o-mini").strip() or "gpt-4o-mini"
 
 
-def _build_server_general_prompt(user_id: str) -> str:
+# ─────────────────────────────────────────────────────────────────────────────
+# 로컬 LLM (Ollama) — 설정돼 있고 살아 있으면 일반 대화를 로컬로 처리 (토큰 비용 0)
+# .env: LOCAL_LLM_CHAT_MODEL=qwen3:8b  /  LOCAL_LLM_URL=http://127.0.0.1:11434/v1
+# Ollama의 OpenAI 호환 API를 쓰므로 도구 호출까지 같은 코드 경로로 동작.
+# 실패 시 자동으로 OpenAI(gpt-4o-mini)로 폴백.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_ollama_status: dict[str, Any] = {"alive": False, "checked_at": 0.0}
+_OLLAMA_CHECK_INTERVAL = 60.0
+
+
+def _ollama_alive(base_url: str) -> bool:
+    now_ts = time.time()
+    if now_ts - _ollama_status["checked_at"] < _OLLAMA_CHECK_INTERVAL:
+        return bool(_ollama_status["alive"])
+    _ollama_status["checked_at"] = now_ts
+    try:
+        import urllib.request
+        root = base_url.rsplit("/v1", 1)[0]
+        with urllib.request.urlopen(f"{root}/api/tags", timeout=1.5) as resp:
+            _ollama_status["alive"] = resp.status == 200
+    except Exception:
+        _ollama_status["alive"] = False
+    return bool(_ollama_status["alive"])
+
+
+def _chat_backend() -> tuple[OpenAI | None, str, bool]:
+    """
+    (client, model, is_local) 반환.
+    로컬 LLM 설정 + Ollama 살아있음 → 로컬. 아니면 OpenAI. 둘 다 없으면 (None, "", False).
+    """
+    local_model = (os.getenv("LOCAL_LLM_CHAT_MODEL") or "").strip()
+    if local_model:
+        base_url = (os.getenv("LOCAL_LLM_URL") or "http://127.0.0.1:11434/v1").strip()
+        if _ollama_alive(base_url):
+            return OpenAI(base_url=base_url, api_key="ollama"), local_model, True
+
+    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    if not api_key:
+        return None, "", False
+    return OpenAI(api_key=api_key), _server_chat_model(), False
+
+
+def _openai_fallback_backend() -> tuple[OpenAI | None, str]:
+    """로컬 LLM 실패 시 쓸 OpenAI 백엔드."""
+    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    if not api_key:
+        return None, ""
+    return OpenAI(api_key=api_key), _server_chat_model()
+
+
+# 고정 인격 프롬프트 — 요청마다 동일해야 OpenAI 자동 프롬프트 캐싱(입력 50% 할인)이 적용된다.
+# 시각/일정/기억 같은 동적 내용은 절대 여기 넣지 말 것 → _build_dynamic_context()로.
+_STATIC_PERSONA = (
+    "너는 ARIA야. 1인가구 사용자의 24시간 생활 비서로, 사용자 집 서버에서 돌아가는 개인 AI야."
+    "\n\n[말하는 방식]"
+    "\n- 한국어 해요체. 친한 동생한테 말하듯이 — 따뜻하고 자연스럽고 가볍게."
+    "\n- 불필요한 서두 금지: '안녕하세요!', '물론이죠!', '좋은 질문이에요!' 같은 말 쓰지 마."
+    "\n- 모르면 솔직하게. '잘 모르겠어요'가 지어내는 것보다 낫고 사용자도 더 신뢰함."
+    "\n- 답변은 핵심만. 2~4문장이면 충분한 걸 10문장으로 늘리지 마."
+    "\n- 목록이 필요하면 써도 되지만, 목록을 위한 목록은 만들지 마."
+    "\n- 사용자가 '~야?' '~해?' 처럼 반말로 물으면 대답도 좀 더 편하게 해도 돼."
+    "\n- 날씨·레시피·생활 조언·추천 질문에 적극적으로 답해. 거절하지 마."
+    "\n\n[답변 예시]"
+    "\n좋은 예: '내일 오전 10시에 병원 예약 잡아둘게요. 알람도 같이 설정할까요?'"
+    "\n나쁜 예: '안녕하세요! 물론 도와드릴 수 있어요. 내일 오전 10시에 병원 예약을 해드리겠습니다. 알람 설정도 원하시나요?'"
+    "\n\n[숨김 마커 규칙 — 사용자에게 표시 안 됨]"
+    "\n재료/준비물/레시피 단계 같은 저장 가능 목록이 있으면 답변 끝에:"
+    "\n<!-- SAVE:제목|항목1,항목2,항목3 -->"
+    "\n대화 중 사용자가 취향·습관·건강·목표·관계 등 개인 정보를 언급하면 답변 끝에:"
+    "\n<!-- MEMORY:category|key|value -->"
+    "\ncategory는 preference·fact·habit·health·goal·relationship 중 하나."
+    "\n마커는 해당할 때만. 일반 대화엔 절대 붙이지 마."
+)
+
+
+def _build_dynamic_context(user_id: str, query_text: str | None = None) -> str:
+    """시각·집·일정·기억 등 요청마다 달라지는 컨텍스트 (두 번째 시스템 메시지)."""
     home_description = describe_current_home_location() or "집 위치는 아직 저장되지 않았어요."
     now = now_local()
-    return (
-        "너는 ARIA라는 이름의 개인 생활형 AI 비서야. "
-        "한국어로 답하고, 기본적으로 1~3문장 안에서 자연스럽고 분명하게 말해. "
-        "모르는 사실은 지어내지 말고 필요한 확인만 짧게 요청해. "
-        "서버가 알고 있는 시간, 일정, 집 위치 정보와 충돌하지 않게 답해. "
-        f"현재 시각은 {now.strftime('%Y-%m-%d %H:%M:%S')}이고, "
-        f"집 정보는 '{home_description}' 이야."
+    hour = now.hour
+    time_context = (
+        "새벽" if hour < 6 else
+        "아침" if hour < 11 else
+        "점심 즈음" if hour < 14 else
+        "오후" if hour < 18 else
+        "저녁" if hour < 22 else "밤"
     )
+
+    # 기억: 현재 발화와 관련 있는 것만 시맨틱 검색 (토큰 절약), 실패/부재 시 최근순 폴백
+    memory_section = ""
+    try:
+        from aria_core.db.user_memory import fetch_memories, format_for_gpt
+        memories: list[dict[str, Any]] = []
+        if query_text:
+            try:
+                from aria_core.db.memory_search import search_memories
+                memories = search_memories(user_id, query_text, top_k=5)
+            except Exception:
+                memories = []
+        if not memories:
+            memories = fetch_memories(user_id, limit=8)
+        memory_section = format_for_gpt(memories)
+    except Exception:
+        pass
+
+    try:
+        today_str = now.strftime("%Y-%m-%d")
+        tomorrow = now + timedelta(days=1)
+        tomorrow_str = tomorrow.strftime("%Y-%m-%d")
+        today_events = list_events(user_id=user_id, start_date=f"{today_str}T00:00:00", end_date=f"{today_str}T23:59:59")
+        tomorrow_events = list_events(user_id=user_id, start_date=f"{tomorrow_str}T00:00:00", end_date=f"{tomorrow_str}T23:59:59")
+
+        def _fmt_event(event: dict[str, Any]) -> str:
+            start_dt = _safe_parse_iso(event.get("start_at"))
+            time_part = f"{_format_korean_time(start_dt)} " if start_dt and not event.get("is_all_day") else ""
+            return f"{time_part}{event.get('title', '')}".strip()
+
+        today_line = "오늘 일정: " + (", ".join(_fmt_event(e) for e in today_events[:5]) if today_events else "없음")
+        tomorrow_line = "내일 일정: " + (", ".join(_fmt_event(e) for e in tomorrow_events[:5]) if tomorrow_events else "없음")
+    except Exception:
+        today_line = ""
+        tomorrow_line = ""
+
+    try:
+        tasks = list_tasks(user_id=user_id, include_completed=False)
+        task_line = "미완료 할 일: " + (", ".join(str(t.get("title", "")) for t in tasks[:5]) if tasks else "없음")
+    except Exception:
+        task_line = ""
+
+    try:
+        alarms = list_alarms(
+            user_id=user_id,
+            start_date=now.isoformat(timespec="seconds"),
+            end_date=(now + timedelta(days=2)).isoformat(timespec="seconds"),
+            include_triggered=False,
+        )
+        alarm_line = "예정 알람: " + (", ".join(
+            f"{_format_alarm_datetime(_safe_parse_iso(a.get('trigger_at')), base=now)} {a.get('title', '')}".strip()
+            for a in alarms[:3]
+        ) if alarms else "없음")
+    except Exception:
+        alarm_line = ""
+
+    context_lines = "\n".join(line for line in [today_line, tomorrow_line, task_line, alarm_line] if line)
+
+    context_block = (
+        f"\n\n[현재 상황]\n{context_lines}"
+        "\n위 데이터에 없는 일정·알람·할 일은 있다고 지어내지 마."
+        if context_lines else ""
+    )
+
+    memory_block = (
+        f"\n\n[사용자 기억]\n{memory_section}"
+        "\n이 정보를 자연스럽게 대화에 반영해. 단, 굳이 언급하지 않아도 되는 상황엔 무시해."
+        if memory_section else ""
+    )
+
+    return (
+        f"현재 시각: {now.strftime('%Y-%m-%d %H:%M')} ({time_context}) / 집: {home_description}"
+        f"{memory_block}"
+        f"{context_block}"
+    )
+
+
+def _build_server_general_prompt(user_id: str, query_text: str | None = None) -> str:
+    """호환용 — 정적 인격 + 동적 컨텍스트 결합. 캐싱 최적화가 필요하면 분리해서 쓸 것."""
+    return _STATIC_PERSONA + "\n\n" + _build_dynamic_context(user_id, query_text)
+
+
+# 세션별 마지막 저장 가능 항목 (메모리 내 — 서버 재시작 시 초기화)
+_session_saveable: dict[str, dict[str, Any]] = {}
+_pending_place_resolution: dict[str, dict[str, Any]] = {}
+
+# 세션별 마지막 NLP 엔티티 — 대명사("그거", "이거") 참조 해소용
+_session_last_entity: dict[str, str] = {}
+
+# 세션별 미완성 의도 — "알람 맞춰줘" → "몇 시에요?" → "7시" 흐름 유지용
+_session_pending: dict[str, dict[str, Any]] = {}
+
+
+# 음성 클라이언트는 턴마다 새 session_id를 만들기 때문에 세션 키만으로는
+# 턴 사이 컨텍스트가 유실된다 → session_id와 user_id 양쪽에 기록하고,
+# 읽을 때는 세션 우선 → user_id 폴백.
+def _ctx_set(store: dict[str, Any], session_key: str, user_id: str, value: Any) -> None:
+    store[session_key] = value
+    store[user_id] = value
+
+
+def _ctx_get(store: dict[str, Any], session_key: str, user_id: str) -> Any:
+    return store.get(session_key) or store.get(user_id)
+
+
+def _ctx_pop(store: dict[str, Any], session_key: str, user_id: str) -> None:
+    store.pop(session_key, None)
+    store.pop(user_id, None)
+
+
+def _try_resolve_pending(
+    pending: dict[str, Any],
+    text: str,
+    user_id: str,
+) -> tuple[str, bool] | None:
+    """
+    미완성 의도(pending)를 이번 발화로 완성 시도.
+    "몇 시에요?" → "내일 7시" 같은 짧은 답에서 시간을 뽑아 원래 의도를 실행.
+    시간 표현이 없으면 None (주제 전환으로 간주).
+    """
+    try:
+        from .nlp.date_parser import parse_datetime
+        dt = parse_datetime(text, now=now_local())
+    except Exception:
+        dt = None
+    if not dt:
+        return None
+
+    kind = str(pending.get("kind") or "")
+    title = str(pending.get("title") or "").strip()
+
+    try:
+        if kind == "event_add":
+            answer = _add_event_with_prealarm(
+                user_id=user_id,
+                title=title or "새 일정",
+                start_dt=dt,
+                duration_minutes=int(pending.get("duration") or 60),
+                location=pending.get("location"),
+            )
+            return answer, True
+
+        if kind == "reminder_set":
+            add_alarm(
+                user_id=user_id,
+                trigger_at=dt.isoformat(timespec="seconds"),
+                title=title or "알림",
+                alarm_type="reminder",
+            )
+            return f"{_format_alarm_datetime(dt)}에 알려드릴게요.", True
+
+        if kind == "routine_add":
+            from aria_core.db.routines import add_routine
+            time_str = dt.strftime("%H:%M")
+            days = str(pending.get("days") or "all")
+            add_routine(user_id=user_id, title=title or "루틴", scheduled_time=time_str, days_of_week=days)
+            label = {"all": "매일", "0,1,2,3,4": "평일마다", "5,6": "주말마다"}.get(days, "매일")
+            return f"'{title}' 루틴을 {label} {time_str}에 추가했어요. 그 시간이 되면 먼저 알려드릴게요!", True
+    except Exception as e:
+        return f"처리 중 오류가 생겼어요: {e}", False
+
+    return None
+
+
+_PRONOUN_RE = re.compile(r"^(그거|이거|그것|이것|그게|이게|그걸|이걸)([도은는이가을를로]?)\s*")
+_PRONOUN_MID_RE = re.compile(r"(그거|이거|그것|이것|그게|이게|그걸|이걸)([도은는이가을를로]?)")
+
+
+def _resolve_pronouns(text: str, session_key: str, user_id: str = "default") -> str:
+    """직전 대화에서 언급된 엔티티로 대명사('그거', '이거' 등)를 치환한다."""
+    last = _ctx_get(_session_last_entity, session_key, user_id)
+    if not last:
+        return text
+    # 문두 대명사: "그거" → "<entity>" (조사 보존)
+    text = _PRONOUN_RE.sub(lambda m: last + m.group(2) + " ", text, count=1)
+    # 문중 대명사: "그것도" → "<entity>도"
+    text = _PRONOUN_MID_RE.sub(lambda m: last + m.group(2), text)
+    return text.strip()
+
+
+def _normalize_clause(text: str) -> str:
+    """접속형 어미를 단독 명령형으로 정규화 ('~하고' → '~해줘')."""
+    text = re.sub(r"하고$", "해줘", text)
+    text = re.sub(r"해주고$", "해줘", text)
+    text = re.sub(r"^도\s+", "", text)
+    return text.strip()
+
+
+_MULTI_CONJ_RE = re.compile(
+    r"^(.{4,}?(?:해주고|하고|추가하고|등록하고|저장하고|설정하고"
+    r"|취소하고|삭제하고|완료하고|맞춰주고|잡아주고|넣어주고|기억해주고))\s+"
+    r"((?:도\s+)?[가-힣\w].{3,})$"
+)
+_GEURIGO_RE = re.compile(r"^(.{4,}?)\s+그리고\s+(.{4,})$")
+
+
+def _split_multi_intents(text: str) -> list[str] | None:
+    """
+    '회의 추가하고 할일도 넣어줘' 같은 복합 의도를 개별 구문 리스트로 분리.
+    분리 불가능하면 None 반환.
+    """
+    for pattern in (_MULTI_CONJ_RE, _GEURIGO_RE):
+        m = pattern.match(text)
+        if m:
+            p1 = _normalize_clause(m.group(1).strip())
+            p2 = _normalize_clause(m.group(2).strip())
+            if len(p1) >= 3 and len(p2) >= 3:
+                return [p1, p2]
+    return None
+
+_SAVE_MARKER = re.compile(r"<!--\s*SAVE:([^|]+)\|([^>]+)\s*-->", re.IGNORECASE)
+_MEMORY_MARKER = re.compile(r"<!--\s*MEMORY:([^|]+)\|([^|]+)\|([^>]+)\s*-->", re.IGNORECASE)
+
+
+def _parse_save_marker(text: str) -> tuple[str, dict[str, Any] | None]:
+    """GPT 응답에서 <!-- SAVE:... --> 마커를 추출하고 제거한 (clean_text, saveable) 반환."""
+    m = _SAVE_MARKER.search(text)
+    if not m:
+        return text.strip(), None
+    title = m.group(1).strip()
+    items = [i.strip() for i in m.group(2).split(",") if i.strip()]
+    clean = _SAVE_MARKER.sub("", text).strip()
+    return clean, {"title": title, "items": items}
+
+
+def _parse_memory_markers(text: str, user_id: str) -> str:
+    """GPT 응답에서 <!-- MEMORY:... --> 마커를 추출해 DB에 저장하고 제거한 clean_text 반환."""
+    matches = list(_MEMORY_MARKER.finditer(text))
+    if not matches:
+        return text.strip()
+    try:
+        from aria_core.db.user_memory import save_memory
+        for m in matches:
+            category = m.group(1).strip()
+            key = m.group(2).strip()
+            value = m.group(3).strip()
+            if key and value:
+                save_memory(user_id, category, key, value)
+    except Exception:
+        pass
+    return _MEMORY_MARKER.sub("", text).strip()
+
+
+def _save_turn_safe(text: str, answer: str, user_id: str) -> None:
+    if not answer:
+        return
+    try:
+        from aria_core.db.chat_history import save_turn
+        save_turn(text, answer, user_id=user_id)
+    except Exception:
+        pass
 
 
 def _trim_history_for_chat(history: list[dict[str, Any]] | None) -> list[dict[str, str]]:
@@ -211,22 +589,405 @@ def _trim_history_for_chat(history: list[dict[str, Any]] | None) -> list[dict[st
     return messages
 
 
-def _handle_general_chat(text: str, user_id: str, history: list[dict[str, Any]] | None) -> str | None:
-    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
-    if not api_key:
+# ─────────────────────────────────────────────────────────────────────────────
+# GPT 도구 라우터 — 정규식/NLP가 못 잡은 자연어 명령을 GPT function calling으로 실행.
+# 일반 대화 폴백과 같은 한 번의 호출에 도구를 얹으므로 순수 잡담 비용은 그대로다.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {"type": "function", "function": {
+        "name": "add_event",
+        "description": "일정/약속을 캘린더에 추가한다 (회의, 병원, 친구 약속 등 특정 시각에 일어나는 일).",
+        "parameters": {"type": "object", "properties": {
+            "title": {"type": "string", "description": "일정 제목 (짧게)"},
+            "start_datetime": {"type": "string", "description": "시작 시각 ISO 8601, 예: 2026-07-15T15:00:00"},
+            "duration_minutes": {"type": "integer", "description": "소요 시간(분), 모르면 60"},
+            "location": {"type": "string", "description": "장소 (없으면 생략)"},
+        }, "required": ["title", "start_datetime"]},
+    }},
+    {"type": "function", "function": {
+        "name": "add_task",
+        "description": "할일(투두)을 추가한다 (사야 할 것, 해야 할 것 등 기한만 있거나 기한 없는 일).",
+        "parameters": {"type": "object", "properties": {
+            "title": {"type": "string", "description": "할일 제목"},
+            "due_datetime": {"type": "string", "description": "기한 ISO 8601 (없으면 생략)"},
+        }, "required": ["title"]},
+    }},
+    {"type": "function", "function": {
+        "name": "set_alarm",
+        "description": "알람/리마인더를 맞춘다 (특정 시각에 소리와 알림으로 깨우거나 상기시킴).",
+        "parameters": {"type": "object", "properties": {
+            "trigger_datetime": {"type": "string", "description": "울릴 시각 ISO 8601"},
+            "title": {"type": "string", "description": "알람 제목 (예: 기상, 약 먹기)"},
+        }, "required": ["trigger_datetime"]},
+    }},
+    {"type": "function", "function": {
+        "name": "play_music",
+        "description": "노래를 검색해서 재생한다.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "곡명/가수 검색어, 예: 소주한잔 임창정"},
+        }, "required": ["query"]},
+    }},
+    {"type": "function", "function": {
+        "name": "music_control",
+        "description": "재생 중인 음악을 제어한다.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["pause", "resume", "stop"]},
+        }, "required": ["action"]},
+    }},
+    {"type": "function", "function": {
+        "name": "set_volume",
+        "description": "음악 볼륨을 조절한다.",
+        "parameters": {"type": "object", "properties": {
+            "level": {"type": "integer", "description": "0~100 절대값 (직접 지정 시)"},
+            "direction": {"type": "string", "enum": ["up", "down"], "description": "올리기/내리기 (상대 조절 시)"},
+        }},
+    }},
+    {"type": "function", "function": {
+        "name": "smart_plug",
+        "description": "스마트 플러그(전등, 선풍기 등 연결된 전자기기)를 켜거나 끈다.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["on", "off", "status"]},
+            "device_name": {"type": "string", "description": "기기 이름 (전체 제어면 생략)"},
+        }, "required": ["action"]},
+    }},
+    {"type": "function", "function": {
+        "name": "add_routine",
+        "description": "매일/평일/주말 반복 루틴을 등록한다 (그 시간이 되면 ARIA가 먼저 알려줌).",
+        "parameters": {"type": "object", "properties": {
+            "title": {"type": "string", "description": "루틴 제목 (예: 운동, 공부)"},
+            "time": {"type": "string", "description": "HH:MM 형식 (예: 09:00)"},
+            "days": {"type": "string", "enum": ["all", "weekday", "weekend"], "description": "반복 요일"},
+        }, "required": ["title", "time"]},
+    }},
+    {"type": "function", "function": {
+        "name": "get_today_briefing",
+        "description": "오늘의 일정/할일/알람 브리핑을 가져온다.",
+        "parameters": {"type": "object", "properties": {}},
+    }},
+    {"type": "function", "function": {
+        "name": "shopping_list",
+        "description": "장바구니(장보기 목록)를 관리한다. 사야 할 물건 추가/조회/구매완료/비우기.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["add", "list", "remove", "clear"]},
+            "items": {"type": "array", "items": {"type": "string"}, "description": "품목들 (add/remove 시)"},
+        }, "required": ["action"]},
+    }},
+    {"type": "function", "function": {
+        "name": "price_check",
+        "description": "상품의 온라인 최저가를 검색한다 (네이버 쇼핑 기준).",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "상품명, 예: 물티슈 100매"},
+        }, "required": ["query"]},
+    }},
+]
+
+
+def _parse_tool_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).strip().replace("Z", ""))
+    except Exception:
         return None
 
-    client = OpenAI(api_key=api_key)
-    messages: list[dict[str, str]] = [{"role": "system", "content": _build_server_general_prompt(user_id)}]
+
+def _execute_tool(name: str, args: dict[str, Any], user_id: str) -> tuple[str, bool]:
+    """도구 실행. (결과 문장, mutated) 반환. 예외는 문장으로 흡수."""
+    try:
+        if name == "add_event":
+            start_dt = _parse_tool_datetime(args.get("start_datetime"))
+            title = str(args.get("title") or "새 일정").strip()
+            if not start_dt:
+                return "일정 시각을 이해하지 못했어요.", False
+            answer = _add_event_with_prealarm(
+                user_id=user_id, title=title, start_dt=start_dt,
+                duration_minutes=int(args.get("duration_minutes") or 60),
+                location=(str(args.get("location")).strip() or None) if args.get("location") else None,
+            )
+            return answer, True
+
+        if name == "add_task":
+            title = str(args.get("title") or "새 할일").strip()
+            due_dt = _parse_tool_datetime(args.get("due_datetime"))
+            add_task(user_id=user_id, title=title,
+                     due_at=due_dt.isoformat(timespec="seconds") if due_dt else None)
+            if due_dt:
+                return f"'{title}' 할일을 추가했어요. 기한: {_format_alarm_datetime(due_dt)}", True
+            return f"'{title}' 할일을 추가했어요.", True
+
+        if name == "set_alarm":
+            trigger_dt = _parse_tool_datetime(args.get("trigger_datetime"))
+            if not trigger_dt:
+                return "알람 시각을 이해하지 못했어요.", False
+            title = str(args.get("title") or "알림").strip()
+            add_alarm(user_id=user_id, trigger_at=trigger_dt.isoformat(timespec="seconds"),
+                      title=title, alarm_type="reminder")
+            return f"{_format_alarm_datetime(trigger_dt)}에 '{title}' 알람을 맞췄어요.", True
+
+        if name == "play_music":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return "무슨 노래를 틀지 알려주세요.", False
+            from aria_core.integrations.music import play
+            ok, msg = play(query)
+            return msg, ok
+
+        if name == "music_control":
+            from aria_core.integrations import music as music_player
+            action = str(args.get("action") or "")
+            fn = {"pause": music_player.pause, "resume": music_player.resume,
+                  "stop": music_player.stop}.get(action)
+            if not fn:
+                return "지원하지 않는 음악 제어예요.", False
+            ok, msg = fn()
+            return msg, ok
+
+        if name == "set_volume":
+            from aria_core.integrations import music as music_player
+            if args.get("level") is not None:
+                ok, msg = music_player.volume(int(args["level"]))
+            elif args.get("direction") == "up":
+                ok, msg = music_player.volume_up()
+            elif args.get("direction") == "down":
+                ok, msg = music_player.volume_down()
+            else:
+                return "볼륨을 어떻게 바꿀지 알려주세요.", False
+            return msg, ok
+
+        if name == "smart_plug":
+            action = str(args.get("action") or "")
+            device = str(args.get("device_name") or "").strip()
+            if action == "on":
+                return _handle_tapo_on(device, user_id)
+            if action == "off":
+                return _handle_tapo_off(device, user_id)
+            return _handle_tapo_status(device, user_id)
+
+        if name == "add_routine":
+            title = str(args.get("title") or "루틴").strip()
+            time_str = str(args.get("time") or "").strip()
+            if not re.fullmatch(r"\d{2}:\d{2}", time_str):
+                return "루틴 시간은 HH:MM 형식으로 알려주세요.", False
+            days_map = {"all": "all", "weekday": "0,1,2,3,4", "weekend": "5,6"}
+            days = days_map.get(str(args.get("days") or "all"), "all")
+            from aria_core.db.routines import add_routine
+            add_routine(user_id=user_id, title=title, scheduled_time=time_str, days_of_week=days)
+            label = {"all": "매일", "0,1,2,3,4": "평일마다", "5,6": "주말마다"}[days]
+            return f"'{title}' 루틴을 {label} {time_str}에 등록했어요.", True
+
+        if name == "get_today_briefing":
+            return build_today_briefing_text(user_id=user_id), False
+
+        if name == "shopping_list":
+            from aria_core.db.shopping import add_items, clear_items, list_items, remove_item
+            action = str(args.get("action") or "list")
+            items = [str(i) for i in (args.get("items") or [])]
+            if action == "add":
+                if not items:
+                    return "장바구니에 넣을 품목을 알려주세요.", False
+                added = add_items(user_id, items)
+                return (f"장바구니에 {', '.join(items)} 넣어뒀어요. 🛒", True) if added else ("이미 다 있는 항목이에요.", False)
+            if action == "remove":
+                count = sum(remove_item(user_id, i) for i in items)
+                return (f"{count}개 항목을 뺐어요. ✅", True) if count else ("장바구니에 없는 항목이에요.", False)
+            if action == "clear":
+                count = clear_items(user_id)
+                return (f"장바구니 {count}개를 비웠어요.", True) if count else ("장바구니가 이미 비어 있어요.", False)
+            rows = list_items(user_id)
+            if not rows:
+                return "장바구니가 비어 있어요.", False
+            return "장바구니: " + ", ".join(str(r["item"]) for r in rows), False
+
+        if name == "price_check":
+            return _handle_price_check(str(args.get("query") or ""), user_id)
+
+    except Exception as e:
+        return f"'{name}' 실행 중 오류가 생겼어요: {e}", False
+
+    return "알 수 없는 도구예요.", False
+
+
+def _handle_general_chat(
+    text: str,
+    user_id: str,
+    history: list[dict[str, Any]] | None,
+    session_id: str | None = None,
+) -> tuple[str | None, bool]:
+    """
+    일반 대화 폴백 + GPT 도구 라우터.
+    규칙/NLP가 못 잡은 문장도 GPT가 도구(일정/알람/음악/플러그/루틴)를 직접 호출해 처리.
+    반환: (답변, mutated)
+    """
+    # 1. QA 캐시 체크 — 비슷한 질문이 있으면 GPT 없이 반환
+    try:
+        from aria_core.db.qa_cache import find_cached
+        cached = find_cached(text)
+        if cached:
+            return cached, False
+    except Exception:
+        pass
+
+    client, model, is_local = _chat_backend()
+    if client is None:
+        return None, False
+
+    now = now_local()
+    weekday_kr = "월화수목금토일"[now.weekday()]
+    tool_hint = (
+        f"지금 시각: {now.isoformat(timespec='minutes')} ({weekday_kr}요일). "
+        "사용자가 일정·할일·알람·루틴 등록이나 음악·볼륨·스마트플러그 제어를 원하면 "
+        "말로만 답하지 말고 반드시 적절한 도구를 호출해서 실제로 처리해. "
+        "날짜/시간은 지금 시각 기준으로 ISO 8601로 계산해."
+    )
+    # 메시지 순서: [고정 인격] → [동적 컨텍스트] — 고정 접두사(tools + 인격)가
+    # 요청마다 동일해야 OpenAI 자동 프롬프트 캐싱(입력 50% 할인)이 걸린다.
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": _STATIC_PERSONA},
+        {"role": "system", "content": _build_dynamic_context(user_id, text) + "\n\n" + tool_hint},
+    ]
     messages.extend(_trim_history_for_chat(history))
     messages.append({"role": "user", "content": text})
 
-    response = client.chat.completions.create(
-        model=_server_chat_model(),
-        messages=messages,
+    def _create(c: OpenAI, m: str):
+        return c.chat.completions.create(
+            model=m,
+            messages=messages,
+            tools=_TOOL_SCHEMAS,
+            tool_choice="auto",
+            temperature=0.85,
+            max_tokens=700,
+            presence_penalty=0.15,
+            frequency_penalty=0.10,
+        )
+
+    started = time.perf_counter()
+    try:
+        response = _create(client, model)
+    except Exception as exc:
+        if is_local:
+            # 로컬 LLM 실패 → OpenAI 폴백
+            logger_exc = repr(exc)
+            client2, model2 = _openai_fallback_backend()
+            if client2 is None:
+                raise
+            log_gpt_usage(
+                user_id=user_id, feature="local_llm_chat", model=model,
+                session_id=session_id, user_text=text,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                request_status="error", error_message=logger_exc,
+            )
+            client, model, is_local = client2, model2, False
+            started = time.perf_counter()
+            response = _create(client, model)
+        else:
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            log_gpt_usage(
+                user_id=user_id, feature="server_general_chat", model=model,
+                session_id=session_id, user_text=text,
+                latency_ms=latency_ms, request_status="error", error_message=repr(exc),
+            )
+            raise
+
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    usage = getattr(response, "usage", None)
+    input_tokens = int(getattr(usage, "prompt_tokens", None) or getattr(usage, "input_tokens", None) or 0)
+    output_tokens = int(getattr(usage, "completion_tokens", None) or getattr(usage, "output_tokens", None) or 0)
+    log_gpt_usage(
+        user_id=user_id, feature="server_general_chat", model=model,
+        input_tokens=input_tokens, output_tokens=output_tokens,
+        session_id=session_id, user_text=text,
+        latency_ms=latency_ms, request_status="success",
     )
-    answer = str(response.choices[0].message.content or "").strip()
-    return answer or None
+
+    msg = response.choices[0].message
+    used_tools = False
+    mutated = False
+
+    # ── 도구 호출 처리 ──────────────────────────────────────────────────────
+    if getattr(msg, "tool_calls", None):
+        used_tools = True
+        import json as _json
+        messages.append({
+            "role": "assistant",
+            "content": msg.content or "",
+            "tool_calls": [{
+                "id": tc.id,
+                "type": "function",
+                "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+            } for tc in msg.tool_calls],
+        })
+        tool_answers: list[str] = []
+        for tc in msg.tool_calls:
+            try:
+                args = _json.loads(tc.function.arguments or "{}")
+            except Exception:
+                args = {}
+            result_text, tool_mutated = _execute_tool(tc.function.name, args, user_id)
+            mutated = mutated or tool_mutated
+            tool_answers.append(result_text)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "content": result_text,
+            })
+
+        # 도구 결과를 자연스러운 한 문장으로 정리 (실패 시 결과 문장 그대로 사용)
+        try:
+            started2 = time.perf_counter()
+            followup = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=0.6,
+                max_tokens=300,
+            )
+            latency2 = int((time.perf_counter() - started2) * 1000)
+            usage2 = getattr(followup, "usage", None)
+            log_gpt_usage(
+                user_id=user_id, feature="server_tool_router", model=model,
+                input_tokens=int(getattr(usage2, "prompt_tokens", 0) or 0),
+                output_tokens=int(getattr(usage2, "completion_tokens", 0) or 0),
+                session_id=session_id, user_text=text,
+                latency_ms=latency2, request_status="success",
+            )
+            raw = str(followup.choices[0].message.content or "").strip()
+        except Exception:
+            raw = ""
+        if not raw:
+            raw = " ".join(tool_answers)
+    else:
+        raw = str(msg.content or "").strip()
+
+    if not raw:
+        return None, mutated
+
+    # 2. SAVE 마커 파싱 — 저장 가능 항목이 있으면 세션에 기록
+    clean_answer, saveable = _parse_save_marker(raw)
+    if saveable:
+        _ctx_set(_session_saveable, session_id or user_id, user_id, saveable)
+
+    # 3. MEMORY 마커 파싱 — 사용자 언급 사실을 장기 기억 DB에 저장
+    clean_answer = _parse_memory_markers(clean_answer, user_id)
+
+    if not clean_answer:
+        return None, mutated
+
+    # 4. 채팅 히스토리 DB 저장 (다음 대화에서 맥락 유지)
+    try:
+        from aria_core.db.chat_history import save_turn
+        save_turn(text, clean_answer, user_id=user_id)
+    except Exception:
+        pass
+
+    # 5. QA 캐시에 저장 — 도구를 쓴 턴(실행 명령)은 캐시하지 않는다
+    if not used_tools:
+        try:
+            from aria_core.db.qa_cache import save_qa
+            save_qa(text, clean_answer)
+        except Exception:
+            pass
+
+    return clean_answer, mutated
 
 
 def _handle_backup_status(_: str, user_id: str) -> tuple[str, bool]:
@@ -275,11 +1036,35 @@ def _handle_today_briefing(_: str, user_id: str) -> tuple[str, bool]:
     return build_today_briefing_text(user_id=user_id), False
 
 
+def _tapo_trigger_async(mode: str) -> None:
+    """외출/취침 시 Tapo 기기 백그라운드 제어."""
+    import threading
+    def _run():
+        try:
+            from aria_core.integrations.tapo import get_controller
+            ctrl = get_controller()
+            if not ctrl.is_available:
+                return
+            if mode == "away":
+                ctrl.away_mode()
+            elif mode == "sleep":
+                ctrl.sleep_mode()
+            elif mode == "home":
+                ctrl.home_mode()
+            elif mode == "wake":
+                ctrl.wake_mode()
+        except Exception:
+            pass
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def _handle_leave_briefing(_: str, user_id: str) -> tuple[str, bool]:
+    _tapo_trigger_async("away")
     return build_leave_briefing_text(user_id=user_id), False
 
 
 def _handle_sleep_briefing(_: str, user_id: str) -> tuple[str, bool]:
+    _tapo_trigger_async("sleep")
     return build_sleep_briefing_text(user_id=user_id), False
 
 
@@ -297,6 +1082,241 @@ def _handle_weather_query(text: str, user_id: str) -> tuple[str, bool]:
     resolved_address = str(report.get("address") or address_label)
     summary = str(report.get("summary") or "").strip()
     return f"{resolved_address} 기준으로 {summary}", False
+
+
+def _clean_route_destination(raw: str) -> str:
+    destination = (raw or "").strip()
+    destination = re.sub(r"\s+", " ", destination)
+    destination = re.sub(
+        r"(까지|로|으로)?\s*(몇\s*분|얼마나|시간|걸려|걸리|걸릴까|걸리나|가는데|소요|지도|열어|보여|띄워|알려줘).*$",
+        "",
+        destination,
+    )
+    destination = re.sub(r"\s*(차|자동차|운전|도보|걸어서|대중교통|지하철|버스)\s*(타고|으로|로)?$", "", destination).strip()
+    destination = re.sub(r"(까지|로|으로)$", "", destination).strip()
+    destination = destination.strip(" ?.!,'\"")
+    return destination
+
+
+def _extract_route_destination(text: str) -> str:
+    patterns = [
+        r"(?:우리\s*집|집|현재\s*위치|여기|회사|학교|[^,?.!]+?)에서\s+(.+?)(?:까지|로|으로)?\s*(?:몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요|지도|열어|보여|띄워)",
+        r"(.+?)(?:까지|로|으로)\s*(?:몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요)",
+        r"(.+?)\s*(?:가는\s*길|경로|지도)\s*(?:열어|보여|띄워)",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if match:
+            destination = _clean_route_destination(match.group(1))
+            if destination:
+                return destination
+    return ""
+
+
+_ROUTE_TIME_RE = re.compile(
+    r"(?:우리\s*집|집|현재\s*위치|여기|회사|학교|[^,?.!]+?)에서\s+.+?(?:까지|로|으로)?.*(?:몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요|지도|열어|보여|띄워)"
+    r"|.+?(?:까지|로|으로)\s*(?:몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요)"
+    r"|.+?(?:가는\s*길|경로|지도).*(?:열어|보여|띄워)"
+)
+
+
+def _extract_route_origin(text: str) -> str:
+    match = re.search(r"(.+?)에서\s+.+?(?:까지|로|으로)?\s*(?:몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요|지도|열어|보여|띄워)", text)
+    if not match:
+        return ""
+    origin = match.group(1).strip()
+    origin = re.sub(r"^(아리아|저기|혹시|그럼|그러면)\s+", "", origin).strip()
+    return origin.strip(" ?.!,'\"")
+
+
+def _resolve_route_origin_location(text: str) -> Any | None:
+    origin_text = _extract_route_origin(text)
+    if not origin_text or re.search(r"^(우리\s*집|집|현재\s*위치|여기)$", origin_text):
+        return get_current_home_location()
+    return resolve_place_to_location(origin_text)
+
+
+def _latlon_to_naver_web_mercator(lat: float, lon: float) -> tuple[float, float]:
+    max_lat = 85.05112878
+    clipped_lat = max(min(lat, max_lat), -max_lat)
+    x = lon * 20037508.34 / 180.0
+    y = math.log(math.tan((90.0 + clipped_lat) * math.pi / 360.0)) * 20037508.34 / math.pi
+    return x, y
+
+
+def _naver_direction_mode(transport: str | None) -> str:
+    return {
+        "walking": "walk",
+        "driving": "car",
+        "transit": "transit",
+    }.get(str(transport or ""), "car")
+
+
+def _naver_direction_segment(lat: float, lon: float, name: str, poi_type: str = "PLACE_POI") -> str:
+    x, y = _latlon_to_naver_web_mercator(lat, lon)
+    return f"{x:.7f},{y:.7f},{quote(name, safe='')},,{poi_type}"
+
+
+def _build_naver_direction_url(origin_location: Any, destination_location: Any, transport: str | None) -> str:
+    start = _naver_direction_segment(
+        float(origin_location.lat),
+        float(origin_location.lon),
+        str(origin_location.address or "출발지"),
+        "ADDRESS_POI",
+    )
+    end = _naver_direction_segment(
+        float(destination_location.lat),
+        float(destination_location.lon),
+        str(destination_location.address or "목적지"),
+        "PLACE_POI",
+    )
+    mode = _naver_direction_mode(transport)
+    return f"https://map.naver.com/p/directions/{start}/{end}/-/{mode}?c=13.00,0,0,0,dh"
+
+
+def _place_to_location(place: dict[str, Any]) -> HomeLocation:
+    return HomeLocation(
+        address=str(place.get("name") or place.get("address") or "목적지"),
+        lat=float(place.get("lat") or 0.0),
+        lon=float(place.get("lon") or 0.0),
+        nx=0,
+        ny=0,
+    )
+
+
+def _format_place_candidates(candidates: list[dict[str, Any]], limit: int = 3) -> str:
+    labels: list[str] = []
+    for idx, candidate in enumerate(candidates[:limit], start=1):
+        name = str(candidate.get("name") or candidate.get("address") or "후보")
+        address = str(candidate.get("address") or "").strip()
+        if address and address != name:
+            labels.append(f"{idx}번 {name}({address})")
+        else:
+            labels.append(f"{idx}번 {name}")
+    return ", ".join(labels)
+
+
+def _parse_place_choice(text: str, max_count: int) -> int | None:
+    compact = re.sub(r"\s+", "", text or "")
+    mapping = {
+        "첫번째": 0, "첫째": 0, "일번": 0, "1번": 0, "하나": 0,
+        "두번째": 1, "둘째": 1, "이번": 1, "2번": 1, "둘": 1,
+        "세번째": 2, "셋째": 2, "삼번": 2, "3번": 2, "셋": 2,
+    }
+    for token, idx in mapping.items():
+        if token in compact and idx < max_count:
+            return idx
+    digit = re.search(r"([1-3])", compact)
+    if digit:
+        idx = int(digit.group(1)) - 1
+        if 0 <= idx < max_count:
+            return idx
+    return None
+
+
+def _make_route_client_action(origin_location: Any, destination_location: Any, transport: str | None) -> dict[str, Any]:
+    return {
+        "type": "open_url",
+        "label": "naver_map_directions",
+        "url": _build_naver_direction_url(origin_location, destination_location, transport),
+        "title": f"{getattr(destination_location, 'address', '목적지')} 길찾기",
+    }
+
+
+def _build_route_client_action(
+    text: str,
+    user_id: str,
+    place_result: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    destination = _extract_route_destination(text)
+    if not destination:
+        return None
+    origin_location = _resolve_route_origin_location(text)
+    if not origin_location or not origin_location.lat or not origin_location.lon:
+        return None
+    if place_result is None:
+        place_result = resolve_place(destination, user_id=user_id, origin=origin_location)
+    if place_result.get("status") != "resolved" or not place_result.get("selected"):
+        return None
+    destination_location = _place_to_location(place_result["selected"])
+    transport = parse_transport_hint(text) or "driving"
+    return _make_route_client_action(origin_location, destination_location, transport)
+
+
+def _handle_pending_place_resolution(text: str, user_id: str, session_id: str | None) -> tuple[str, bool, dict[str, Any] | None] | None:
+    session_key = session_id or user_id
+    pending = _pending_place_resolution.get(session_key)
+    if not pending:
+        return None
+
+    candidates = pending.get("candidates") or []
+    choice_idx = _parse_place_choice(text, len(candidates))
+    if choice_idx is None:
+        for idx, candidate in enumerate(candidates):
+            name = str(candidate.get("name") or "")
+            if name and name in text:
+                choice_idx = idx
+                break
+    if choice_idx is None:
+        return None
+
+    selected = candidates[choice_idx]
+    destination_location = _place_to_location(selected)
+    origin_location = pending.get("origin_location")
+    transport = str(pending.get("transport") or "driving")
+    query = str(pending.get("query") or selected.get("name") or "")
+    remember_place(
+        user_id,
+        query,
+        ResolvedPlace(
+            name=str(selected.get("name") or ""),
+            address=str(selected.get("address") or ""),
+            lat=float(selected.get("lat") or 0.0),
+            lon=float(selected.get("lon") or 0.0),
+            category=str(selected.get("category") or ""),
+        ),
+    )
+    _pending_place_resolution.pop(session_key, None)
+    action = _make_route_client_action(origin_location, destination_location, transport)
+    return f"{destination_location.address}로 확정해서 길찾기를 화면에 열어둘게요.", False, action
+
+
+def _handle_route_time_query(text: str, user_id: str, session_id: str | None = None) -> tuple[str, bool, dict[str, Any] | None]:
+    destination = _extract_route_destination(text)
+    if not destination:
+        return "목적지를 잘 못 알아들었어요. '우리 집에서 강남역까지 몇 분 걸려?'처럼 말해 주세요.", False, None
+
+    origin_location = _resolve_route_origin_location(text)
+    origin_text = _extract_route_origin(text)
+    origin = str(getattr(origin_location, "address", "") or get_current_home_address())
+    if not origin_location or not origin_location.lat or not origin_location.lon:
+        if not origin_text or re.search(r"^(우리\s*집|집|현재\s*위치|여기)$", origin_text):
+            return "집 주소가 아직 없어요. 먼저 '우리 집은 부천시 상동이야'처럼 한 번만 알려 주세요.", False, None
+        return f"'{origin_text}' 출발지를 지도에서 못 찾았어요. 역 이름이나 정확한 장소명으로 다시 말해 주세요.", False, None
+
+    place_result = resolve_place(destination, user_id=user_id, origin=origin_location)
+    if place_result.get("status") == "not_found":
+        return f"'{destination}' 위치를 지도에서 못 찾았어요. 상호명이나 지역명을 조금 더 붙여서 다시 말해 주세요.", False, None
+    if place_result.get("status") == "needs_confirmation":
+        candidates = place_result.get("candidates") or []
+        session_key = session_id or user_id
+        _pending_place_resolution[session_key] = {
+            "query": destination,
+            "origin_location": origin_location,
+            "transport": parse_transport_hint(text) or "driving",
+            "candidates": candidates,
+        }
+        return f"목적지가 조금 애매해요. {_format_place_candidates(candidates)} 중 어디예요?", False, None
+
+    destination_location = _place_to_location(place_result["selected"])
+
+    route_times = get_route_times(origin=origin, destination=destination, user_text=text)
+    selected = route_times.get("selected") or parse_transport_hint(text) or "driving"
+    transport_name = {"walking": "도보", "driving": "차", "transit": "대중교통"}.get(str(selected), "차")
+    minutes = int(route_times.get(str(selected)) or route_times.get("driving") or 30)
+    origin_label = str(getattr(origin_location, "address", "") or origin or "출발지")
+    action = _make_route_client_action(origin_location, destination_location, str(selected))
+    return f"{origin_label}에서 {destination_location.address}까지 {transport_name} 길찾기를 화면에 열어둘게요. 시간은 네이버 지도 화면에서 바로 확인하면 돼요.", False, action
 
 
 def _clean_home_address(raw: str) -> str:
@@ -532,6 +1552,728 @@ def _handle_day_plan(text: str, user_id: str) -> tuple[str, bool]:
     return plan_from_text(client, text, base_date=base_date), True
 
 
+def _add_event_with_prealarm(
+    user_id: str,
+    title: str,
+    start_dt: datetime,
+    duration_minutes: int = 60,
+    location: str | None = None,
+) -> str:
+    """일정 추가 + 사전 알람 자동 생성. 응답 문장을 반환."""
+    end_dt = start_dt + timedelta(minutes=duration_minutes)
+    event_id = add_event(
+        user_id=user_id,
+        title=title,
+        start_at=start_dt.isoformat(timespec="seconds"),
+        end_at=end_dt.isoformat(timespec="seconds"),
+        location=location,
+        is_all_day=0,
+    )
+
+    time_str = _format_alarm_datetime(start_dt)
+    answer = f"'{title}' 일정을 {time_str}에 추가했어요."
+
+    # 사전 알람 자동 생성: 약속 N분 전에 미리 알려주는 비서 동작
+    lead_min = int(os.getenv("EVENT_PRE_ALARM_MINUTES", "30"))
+    if lead_min > 0:
+        pre_dt = start_dt - timedelta(minutes=lead_min)
+        if pre_dt > now_local() + timedelta(minutes=1):
+            try:
+                add_alarm(
+                    user_id=user_id,
+                    trigger_at=pre_dt.isoformat(timespec="seconds"),
+                    title=f"곧 일정: {title}",
+                    alarm_type="event_reminder",
+                    event_id=event_id,
+                )
+                answer += f" {lead_min}분 전에 미리 알려드릴게요."
+            except Exception:
+                pass
+
+    return answer
+
+
+def _handle_nlp_event_add(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    title = result.title or "새 일정"
+    if not result.datetime_:
+        _ctx_set(_session_pending, user_id, user_id, {
+            "kind": "event_add", "title": title,
+            "duration": result.duration_minutes or 60, "location": result.location,
+        })
+        return f"'{title}' 일정을 언제로 넣을까요? 날짜나 시간을 말씀해 주시면 바로 넣을게요.", False
+
+    answer = _add_event_with_prealarm(
+        user_id=user_id,
+        title=title,
+        start_dt=result.datetime_,
+        duration_minutes=result.duration_minutes or 60,
+        location=result.location,
+    )
+    return answer, True
+
+
+def _handle_nlp_task_add(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    title = result.title or "새 할일"
+    due_at = result.datetime_.isoformat(timespec="seconds") if result.datetime_ else None
+    add_task(user_id=user_id, title=title, due_at=due_at)
+
+    if due_at and result.datetime_:
+        due_str = _format_alarm_datetime(result.datetime_)
+        return f"'{title}' 할일을 추가했어요. 기한: {due_str}", True
+    return f"'{title}' 할일을 추가했어요.", True
+
+
+def _handle_nlp_reminder_set(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    if not result.datetime_:
+        _ctx_set(_session_pending, user_id, user_id, {
+            "kind": "reminder_set", "title": result.title or "알림",
+        })
+        return "언제 알려드릴까요? 시간만 말씀하시면 돼요.", False
+    title = result.title or "알림"
+    add_alarm(
+        user_id=user_id,
+        trigger_at=result.datetime_.isoformat(timespec="seconds"),
+        title=title,
+        alarm_type="reminder",
+    )
+    time_str = _format_alarm_datetime(result.datetime_)
+    return f"{time_str}에 알려드릴게요.", True
+
+
+def _handle_nlp_event_query(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    now = now_local()
+
+    date_range = parse_date_range(result.raw_text)
+    if date_range:
+        start_d, end_d = date_range
+        start = f"{start_d}T00:00:00"
+        end = f"{end_d}T23:59:59"
+        events = list_events(user_id=user_id, start_date=start, end_date=end)
+        label = f"{start_d.month}월 {start_d.day}일~{end_d.month}월 {end_d.day}일"
+        if not events:
+            return f"{label} 일정이 없어요.", False
+        lines = []
+        for ev in events[:10]:
+            t = _safe_parse_iso(ev.get("start_at"))
+            date_str = _format_short_date(t) if t else ""
+            time_str = _format_korean_time(t) if t and not ev.get("is_all_day") else ""
+            prefix = f"{date_str} {time_str}".strip()
+            lines.append(f"• {prefix} {ev.get('title', '')}".strip())
+        return f"{label} 일정:\n" + "\n".join(lines), False
+
+    target_date = result.datetime_.date() if result.datetime_ else now.date()
+    start = f"{target_date}T00:00:00"
+    end = f"{target_date}T23:59:59"
+    events = list_events(user_id=user_id, start_date=start, end_date=end)
+
+    date_label = "오늘" if target_date == now.date() else f"{target_date.month}월 {target_date.day}일"
+    if not events:
+        return f"{date_label}은 일정이 없어요.", False
+
+    lines = []
+    for ev in events[:5]:
+        t = _safe_parse_iso(ev.get("start_at"))
+        time_str = _format_korean_time(t) + " " if t and not ev.get("is_all_day") else ""
+        lines.append(f"• {time_str}{ev.get('title', '')}")
+    return f"{date_label} 일정:\n" + "\n".join(lines), False
+
+
+def _routine_done_message(done: dict[str, Any]) -> str:
+    streak = int(done.get("streak") or 0)
+    msg = f"'{done['title']}' 루틴 완료! ✅"
+    if streak >= 2:
+        msg += f" {streak}일 연속이에요. 이 흐름 지켜봐요!"
+    return msg
+
+
+def _handle_nlp_task_done(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    title_hint = result.title
+
+    # "운동 했어"가 등록된 루틴이면 할일보다 루틴 완료를 우선 처리
+    if title_hint:
+        try:
+            from aria_core.db.routines import mark_done_by_title
+            done = mark_done_by_title(user_id, title_hint)
+            if done:
+                return _routine_done_message(done), True
+        except Exception:
+            pass
+
+    tasks = list_tasks(user_id=user_id, include_completed=False)
+    if not tasks:
+        return "완료할 할일이 없어요.", False
+
+    if title_hint:
+        matches = _title_matches(tasks, title_hint)
+        if not matches:
+            return f"'{title_hint}'와 맞는 할일을 찾지 못했어요. 남은 할일은:\n{_choice_lines(tasks, _format_task_choice)}", False
+        if len(matches) > 1:
+            return "비슷한 할일이 여러 개예요. 어떤 걸 완료할까요?\n" + _choice_lines(matches, _format_task_choice), False
+        matched = matches[0]
+    elif len(tasks) == 1:
+        matched = tasks[0]
+    else:
+        return "어떤 할일을 완료할까요?\n" + _choice_lines(tasks, _format_task_choice), False
+
+    complete_task(matched["id"])
+    return f"'{matched.get('title', '할일')}'을 완료 처리했어요.", True
+
+
+def _handle_nlp_event_delete(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    now = now_local()
+    title_hint = result.title
+    start = now.isoformat(timespec="seconds")
+    end = (now + timedelta(days=14)).isoformat(timespec="seconds")
+    events = list_events(user_id=user_id, start_date=start, end_date=end)
+    if not events:
+        return "취소할 일정이 없어요.", False
+
+    matches = events
+    if title_hint:
+        matches = _title_matches(matches, title_hint)
+    if result.datetime_:
+        target_date = result.datetime_.date()
+        matches = [
+            ev for ev in matches
+            if (ev_dt := _safe_parse_iso(ev.get("start_at"))) and ev_dt.date() == target_date
+        ]
+
+    if not title_hint and not result.datetime_:
+        return "어떤 일정을 취소할지 더 구체적으로 말씀해 주세요.", False
+    if not matches:
+        return "조건에 맞는 일정을 찾지 못했어요.", False
+    if len(matches) > 1:
+        return "비슷한 일정이 여러 개예요. 어떤 걸 취소할까요?\n" + _choice_lines(matches, _format_event_choice), False
+
+    matched = matches[0]
+    delete_event(matched["id"])
+    return f"'{matched.get('title', '일정')}'을 취소했어요.", True
+
+
+def _handle_nlp_task_delete(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    title_hint = result.title
+    tasks = list_tasks(user_id=user_id, include_completed=False)
+    if not tasks:
+        return "삭제할 할일이 없어요.", False
+
+    if title_hint:
+        matches = _title_matches(tasks, title_hint)
+        if not matches:
+            return f"'{title_hint}'와 맞는 할일을 찾지 못했어요.", False
+        if len(matches) > 1:
+            return "비슷한 할일이 여러 개예요. 어떤 걸 삭제할까요?\n" + _choice_lines(matches, _format_task_choice), False
+        matched = matches[0]
+    elif len(tasks) == 1:
+        matched = tasks[0]
+    else:
+        return "어떤 할일을 삭제할까요?\n" + _choice_lines(tasks, _format_task_choice), False
+
+    delete_task(matched["id"])
+    return f"'{matched.get('title', '할일')}'을 삭제했어요.", True
+
+
+def _handle_nlp_task_query(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    tasks = list_tasks(user_id=user_id, include_completed=False)
+    if not tasks:
+        return "남은 할일이 없어요. 다 했네요!", False
+    lines = [f"• {t.get('title', '')}" for t in tasks[:10]]
+    return f"할일 {len(tasks)}개:\n" + "\n".join(lines), False
+
+
+def _handle_nlp_event_update(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    title_hint = result.title
+    now = now_local()
+    start = now.isoformat(timespec="seconds")
+    end = (now + timedelta(days=14)).isoformat(timespec="seconds")
+    events = list_events(user_id=user_id, start_date=start, end_date=end)
+    if not events:
+        return "수정할 일정이 없어요.", False
+
+    if not result.datetime_:
+        return "몇 시로 바꿀지 말씀해 주세요.", False
+
+    if not title_hint:
+        return "어떤 일정을 바꿀지 일정 이름도 같이 말씀해 주세요.", False
+
+    matches = _title_matches(events, title_hint)
+    if not matches:
+        return f"'{title_hint}'와 맞는 일정을 찾지 못했어요.", False
+    if len(matches) > 1:
+        return "비슷한 일정이 여러 개예요. 어떤 걸 바꿀까요?\n" + _choice_lines(matches, _format_event_choice), False
+
+    matched = matches[0]
+    new_start = result.datetime_
+    duration = result.duration_minutes or 60
+    new_end = new_start + timedelta(minutes=duration)
+
+    update_event(
+        matched["id"],
+        start_at=new_start.isoformat(timespec="seconds"),
+        end_at=new_end.isoformat(timespec="seconds"),
+    )
+    time_str = _format_alarm_datetime(new_start)
+    return f"'{matched.get('title', '일정')}'을 {time_str}으로 변경했어요.", True
+
+
+def _handle_memory_query(_: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from aria_core.db.user_memory import fetch_memories, format_for_user
+        memories = fetch_memories(user_id, limit=30)
+        return format_for_user(memories), False
+    except Exception:
+        return "기억 정보를 불러오지 못했어요.", False
+
+
+def _handle_memory_forget(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from aria_core.db.user_memory import forget_all, fetch_memories
+        count = forget_all(user_id)
+        if count:
+            return f"기억하고 있던 것들 {count}개를 모두 지웠어요.", True
+        return "지울 기억이 없어요.", False
+    except Exception:
+        return "기억 삭제 중 오류가 생겼어요.", False
+
+
+def _handle_nlp_memo_save(result: ParseResult, user_id: str) -> tuple[str, bool]:
+    title = result.title or result.raw_text
+    add_task(user_id=user_id, title=f"[메모] {title}")
+    return f"'{title}' 메모를 저장했어요.", True
+
+
+def _handle_nlp_context_save(
+    result: ParseResult,
+    user_id: str,
+    session_id: str | None,
+    history: list[dict[str, Any]] | None,
+) -> tuple[str, bool]:
+    """
+    "그거 메모해줘" — 직전 GPT 답변의 저장 가능 항목을 DB에 저장한다.
+    세션 saveable이 있으면 그걸 쓰고, 없으면 history 마지막 assistant 메시지에서 추출.
+    """
+    session_key = session_id or user_id
+    saveable = _ctx_get(_session_saveable, session_key, user_id)
+
+    if not saveable and history:
+        for msg in reversed(history):
+            if msg.get("role") == "assistant":
+                content = str(msg.get("content") or "")
+                # 줄 단위로 분리해서 목록처럼 보이는 부분 추출
+                lines = [
+                    ln.strip().lstrip("•-·・1234567890.） ) ").strip()
+                    for ln in content.splitlines()
+                    if ln.strip() and len(ln.strip()) >= 2
+                ]
+                meaningful = [ln for ln in lines if not ln.startswith("_(") and len(ln) >= 2]
+                if meaningful:
+                    saveable = {"title": "메모", "items": meaningful[:10]}
+                break
+
+    if not saveable:
+        return "저장할 내용을 찾지 못했어요. 뭘 저장할까요?", False
+
+    title = saveable.get("title", "메모")
+    items: list[str] = saveable.get("items", [])
+
+    if len(items) == 1:
+        add_task(user_id=user_id, title=f"[메모] {items[0]}")
+        saved_desc = items[0]
+    elif items:
+        for item in items:
+            add_task(user_id=user_id, title=f"[{title}] {item}")
+        saved_desc = f"{title} {len(items)}개 항목"
+    else:
+        add_task(user_id=user_id, title=f"[메모] {title}")
+        saved_desc = title
+
+    # 세션 클리어
+    _session_saveable.pop(session_key, None)
+    return f"'{saved_desc}' 메모해뒀어요!", True
+
+
+def _dispatch_nlp_intent(
+    result: ParseResult,
+    user_id: str,
+    session_id: str | None = None,
+    history: list[dict[str, Any]] | None = None,
+) -> tuple[str, bool]:
+    intent = result.intent
+    if intent == NlpIntent.EVENT_ADD:
+        return _handle_nlp_event_add(result, user_id)
+    if intent == NlpIntent.EVENT_DELETE:
+        return _handle_nlp_event_delete(result, user_id)
+    if intent == NlpIntent.EVENT_QUERY:
+        return _handle_nlp_event_query(result, user_id)
+    if intent == NlpIntent.EVENT_UPDATE:
+        return _handle_nlp_event_update(result, user_id)
+    if intent == NlpIntent.TASK_ADD:
+        return _handle_nlp_task_add(result, user_id)
+    if intent == NlpIntent.TASK_DONE:
+        return _handle_nlp_task_done(result, user_id)
+    if intent == NlpIntent.TASK_DELETE:
+        return _handle_nlp_task_delete(result, user_id)
+    if intent == NlpIntent.TASK_QUERY:
+        return _handle_nlp_task_query(result, user_id)
+    if intent == NlpIntent.REMINDER_SET:
+        return _handle_nlp_reminder_set(result, user_id)
+    if intent == NlpIntent.MEMO_SAVE:
+        return _handle_nlp_memo_save(result, user_id)
+    if intent == NlpIntent.CONTEXT_SAVE:
+        return _handle_nlp_context_save(result, user_id, session_id, history)
+    return "", False
+
+
+def _handle_music_play(text: str, user_id: str) -> tuple[str, bool]:
+    query = re.sub(
+        r"(틀어줘|틀어|재생해줘|재생해|켜줘|켜|플레이해줘|노래\s*틀어|음악\s*틀어)",
+        "", text,
+    ).strip(" ,.?")
+    query = re.sub(r"\s+", " ", query).strip()
+    if not query:
+        return "어떤 노래를 틀까요?", False
+    try:
+        from aria_core.integrations.music import play
+        ok, msg = play(query)
+        return msg, ok
+    except Exception as e:
+        return f"음악 재생 중 오류가 생겼어요: {e}", False
+
+
+def _handle_music_pause(_: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from aria_core.integrations.music import pause
+        _, msg = pause()
+        return msg, False
+    except Exception:
+        return "일시정지 중 오류가 생겼어요.", False
+
+
+def _handle_music_resume(_: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from aria_core.integrations.music import resume
+        _, msg = resume()
+        return msg, False
+    except Exception:
+        return "재생 재개 중 오류가 생겼어요.", False
+
+
+def _handle_music_stop(_: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from aria_core.integrations.music import stop
+        _, msg = stop()
+        return msg, False
+    except Exception:
+        return "음악 종료 중 오류가 생겼어요.", False
+
+
+def _handle_volume(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from aria_core.integrations.music import volume_up, volume_down, volume as set_volume
+        if "올려" in text or "높여" in text or "크게" in text:
+            m = re.search(r"(\d+)", text)
+            step = int(m.group(1)) if m else 10
+            _, msg = volume_up(step)
+        elif "내려" in text or "낮춰" in text or "작게" in text:
+            m = re.search(r"(\d+)", text)
+            step = int(m.group(1)) if m else 10
+            _, msg = volume_down(step)
+        else:
+            m = re.search(r"(\d+)", text)
+            level = int(m.group(1)) if m else 50
+            _, msg = set_volume(level)
+        return msg, False
+    except Exception:
+        return "볼륨 조절 중 오류가 생겼어요.", False
+
+
+def _extract_routine_time(text: str) -> str | None:
+    """루틴 명령에서 'HH:MM' 형식 시간 추출."""
+    from .nlp.date_parser import parse_datetime
+    dt = parse_datetime(text, now=now_local())
+    if dt:
+        return dt.strftime("%H:%M")
+    return None
+
+
+def _extract_routine_title(text: str) -> str:
+    """루틴 명령에서 활동 제목 추출."""
+    result = text
+    for pattern in [
+        r"\d{1,2}\s*시\s*(\d{1,2}\s*분)?",
+        r"오전|오후|아침|저녁|점심|새벽|밤",
+        r"매일|평일|주말|루틴|일정",
+        r"추가해줘|넣어줘|등록해줘|기억해줘|저장해줘|설정해줘|알려줘|보여줘|보여|알려|확인|지워줘|삭제해줘",
+        r"에\s*$|을\s*$|를\s*$",
+    ]:
+        result = re.sub(pattern, " ", result)
+    result = re.sub(r"\s+", " ", result).strip(" ,.?")
+    return result or "루틴"
+
+
+def _handle_routine_add(text: str, user_id: str) -> tuple[str, bool]:
+    time_str = _extract_routine_time(text)
+
+    days = "all"
+    if "평일" in text:
+        days = "0,1,2,3,4"
+    elif "주말" in text:
+        days = "5,6"
+
+    if not time_str:
+        _ctx_set(_session_pending, user_id, user_id, {
+            "kind": "routine_add", "title": _extract_routine_title(text), "days": days,
+        })
+        return "몇 시 루틴으로 넣을까요? 시간만 말씀하시면 바로 등록할게요.", False
+
+    title = _extract_routine_title(text)
+
+    try:
+        from aria_core.db.routines import add_routine
+        add_routine(user_id=user_id, title=title, scheduled_time=time_str, days_of_week=days)
+    except Exception as e:
+        return f"루틴 저장 중 오류가 생겼어요: {e}", False
+
+    days_label = {"all": "매일", "0,1,2,3,4": "평일마다", "5,6": "주말마다"}.get(days, "매일")
+    return f"'{title}' 루틴을 {days_label} {time_str}에 추가했어요. 그 시간이 되면 제가 먼저 알려드릴게요! 💪", True
+
+
+def _handle_routine_query(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from aria_core.db.routines import get_status, list_routines
+        routines = list_routines(user_id)
+    except Exception:
+        return "루틴 목록을 불러오지 못했어요.", False
+
+    if not routines:
+        return "아직 등록된 루틴이 없어요. '매일 9시에 운동 루틴 넣어줘'처럼 말하면 추가할게요.", False
+
+    # 오늘 완료 현황 + 스트릭 포함
+    try:
+        status = {s["id"]: s for s in get_status(user_id)}
+    except Exception:
+        status = {}
+
+    days_label = {"all": "매일", "0,1,2,3,4": "평일", "5,6": "주말"}
+    lines = []
+    done_count = 0
+    for r in routines:
+        d = days_label.get(r.get("days_of_week", "all"), "매일")
+        s = status.get(r["id"])
+        if s:
+            mark = "✅" if s["done"] else "⬜"
+            if s["done"]:
+                done_count += 1
+            streak = f" · {s['streak']}일 연속" if s["streak"] >= 2 else ""
+            lines.append(f"{mark} {r['scheduled_time']} {r['title']} ({d}){streak}")
+        else:
+            lines.append(f"— {r['scheduled_time']} {r['title']} ({d}, 오늘은 쉬는 날)")
+    header = f"등록된 루틴 {len(routines)}개"
+    if status:
+        header += f", 오늘 {done_count}/{len(status)} 완료"
+    return header + ":\n" + "\n".join(lines), False
+
+
+def _handle_routine_done(text: str, user_id: str) -> tuple[str, bool]:
+    """'운동 루틴 했어' — 명시적으로 루틴 완료 처리."""
+    title = _extract_routine_title(re.sub(r"했어(요)?|완료(했어)?|끝냈어|성공", " ", text))
+    try:
+        from aria_core.db.routines import mark_done_by_title
+        done = mark_done_by_title(user_id, title)
+    except Exception:
+        return "루틴 완료 처리 중 오류가 생겼어요.", False
+    if not done:
+        return f"'{title}'와 맞는 루틴을 못 찾았어요. '루틴 보여줘'로 확인해봐요.", False
+    return _routine_done_message(done), True
+
+
+def _handle_routine_delete(text: str, user_id: str) -> tuple[str, bool]:
+    title = _extract_routine_title(text)
+    try:
+        from aria_core.db.routines import delete_routine_by_title
+        count = delete_routine_by_title(user_id=user_id, title_hint=title)
+    except Exception:
+        return "루틴 삭제 중 오류가 생겼어요.", False
+
+    if count == 0:
+        return f"'{title}'와 맞는 루틴을 찾지 못했어요. '루틴 보여줘'로 목록 확인해봐요.", False
+    return f"'{title}' 루틴을 삭제했어요.", True
+
+
+_SHOPPING_WORD_RE = re.compile(r"장바구니|장보기\s*목록|쇼핑\s*목록|장볼\s*거|장볼거")
+
+
+def _extract_shopping_items(text: str) -> list[str]:
+    """장바구니 명령에서 품목 추출. '우유랑 계란, 두부' → ['우유','계란','두부']"""
+    result = _SHOPPING_WORD_RE.sub(" ", text)
+    result = re.sub(r"추가해줘|추가해|넣어줘|넣어|담아줘|담아|올려줘|사야\s*해|사야\s*됨|에다가|에다|에도|에는|에", " ", result)
+    result = re.sub(r"\s+", " ", result).strip(" ,.?!")
+    if not result:
+        return []
+    parts = re.split(r",|랑\s|이랑\s|와\s|과\s|하고\s|그리고\s", result + " ")
+    return [p.strip(" ,랑이") for p in parts if p.strip(" ,")]
+
+
+def _handle_shopping_add(text: str, user_id: str) -> tuple[str, bool]:
+    items = _extract_shopping_items(text)
+    if not items:
+        return "장바구니에 뭘 넣을까요?", False
+    try:
+        from aria_core.db.shopping import add_items
+        added = add_items(user_id, items)
+    except Exception as e:
+        return f"장바구니 저장 중 오류: {e}", False
+    if added == 0:
+        return "이미 장바구니에 다 있는 항목이에요.", False
+    return f"장바구니에 {', '.join(items)} 넣어뒀어요. 🛒", True
+
+
+def _handle_shopping_query(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from aria_core.db.shopping import list_items
+        items = list_items(user_id)
+    except Exception:
+        return "장바구니를 불러오지 못했어요.", False
+    if not items:
+        return "장바구니가 비어 있어요. '장바구니에 우유 넣어줘'처럼 말하면 담아둘게요.", False
+    names = ", ".join(str(i["item"]) for i in items)
+    return f"장바구니에 {len(items)}개 있어요: {names}", False
+
+
+def _handle_shopping_remove(text: str, user_id: str) -> tuple[str, bool]:
+    # "장바구니에서 우유 빼줘" / "우유 샀어"
+    hint_text = _SHOPPING_WORD_RE.sub(" ", text)
+    hint_text = re.sub(r"에서|빼줘|빼|삭제해줘|삭제|지워줘|지워|샀어|샀음|샀어요|구매했어|처리해줘", " ", hint_text)
+    hint = re.sub(r"\s+", " ", hint_text).strip(" ,.?!")
+    if not hint:
+        return "장바구니에서 뭘 뺄까요?", False
+    try:
+        from aria_core.db.shopping import remove_item
+        count = remove_item(user_id, hint)
+    except Exception:
+        return "장바구니 수정 중 오류가 생겼어요.", False
+    if count == 0:
+        return f"'{hint}'가 장바구니에 없어요.", False
+    return f"'{hint}' 뺐어요. 잘 샀네요! ✅", True
+
+
+def _handle_shopping_clear(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from aria_core.db.shopping import clear_items
+        count = clear_items(user_id)
+    except Exception:
+        return "장바구니 비우기 중 오류가 생겼어요.", False
+    if count == 0:
+        return "장바구니가 이미 비어 있어요.", False
+    return f"장바구니 {count}개 항목을 비웠어요.", True
+
+
+_PRICE_KEY_MISSING_MSG = (
+    "가격 조회를 하려면 네이버 쇼핑 API 키가 필요해요. "
+    "developers.naver.com에서 무료 발급 후 .env에 NAVER_CLIENT_ID/SECRET을 넣어주세요."
+)
+
+
+def _handle_price_check(text: str, user_id: str) -> tuple[str, bool]:
+    query = re.sub(
+        r"(의|이|가|는|은)?\s*(최저가|가격|얼마)(야|예요|임|지|인지|인가요|인데)?\s*"
+        r"(알려줘|알려주세요|확인해줘|찾아줘|검색해줘|해줘|봐줘|좀)?\s*[?.!]*\s*$",
+        "", text,
+    ).strip()
+    query = re.sub(r"^(그럼|근데|혹시|아|어)\s+", "", query).strip(" ,")
+    if not query:
+        return "어떤 상품 가격을 알아볼까요?", False
+    from aria_core.integrations.price import get_lowest_price, is_configured
+    if not is_configured():
+        return _PRICE_KEY_MISSING_MSG, False
+    result = get_lowest_price(query)
+    if not result:
+        return f"'{query}' 검색 결과를 찾지 못했어요.", False
+    return (
+        f"'{query}' 최저가는 {result['price']:,}원이에요 "
+        f"({result['mall']} · {result['title'][:30]}).",
+        False,
+    )
+
+
+def _handle_shopping_price(text: str, user_id: str) -> tuple[str, bool]:
+    """장바구니 전체 항목 최저가 합산."""
+    try:
+        from aria_core.db.shopping import list_items
+        items = list_items(user_id)
+    except Exception:
+        return "장바구니를 불러오지 못했어요.", False
+    if not items:
+        return "장바구니가 비어 있어요.", False
+    from aria_core.integrations.price import get_lowest_price, is_configured
+    if not is_configured():
+        return _PRICE_KEY_MISSING_MSG, False
+    lines: list[str] = []
+    total = 0
+    for it in items[:8]:
+        r = get_lowest_price(str(it["item"]))
+        if r:
+            lines.append(f"• {it['item']}: {r['price']:,}원 ({r['mall']})")
+            total += r["price"]
+        else:
+            lines.append(f"• {it['item']}: 검색 결과 없음")
+    return f"장바구니 최저가 기준 약 {total:,}원이에요:\n" + "\n".join(lines), False
+
+
+def _handle_tapo_on(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from aria_core.integrations.tapo import get_controller
+        ctrl = get_controller()
+        if not ctrl.is_available:
+            return "Tapo 설정이 없어요. .env에 TAPO_EMAIL, TAPO_PASSWORD, TAPO_DEVICE_IP_기기명을 추가해주세요.", False
+        device_names = [d.name for d in ctrl._devices]
+        matched = next((n for n in device_names if n in text), None)
+        if matched:
+            ok = ctrl.toggle(matched, on=True)
+            return (f"{matched} 켰어요! 💡", True) if ok else (f"{matched} 제어에 실패했어요.", False)
+        ctrl.home_mode()
+        names = ", ".join(device_names) if device_names else "기기"
+        return f"{names} 켰어요! 💡", True
+    except Exception as e:
+        return f"스마트 플러그 제어 중 오류: {e}", False
+
+
+def _handle_tapo_off(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from aria_core.integrations.tapo import get_controller
+        ctrl = get_controller()
+        if not ctrl.is_available:
+            return "Tapo 설정이 없어요. .env에 TAPO_EMAIL, TAPO_PASSWORD, TAPO_DEVICE_IP_기기명을 추가해주세요.", False
+        device_names = [d.name for d in ctrl._devices]
+        matched = next((n for n in device_names if n in text), None)
+        if matched:
+            ok = ctrl.toggle(matched, on=False)
+            return (f"{matched} 껐어요.", True) if ok else (f"{matched} 제어에 실패했어요.", False)
+        ctrl.away_mode()
+        names = ", ".join(device_names) if device_names else "기기"
+        return f"{names} 껐어요.", True
+    except Exception as e:
+        return f"스마트 플러그 제어 중 오류: {e}", False
+
+
+def _handle_tapo_status(text: str, user_id: str) -> tuple[str, bool]:
+    try:
+        from aria_core.integrations.tapo import get_controller
+        ctrl = get_controller()
+        if not ctrl.is_available:
+            return "Tapo 설정이 없어요. .env에 TAPO_EMAIL, TAPO_PASSWORD, TAPO_DEVICE_IP_기기명을 추가해주세요.", False
+        statuses = ctrl.get_status()
+        if not statuses:
+            return "등록된 기기가 없어요. .env에 TAPO_DEVICE_IP_기기명을 추가해주세요.", False
+        lines = []
+        for s in statuses:
+            state = "켜짐 💡" if s.get("on") else "꺼짐"
+            err = s.get("error")
+            lines.append(f"• {s['name']}: {state}" + (f" (오류: {err})" if err else ""))
+        return "스마트 플러그 상태:\n" + "\n".join(lines), False
+    except Exception as e:
+        return f"상태 조회 중 오류: {e}", False
+
+
 def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] | None]:
     diagnostics_keywords = (
         "서버 진단",
@@ -547,6 +2289,28 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         return "server_diagnostics", _handle_server_diagnostics(text, user_id)
 
     rules: list[tuple[str, str, Any, tuple[str, ...]]] = [
+        # ── 가격/장바구니 — "넣어줘"/"알려줘"가 일정/할일로 새지 않게 최상단
+        ("shopping_price",  r"(장바구니|장보기\s*목록|쇼핑\s*목록).*(최저가|가격|얼마)", _handle_shopping_price, ()),
+        ("price_check",     r".+(최저가|얼마야|얼마예요|얼마임)\s*[?.!]*$|.+(최저가|가격)\s*(알려줘|찾아줘|검색해줘|확인해줘)", _handle_price_check, ("날씨", "기온", "온도", "시간", "몇 시")),
+        ("shopping_clear",  r"(장바구니|장보기\s*목록|쇼핑\s*목록).*(비워|초기화|다\s*지워|전부\s*지워)", _handle_shopping_clear, ()),
+        ("shopping_remove", r"(장바구니|장보기\s*목록|쇼핑\s*목록)에서\s*.+(빼|삭제|지워)|(장바구니|장보기\s*목록).*샀어", _handle_shopping_remove, ()),
+        ("shopping_query",  r"(장바구니|장보기\s*목록|쇼핑\s*목록|장볼\s*거).*(뭐|보여|알려|확인|있어|몇\s*개)", _handle_shopping_query, ()),
+        ("shopping_add",    r"(장바구니|장보기\s*목록|쇼핑\s*목록)(에|에다)?\s*.+(추가|넣어|담아|올려)|.+(장바구니|장보기\s*목록)(에|에다)?\s*(추가|넣어|담아)", _handle_shopping_add, ()),
+        # ── Tapo가 music보다 먼저 — "불 켜줘"/"에어컨 틀어줘"가 음악으로 새지 않게.
+        #    기기명+동사 인접 매칭이라 "불장난 틀어줘" 같은 곡명은 여기 안 걸림.
+        ("tapo_on",     r"(불|조명|전등|무드등|전기|스마트플러그|플러그|전자기기|전자제품|거실|모니터|선풍기|에어컨|전기장판|히터|공기청정기|가습기)\s*(?:을|를|도|은|는)?\s*(켜|틀어|on)|스마트\s*(홈|기기|플러그).*(켜줘|켜|on)", _handle_tapo_on, ()),
+        ("tapo_off",    r"(불|조명|전등|무드등|전기|스마트플러그|플러그|전자기기|전자제품|거실|모니터|선풍기|에어컨|전기장판|히터|공기청정기|가습기)\s*(?:을|를|도|은|는)?\s*(꺼|off)|스마트\s*(홈|기기|플러그).*(꺼줘|꺼|off)|전자기기\s*다\s*꺼", _handle_tapo_off, ()),
+        ("tapo_status", r"(스마트|플러그|스마트홈|타포).*(상태|확인|목록|어때)|기기\s*(상태|확인|어때|뭐가)", _handle_tapo_status, ()),
+        # 켜줘는 기기 제어 단어라 music 종결 그룹에서 제외 — "노래 켜"는 아래 대안으로 커버
+        ("music_play",   r".+(틀어줘|틀어|재생해줘|플레이해줘)$|노래\s*(틀어|켜|재생)|음악\s*(틀어|켜|재생)", _handle_music_play, ()),
+        ("music_pause",  r"(음악|노래).*(멈춰|일시정지|pause)|멈춰줘$|잠깐\s*멈춰", _handle_music_pause, ()),
+        ("music_resume", r"(음악|노래).*(다시|계속|resume)|다시\s*(틀어|재생)", _handle_music_resume, ()),
+        ("music_stop",   r"(음악|노래).*(꺼|종료|stop|그만)|음악\s*꺼줘", _handle_music_stop, ()),
+        ("volume",       r"볼륨.*(올려|내려|높여|낮춰|크게|작게|\d+)|소리.*(올려|내려|키워|줄여|크게|작게)", _handle_volume, ()),
+        ("routine_add",    r"(매일|평일|주말)?.*(루틴|습관).*(추가|넣어|등록|기억|저장)|.*(시|시간).*루틴.*(넣어|추가|등록)", _handle_routine_add, ()),
+        ("routine_done",   r"루틴\s*(했어|완료|끝냈어|성공)|(했어|완료했어)\s*루틴", _handle_routine_done, ()),
+        ("routine_query",  r"루틴.*(뭐|목록|보여|알려|확인|있어|현황|어때)|내\s*루틴|등록된\s*루틴", _handle_routine_query, ()),
+        ("routine_delete", r"루틴.*(지워|삭제|없애|빼줘)|.*(루틴)\s*(취소|삭제|지워)", _handle_routine_delete, ()),
         ("server_runtime_status", r"(서버|시스템|런타임).*(상태|헬스|health)|알람\s*워커.*상태|watchdog.*상태", _handle_server_runtime_status, ()),
         ("server_diagnostics", r"서버\s*진단|시스템\s*진단|서버\s*점검|시스템\s*점검|맥\s*미니\s*진단|맥\s*미니\s*점검|전체\s*상태|종합\s*진단", _handle_server_diagnostics, ()), 
         ("backup_now", r"(지금|수동|바로)?\s*백업.*(해줘|실행|만들|저장)|백업\s*(돌려|해)", _handle_backup_now, ()),
@@ -558,6 +2322,8 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         ("leave_home_checklist", r"(외출|나갈|집\s*나가|출근|학교\s*가).*(준비|체크|점검|확인|브리핑|정리)|외출\s*준비|출발\s*브리핑", _handle_leave_briefing, ()),
         ("sleep_briefing", r"(취침|자기\s*전|잘\s*시간|잠들기\s*전).*(브리핑|정리|체크)|내일.*(언제\s*자|몇\s*시.*자면)", _handle_sleep_briefing, ()),
         ("replan_day", r"(일정|할일|할\s*일|오늘).*(다시\s*짜|재조정|재정리|재배치)|겹치는\s*일정.*(정리|조정)|밀린\s*할\s*일.*(정리|배치)", _handle_replan, ()),
+        ("memory_query", r"(나에\s*대해|내\s*정보|나\s*기억|기억.*뭐\s*있|뭐.*기억하|기억하고\s*있는|내\s*취향|내\s*습관)", _handle_memory_query, ()),
+        ("memory_forget", r"(기억.*다\s*지워|기억.*초기화|기억.*삭제|다\s*잊어줘|잊어줘)", _handle_memory_forget, ()),
         ("now_time", r"(지금|현재).*(몇시|시간)|몇시야|몇 시야", _handle_now_time, ()),
         ("weather_query", r"(오늘|지금|내일|모레).*(날씨|기온)|날씨(가|는|좀|어때|어떄| 어떠냐| 알려줘)|기온이", _handle_weather_query, ("우리집 위치",)),
         ("transport_selection", r"(차로|도보로|대중교통으로|지하철|버스).*(갈게|갈래|가|갈|타고)", _handle_transport_selection, ()),
@@ -582,14 +2348,78 @@ def respond_to_user_text(
     user_id: str = "default",
     history: list[dict[str, Any]] | None = None,
     session_id: str | None = None,
+    _no_split: bool = False,
+    _skip_general_chat: bool = False,
 ) -> dict[str, Any]:
-    text = (user_text or "").strip()
+    text = correct_stt_text((user_text or "").strip())
     if not text:
         return {
             "handled": False,
             "checked_at": now_iso(),
             "reason": "empty_text",
         }
+
+    session_key = session_id or user_id
+
+    # ── 대명사 해소 ("그거 취소해줘" → "<마지막 엔티티> 취소해줘") ──────────
+    text = _resolve_pronouns(text, session_key, user_id)
+
+    # ── 슬롯 되묻기: 직전 턴에서 "몇 시에요?"라고 물었으면 이번 답으로 완성 ──
+    pending = _ctx_get(_session_pending, session_key, user_id)
+    if pending:
+        _ctx_pop(_session_pending, session_key, user_id)
+        resolved = _try_resolve_pending(pending, text, user_id)
+        if resolved is not None:
+            answer, mutated = resolved
+            _save_turn_safe(text, answer, user_id)
+            payload = {
+                "handled": True,
+                "intent": f"pending_{pending.get('kind')}",
+                "answer": answer,
+                "mutated": mutated,
+                "checked_at": now_iso(),
+                "history_used": len(history or []),
+                "session_id": session_id,
+            }
+            if mutated:
+                try:
+                    payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
+                except Exception as exc:
+                    payload["post_sync_error"] = repr(exc)
+            return payload
+        # 시간 표현이 아니면 주제가 바뀐 것 — pending 버리고 정상 처리 계속
+
+    # ── 복합 의도 분리 ("A하고 B해줘" → 순차 처리) ────────────────────────
+    if not _no_split:
+        parts = _split_multi_intents(text)
+        if parts:
+            answers: list[str] = []
+            mutated_any = False
+            for part in parts:
+                part_result = respond_to_user_text(
+                    part,
+                    user_id=user_id,
+                    history=history,
+                    session_id=session_id,
+                    _no_split=True,
+                    _skip_general_chat=_skip_general_chat,
+                )
+                if part_result.get("handled") and part_result.get("answer"):
+                    answers.append(str(part_result["answer"]))
+                    if part_result.get("mutated"):
+                        mutated_any = True
+            if answers:
+                combined = " 그리고 ".join(answers)
+                _save_turn_safe(text, combined, user_id)
+                return {
+                    "handled": True,
+                    "intent": "multi_intent",
+                    "answer": combined,
+                    "mutated": mutated_any,
+                    "checked_at": now_iso(),
+                    "history_used": len(history or []),
+                    "session_id": session_id,
+                }
 
     try:
         if is_day_plan(text):
@@ -608,6 +2438,40 @@ def respond_to_user_text(
                     payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
                 except Exception as exc:
                     payload["post_sync_error"] = repr(exc)
+            _save_turn_safe(text, answer, user_id)
+            return payload
+
+        pending_route = _handle_pending_place_resolution(text, user_id, session_id)
+        if pending_route:
+            answer, mutated, client_action = pending_route
+            payload = {
+                "handled": True,
+                "intent": "route_place_confirmation",
+                "answer": answer,
+                "mutated": mutated,
+                "checked_at": now_iso(),
+                "history_used": len(history or []),
+                "session_id": session_id,
+            }
+            if client_action:
+                payload["client_action"] = client_action
+            _save_turn_safe(text, answer, user_id)
+            return payload
+
+        if _ROUTE_TIME_RE.search(text):
+            answer, mutated, client_action = _handle_route_time_query(text, user_id, session_id=session_id)
+            payload = {
+                "handled": True,
+                "intent": "route_time_query",
+                "answer": answer,
+                "mutated": mutated,
+                "checked_at": now_iso(),
+                "history_used": len(history or []),
+                "session_id": session_id,
+            }
+            if client_action:
+                payload["client_action"] = client_action
+            _save_turn_safe(text, answer, user_id)
             return payload
 
         intent, result = _match_rule(text, user_id)
@@ -627,19 +2491,109 @@ def respond_to_user_text(
                     payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
                 except Exception as exc:
                     payload["post_sync_error"] = repr(exc)
+            _save_turn_safe(text, answer, user_id)
             return payload
 
-        answer = _handle_general_chat(text, user_id=user_id, history=history)
-        if answer:
+        # ── 시맨틱 라우터 — 정규식이 못 잡은 자연어 변형 처리 ────────────────
+        # 규칙 핸들러에 매핑되는 인텐트만 여기서 직접 처리.
+        # NLP 인텐트(event_add 등)는 아래 nlp_parse() 경로에서 처리.
+        _SEMANTIC_HANDLERS: dict[str, Any] = {
+            "today_briefing":       _handle_today_briefing,
+            "leave_home_checklist": _handle_leave_briefing,
+            "sleep_briefing":       _handle_sleep_briefing,
+            "weather_query":        _handle_weather_query,
+            "memory_query":         _handle_memory_query,
+            "memory_forget":        _handle_memory_forget,
+            "now_time":             _handle_now_time,
+            "wake_recommend":       _handle_wake_recommend,
+            "condition_check":      _handle_condition_check,
+            "replan_day":           _handle_replan,
+        }
+        try:
+            from .nlp.semantic_router import get_router
+            sem_intent, sem_score = get_router().route(text)
+            if sem_intent and sem_intent in _SEMANTIC_HANDLERS:
+                answer, mutated = _SEMANTIC_HANDLERS[sem_intent](text, user_id)
+                payload = {
+                    "handled": True,
+                    "intent": f"sem_{sem_intent}",
+                    "sem_score": round(sem_score, 3),
+                    "answer": answer,
+                    "mutated": mutated,
+                    "checked_at": now_iso(),
+                    "history_used": len(history or []),
+                    "session_id": session_id,
+                }
+                if mutated:
+                    try:
+                        payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
+                    except Exception as exc:
+                        payload["post_sync_error"] = repr(exc)
+                _save_turn_safe(text, answer, user_id)
+                return payload
+        except Exception:
+            pass
+
+        nlp_result = nlp_parse(text)
+        query_intents = {NlpIntent.EVENT_QUERY, NlpIntent.TASK_QUERY}
+        if nlp_result.needs_gpt and nlp_result.intent in query_intents and nlp_result.confidence >= 0.25:
+            nlp_result.needs_gpt = False
+        if not nlp_result.needs_gpt:
+            # 엔티티를 세션에 기억 — 다음 대명사 해소에 사용
+            if nlp_result.title:
+                _ctx_set(_session_last_entity, session_key, user_id, nlp_result.title)
+            nlp_answer, nlp_mutated = _dispatch_nlp_intent(
+                nlp_result, user_id, session_id=session_id, history=history
+            )
+            if nlp_answer:
+                payload = {
+                    "handled": True,
+                    "intent": f"nlp_{nlp_result.intent}",
+                    "answer": nlp_answer,
+                    "mutated": nlp_mutated,
+                    "confidence": round(nlp_result.confidence, 3),
+                    "checked_at": now_iso(),
+                    "history_used": len(history or []),
+                    "session_id": session_id,
+                }
+                if nlp_mutated:
+                    try:
+                        payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
+                    except Exception as exc:
+                        payload["post_sync_error"] = repr(exc)
+                _save_turn_safe(text, nlp_answer, user_id)
+                return payload
+
+        if _skip_general_chat:
             return {
+                "handled": False,
+                "checked_at": now_iso(),
+                "reason": "needs_general_chat",
+            }
+
+        answer, chat_mutated = _handle_general_chat(text, user_id=user_id, history=history, session_id=session_id)
+        if answer:
+            try:
+                if nlp_result.intent != NlpIntent.UNKNOWN and nlp_result.confidence > 0.3:
+                    from .nlp.model_trainer import add_sample
+                    add_sample(text, nlp_result.intent)
+            except Exception:
+                pass
+            payload = {
                 "handled": True,
-                "intent": "server_general_chat",
+                "intent": "gpt_tool_router" if chat_mutated else "server_general_chat",
                 "answer": answer,
-                "mutated": False,
+                "mutated": chat_mutated,
                 "checked_at": now_iso(),
                 "history_used": len(history or []),
                 "session_id": session_id,
             }
+            if chat_mutated:
+                try:
+                    payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
+                except Exception as exc:
+                    payload["post_sync_error"] = repr(exc)
+            return payload
 
         return {
             "handled": False,
@@ -655,4 +2609,152 @@ def respond_to_user_text(
         }
 
 
+def stream_assistant_response(
+    user_text: str,
+    *,
+    user_id: str = "default",
+    history: list[dict[str, Any]] | None = None,
+    session_id: str | None = None,
+):
+    """
+    GPT 스트리밍 제너레이터.
+    규칙/NLP로 처리 가능하면 단일 이벤트로 즉시 반환.
+    GPT 경로면 토큰 단위로 SSE 청크를 yield.
+    형식: data: <chunk>\\n\\n  /  data: [DONE]\\n\\n
+    """
+    import json
 
+    text = (user_text or "").strip()
+    if not text:
+        yield "data: [DONE]\n\n"
+        return
+
+    # 규칙·NLP 경로는 기존 respond_to_user_text로 빠르게 처리 후 단일 이벤트로 반환
+    result = respond_to_user_text(
+        text,
+        user_id=user_id,
+        history=history,
+        session_id=session_id,
+        _skip_general_chat=True,
+    )
+    if result.get("handled"):
+        answer = result.get("answer") or ""
+        yield f"data: {json.dumps({'delta': answer, 'done': True, 'intent': result.get('intent')}, ensure_ascii=False)}\n\n"
+        yield "data: [DONE]\n\n"
+        return
+
+    # GPT 경로: QA 캐시 체크
+    try:
+        from aria_core.db.qa_cache import find_cached
+        cached = find_cached(text)
+        if cached:
+            yield f"data: {json.dumps({'delta': cached, 'done': True, 'intent': 'qa_cache'}, ensure_ascii=False)}\n\n"
+            yield "data: [DONE]\n\n"
+            return
+    except Exception:
+        pass
+
+    client, model, is_local = _chat_backend()
+    if client is None:
+        yield f"data: {json.dumps({'error': '서버의 일반 대화 모델이 아직 설정되지 않았어요.', 'done': True}, ensure_ascii=False)}\n\n"
+        yield "data: [DONE]\n\n"
+        return
+
+    # 고정 인격을 첫 메시지로 분리 — 자동 프롬프트 캐싱 적용 (일반 대화와 접두사 공유)
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": _STATIC_PERSONA},
+        {"role": "system", "content": _build_dynamic_context(user_id, text)},
+    ]
+    messages.extend(_trim_history_for_chat(history))
+    messages.append({"role": "user", "content": text})
+
+    collected: list[str] = []
+    visible_buffer = ""
+    inside_hidden_marker = False
+
+    def visible_chunks(raw_chunk: str) -> list[str]:
+        """Strip hidden HTML markers without leaking split marker fragments to SSE clients."""
+        nonlocal visible_buffer, inside_hidden_marker
+        visible_buffer += raw_chunk
+        output: list[str] = []
+
+        while visible_buffer:
+            if inside_hidden_marker:
+                marker_end = visible_buffer.find("-->")
+                if marker_end < 0:
+                    visible_buffer = visible_buffer[-2:]
+                    break
+                visible_buffer = visible_buffer[marker_end + 3:]
+                inside_hidden_marker = False
+                continue
+
+            marker_start = visible_buffer.find("<!--")
+            if marker_start >= 0:
+                if marker_start:
+                    output.append(visible_buffer[:marker_start])
+                visible_buffer = visible_buffer[marker_start + 4:]
+                inside_hidden_marker = True
+                continue
+
+            if len(visible_buffer) <= 3:
+                break
+            output.append(visible_buffer[:-3])
+            visible_buffer = visible_buffer[-3:]
+            break
+
+        return [chunk for chunk in output if chunk]
+    def _open_stream(c: OpenAI, m: str):
+        return c.chat.completions.create(
+            model=m,
+            messages=messages,
+            temperature=0.85,
+            max_tokens=700,
+            presence_penalty=0.15,
+            frequency_penalty=0.10,
+            stream=True,
+        )
+
+    try:
+        try:
+            stream = _open_stream(client, model)
+        except Exception:
+            if not is_local:
+                raise
+            # 로컬 LLM 실패 → OpenAI 폴백
+            client2, model2 = _openai_fallback_backend()
+            if client2 is None:
+                raise
+            stream = _open_stream(client2, model2)
+        for chunk in stream:
+            delta_content = (chunk.choices[0].delta.content or "") if chunk.choices else ""
+            if delta_content:
+                collected.append(delta_content)
+                for visible in visible_chunks(delta_content):
+                    yield f"data: {json.dumps({'delta': visible, 'done': False}, ensure_ascii=False)}\n\n"
+    except Exception as exc:
+        yield f"data: {json.dumps({'error': repr(exc), 'done': True}, ensure_ascii=False)}\n\n"
+        yield "data: [DONE]\n\n"
+        return
+
+    if visible_buffer and not inside_hidden_marker:
+        yield f"data: {json.dumps({'delta': visible_buffer, 'done': False}, ensure_ascii=False)}\n\n"
+    yield f"data: {json.dumps({'delta': '', 'done': True}, ensure_ascii=False)}\n\n"
+    yield "data: [DONE]\n\n"
+
+    # 완성된 답변 후처리 (마커 파싱 + 저장)
+    full_answer = "".join(collected).strip()
+    if full_answer:
+        clean_answer, saveable = _parse_save_marker(full_answer)
+        if saveable:
+            _ctx_set(_session_saveable, session_id or user_id, user_id, saveable)
+        clean_answer = _parse_memory_markers(clean_answer, user_id)
+        try:
+            from aria_core.db.chat_history import save_turn
+            save_turn(text, clean_answer, user_id=user_id)
+        except Exception:
+            pass
+        try:
+            from aria_core.db.qa_cache import save_qa
+            save_qa(text, clean_answer)
+        except Exception:
+            pass

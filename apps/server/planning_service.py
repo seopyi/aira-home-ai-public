@@ -4,15 +4,12 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .agenda_service import build_today_schedule_snapshot
-from .bootstrap import ensure_pc_assistant_on_path
 
-ensure_pc_assistant_on_path()
-
-from condition_score import get_today_score  # noqa: E402
-from db.calendar import add_alarm, list_alarms, list_events  # noqa: E402
-from home_location import get_current_home_address  # noqa: E402
-from route_calculator import calculate_departure_time, get_route_times  # noqa: E402
-from time_utils import now_iso, now_local  # noqa: E402
+from aria_core.insights.condition import get_today_score
+from aria_core.db.calendar import add_alarm, list_alarms, list_events  # noqa: E402
+from aria_core.location import get_current_home_address
+from aria_core.planning.route import calculate_departure_time, get_route_times
+from aria_core.time_utils import now_iso, now_local
 
 
 def _safe_parse_iso(value: str | None) -> datetime | None:
