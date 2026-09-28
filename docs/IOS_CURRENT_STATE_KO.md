@@ -8,7 +8,7 @@
 
 - 앱은 SwiftUI 네이티브 앱이며 iOS 17.0 이상을 대상으로 한다.
 - 앱 진입점은 `AiraHomeAIApp.swift`, 루트 화면은 `ContentView.swift`다.
-- 하단 탭은 `ARIA(홈) / 흐름(월간) / 오늘 / 인사이트 / 설정` 5개다.
+- 하단 탭은 `ARIA / 캘린더 / 타임라인 / 인사이트 / 목표` 5개다.
 - 중앙 FastAPI 서버와 HTTP/SSE로 통신하며 기본 주소는 `http://localhost:8000/`이다.
 - 실제 iPhone에서는 `localhost`가 iPhone 자신을 뜻하므로 설정에서 Mac mini의 같은 Wi-Fi IP를 넣어야 한다.
 - 일정/대화 화면 데이터는 아직 `[String: Any]` 중심이지만 오늘 건강 상태와 진행 중 수면은 typed `Decodable` DTO로 파싱한다.
@@ -47,6 +47,7 @@ AiraHomeAIApp
       ├─ ScheduleView ─ DayViewModel
       ├─ DayView ───── DayViewModel
       ├─ InsightView ─ InsightViewModel
+      ├─ GoalsView ─── GoalsViewModel
       └─ SettingsView
           └─ MemoryView ─ MemoryViewModel
 
@@ -121,7 +122,15 @@ AiraHomeAIApp
 - 인사이트는 서버 계산 결과를 보여주는 클라이언트이며 iOS에서 자체 AI 분석을 하지 않는다.
 - 몸무게·컨디션 입력은 검증 후 저장하고, 취침 시작은 중복 요청에도 안전하게 동작한다.
 
-### 4.5 설정 — `SettingsView.swift`, `AppSettings.swift`
+### 4.5 목표 — `GoalsView.swift`
+
+- 웹·Obsidian·음성·앱이 공유하는 `/api/goals` 목표를 표시한다.
+- 목표 추가, 25/50/75% 진행 기록, 완료, 삭제를 지원한다.
+- 상기는 기본 비활성이며 사용자가 직접 켠 목표만 간격과 시각에 맞춰 알린다.
+- 상기를 끄거나 목표를 잠시 멈췄다가 다시 시작할 수 있다.
+- 완료한 목표는 별도 영역에 남고 상기는 자동 종료된다.
+
+### 4.6 설정 — `SettingsView.swift`, `AppSettings.swift`
 
 실제로 동작하는 항목:
 
@@ -134,7 +143,7 @@ AiraHomeAIApp
 - iPhone 텍스트 입력과 PC 음성 클라이언트의 책임을 구분해 표시.
 - 현재 로컬 우선 비용 모드와 “유료 AI는 명시적 요청만” 정책을 실제 런타임에 맞게 표시.
 
-### 4.6 빠른 캡처 — `CaptureView.swift`
+### 4.7 빠른 캡처 — `CaptureView.swift`
 
 - 입력을 앱 메모리의 `pendingCaptures`에 먼저 넣는다.
 - 전송 시 `/server/capture`가 NLP로 처리하며, 확신이 낮으면 `[캡처] ...` 할 일로 저장한다.
@@ -142,7 +151,7 @@ AiraHomeAIApp
 - 처리 대기 캡처는 `UserDefaults`에 최대 50개까지 보존되어 앱 재시작 후 다시 전송할 수 있다.
 - 캡처 요청은 현재 `AppSettings.userId`를 명시적으로 전달한다.
 
-### 4.7 장기 기억 — `MemoryView.swift`
+### 4.8 장기 기억 — `MemoryView.swift`
 
 - 카테고리 필터, 개별 삭제 확인, 전체 삭제 확인 UI가 있다.
 - API는 `/api/memory`, `DELETE /api/memory/{key}`, `DELETE /api/memory`에 연결된다.
@@ -152,7 +161,7 @@ AiraHomeAIApp
 - 삭제 실패 시 항목을 잘못 제거하지 않고 오류를 화면에 보여준다.
 - pull-to-refresh를 지원한다.
 
-### 4.8 보조 화면 내비게이션
+### 4.9 보조 화면 내비게이션
 
 - 홈 빠른 동작에서 `BriefingView`와 `ConversationsView`를 연다.
 - 두 sheet 모두 명시적 닫기 버튼과 swipe dismiss를 지원한다.
@@ -284,6 +293,7 @@ AiraHomeAIApp
 | `ScheduleView.swift` | 월간 달력과 선택일 아젠다 |
 | `DayView.swift` | 오늘 세로 타임라인 |
 | `InsightView.swift` | 7일 인사이트 시각화와 응답 파싱 |
+| `GoalsView.swift` | 목표 목록/진행률/상기 동의/완료 관리 |
 | `CaptureView.swift` | 빠른 입력과 임시 대기 큐 |
 | `MemoryView.swift` | 장기 기억 목록/필터/삭제 |
 | `SettingsView.swift` | 연결, userId, 서버 주소, 정적 설정 표시 |

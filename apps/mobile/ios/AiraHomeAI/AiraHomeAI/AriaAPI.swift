@@ -140,6 +140,49 @@ struct AriaAPI {
         try await request(method: "DELETE", path: "api/tasks/\(taskId)", body: nil)
     }
 
+    func listGoals(userId: String = AppSettings.shared.userId) async throws -> [[String: Any]] {
+        try await getList("api/goals", params: [
+            "user_id": userId,
+            "status": "",
+            "include_archived": "false",
+        ])
+    }
+
+    func createGoal(_ body: [String: Any]) async throws -> [String: Any] {
+        try await request(method: "POST", path: "api/goals", body: body)
+    }
+
+    func updateGoal(
+        _ goalId: String,
+        body: [String: Any],
+        userId: String = AppSettings.shared.userId
+    ) async throws -> [String: Any] {
+        try await request(
+            method: "PATCH",
+            path: "api/goals/\(goalId)",
+            params: ["user_id": userId],
+            body: body
+        )
+    }
+
+    func completeGoal(_ goalId: String, userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
+        try await request(
+            method: "POST",
+            path: "api/goals/\(goalId)/complete",
+            params: ["user_id": userId],
+            body: [:]
+        )
+    }
+
+    func archiveGoal(_ goalId: String, userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
+        try await request(
+            method: "DELETE",
+            path: "api/goals/\(goalId)",
+            params: ["user_id": userId],
+            body: nil
+        )
+    }
+
     func createTask(_ body: [String: Any]) async throws -> [String: Any] {
         try await request(method: "POST", path: "api/tasks", body: body)
     }

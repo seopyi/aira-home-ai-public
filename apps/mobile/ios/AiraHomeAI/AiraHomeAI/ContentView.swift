@@ -24,7 +24,7 @@ struct ContentView: View {
                 case 3:
                     InsightView()
                 case 4:
-                    MemoryView()
+                    GoalsView()
                 default:
                     HomeView(
                         vm: ariaVm,
@@ -67,7 +67,7 @@ private struct AriaTabBar: View {
         ("square.grid.3x3", "캘린더", 1),
         ("waveform.path.ecg", "타임라인", 2),
         ("chart.xyaxis.line", "인사이트", 3),
-        ("brain", "메모리", 4)
+        ("scope", "목표", 4)
     ]
 
     var body: some View {

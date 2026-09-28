@@ -121,11 +121,11 @@ final class PersonalStatusViewModel: ObservableObject {
         }
     }
 
-    static func weightText(_ value: Double) -> String {
+    nonisolated static func weightText(_ value: Double) -> String {
         value.rounded() == value ? String(Int(value)) : String(format: "%.1f", value)
     }
 
-    static func durationText(_ minutes: Int?) -> String {
+    nonisolated static func durationText(_ minutes: Int?) -> String {
         guard let minutes, minutes > 0 else { return "기록 없음" }
         let hours = minutes / 60
         let remainder = minutes % 60

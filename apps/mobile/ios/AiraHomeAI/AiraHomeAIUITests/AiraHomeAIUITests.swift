@@ -23,14 +23,21 @@ final class AiraHomeAIUITests: XCTestCase {
     }
 
     @MainActor
-    func testExample() throws {
-        // UI tests must launch the application that they test.
+    func testGoalsTabOpens() throws {
         let app = XCUIApplication()
         app.launch()
 
-        // Use XCTAssert and related functions to verify your tests produce the correct results.
-        // XCUIAutomation Documentation
-        // https://developer.apple.com/documentation/xcuiautomation
+        let goalsTab = app.buttons["목표"]
+        XCTAssertTrue(goalsTab.waitForExistence(timeout: 5))
+        goalsTab.tap()
+
+        XCTAssertTrue(app.staticTexts["내가 정한 목표"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["밀어붙이지 않고, 부탁한 만큼만 함께 챙겨요."].exists)
+
+        let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        screenshot.name = "Goals tab"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
     }
 
     @MainActor
