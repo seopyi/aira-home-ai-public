@@ -38,7 +38,12 @@ def is_day_plan(text: str) -> bool:
     return (has_time or has_chain) and has_activity
 
 
-def _parse_blocks_with_gpt(client: OpenAI, text: str, base_date: datetime) -> List[PlanBlock]:
+def _parse_blocks_with_gpt(
+    client: OpenAI,
+    text: str,
+    base_date: datetime,
+    model: str = GPT_MODEL,
+) -> List[PlanBlock]:
     """GPT로 자연어 계획을 PlanBlock 리스트로 파싱 (한 번만 호출)."""
     system = (
         "너는 사용자의 하루 계획 문장을 분석해서 JSON 배열 형태의 타임블록 리스트를 만드는 도우미야. "
@@ -47,7 +52,7 @@ def _parse_blocks_with_gpt(client: OpenAI, text: str, base_date: datetime) -> Li
         "예: [{\"label\": \"운동\", \"start_hint\": \"13:00\", \"duration_minutes\": 120, \"flexible\": false}]."
     )
     resp = client.chat.completions.create(
-        model=GPT_MODEL,
+        model=model,
         messages=[
             {"role": "system", "content": system},
             {"role": "user", "content": text},
@@ -180,7 +185,12 @@ def _schedule_blocks(blocks: List[PlanBlock], base_date: datetime) -> List[dict]
     return scheduled
 
 
-def plan_from_text(client: OpenAI, text: str, base_date: Optional[datetime] = None) -> str:
+def plan_from_text(
+    client: OpenAI,
+    text: str,
+    base_date: Optional[datetime] = None,
+    model: str = GPT_MODEL,
+) -> str:
     """
     자연어 하루 계획을 받아서:
     - GPT 1회로 PlanBlock 리스트 파싱
@@ -189,7 +199,7 @@ def plan_from_text(client: OpenAI, text: str, base_date: Optional[datetime] = No
     - 사용자에게 읽어줄 요약 문장 반환
     """
     base_date = base_date or datetime.now()
-    blocks = _parse_blocks_with_gpt(client, text, base_date)
+    blocks = _parse_blocks_with_gpt(client, text, base_date, model=model)
     if not blocks:
         return "말씀해 주신 계획을 이해하지 못했습니다. 시간을 포함해서 다시 한 번 말해 주세요."
 

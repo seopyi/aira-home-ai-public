@@ -49,6 +49,9 @@ def speak_tts(client: OpenAI | None, text: str, session_id: str | None = None) -
             return
         logger.warning("Local TTS failed; falling back to OpenAI TTS.")
 
+    if client is None:
+        raise RuntimeError("OpenAI TTS client is not available.")
+
     chars = len(text)
     tts_usd = (chars / 1000.0) * TTS1_USD_PER_1K_CHAR
     logger.info("TTS API usage: chars=%d usd=%.6f", chars, tts_usd)
@@ -58,9 +61,6 @@ def speak_tts(client: OpenAI | None, text: str, session_id: str | None = None) -
         log_tts(session_id, chars, is_local=False)
     except Exception:
         pass
-
-    if client is None:
-        raise RuntimeError("OpenAI TTS client is not available.")
 
     import sounddevice as sd
     import soundfile as sf

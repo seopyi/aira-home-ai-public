@@ -77,7 +77,10 @@ class IOSServerContractTests(unittest.TestCase):
                 "_parse_memory_markers",
                 side_effect=lambda value, user_id: value,
             ),
-            patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}),
+            patch.dict(
+                os.environ,
+                {"OPENAI_API_KEY": "test-key", "ARIA_ALLOW_PAID_AI": "true"},
+            ),
         ):
             events = list(
                 assistant_service.stream_assistant_response("테스트", user_id="ios-user")
@@ -96,7 +99,10 @@ class IOSServerContractTests(unittest.TestCase):
         with (
             patch.object(assistant_service, "respond_to_user_text", return_value={"handled": False}),
             patch.object(qa_cache, "find_cached", return_value=None),
-            patch.dict(os.environ, {"OPENAI_API_KEY": ""}),
+            patch.dict(
+                os.environ,
+                {"OPENAI_API_KEY": "", "ARIA_ALLOW_PAID_AI": "false"},
+            ),
         ):
             events = list(
                 assistant_service.stream_assistant_response("일반 대화", user_id="ios-user")

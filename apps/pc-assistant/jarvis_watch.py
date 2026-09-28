@@ -44,6 +44,7 @@ from db.sleep_log import start_sleep, end_sleep, get_open_session
 from face_recognizer import FaceRecognizer
 from nap_manager import NapManager
 from config import (
+    ARIA_ALLOW_PAID_AI,
     RTSP_CAMERA_URL,
     TTS_ENABLED,
     TTS_MODEL,
@@ -363,14 +364,17 @@ class JarvisWatch:
         self._frame_interval = frame_interval
         self._client = None
 
-        if use_tts:
+        if use_tts and ARIA_ALLOW_PAID_AI:
             api_key = os.getenv("OPENAI_API_KEY")
             if api_key:
                 from openai import OpenAI
                 self._client = OpenAI(api_key=api_key)
-            else:
+            elif not USE_LOCAL_TTS:
                 logger.warning("OPENAI_API_KEY 없음 → TTS 비활성화")
                 self._use_tts = False
+        elif use_tts and not USE_LOCAL_TTS:
+            logger.warning("유료 AI가 비활성화되어 있고 로컬 TTS도 꺼져 있어 TTS를 비활성화합니다.")
+            self._use_tts = False
 
         # 얼굴 인식기 초기화
         self._face_recognizer: FaceRecognizer | None = None

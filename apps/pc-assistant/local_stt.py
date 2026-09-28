@@ -28,7 +28,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from config import LOCAL_STT_BEAM_SIZE, LOCAL_STT_VAD_MIN_SILENCE_MS
+from config import ARIA_ALLOW_PAID_AI, LOCAL_STT_BEAM_SIZE, LOCAL_STT_VAD_MIN_SILENCE_MS
 from audio_enhancement import enhance_for_stt
 
 logger = logging.getLogger("local_stt")
@@ -77,7 +77,8 @@ def _env_int(name: str, default: int) -> int:
 
 
 _API_FALLBACK_ON_WEAK_LOCAL = (
-    _env_bool("STT_API_FALLBACK_ON_WEAK_LOCAL", True)
+    ARIA_ALLOW_PAID_AI
+    and _env_bool("STT_API_FALLBACK_ON_WEAK_LOCAL", True)
     and bool(os.getenv("OPENAI_API_KEY", "").strip())
 )
 _MIN_LANGUAGE_PROB = _env_float("LOCAL_STT_MIN_LANGUAGE_PROB", 0.55)

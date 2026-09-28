@@ -95,6 +95,9 @@ TTS_MODEL = _env_str("TTS_MODEL", "tts-1")
 TTS_VOICE = _env_str("TTS_VOICE", "nova")
 TTS_SPEED = _env_float("TTS_SPEED", 0.92)
 
+# False가 기본값이다. API 키가 있어도 자동 GPT/STT/TTS 폴백으로 과금하지 않는다.
+ARIA_ALLOW_PAID_AI = _env_bool("ARIA_ALLOW_PAID_AI", False)
+
 GPT4O_MINI_INPUT_USD_PER_1K = 0.00015
 GPT4O_MINI_OUTPUT_USD_PER_1K = 0.00060
 WHISPER1_USD_PER_MIN = 0.006

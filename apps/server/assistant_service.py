@@ -49,9 +49,12 @@ from aria_core.alarms.service import create_or_update_alarm  # noqa: E402
 from aria_core.text.stt_corrections import correct_stt_text  # noqa: E402
 from aria_core.user_profile import get_profile, profile_summary, update_preference  # noqa: E402
 from aria_core.db.calendar import (  # noqa: E402
-    add_event, add_task, complete_task,
-    delete_event, delete_task, list_alarms, list_events, list_tasks, update_event,
+    add_event, add_task, add_water_log, add_weight_log, complete_task,
+    delete_event, delete_task, get_today_water_count, get_today_weight_logs,
+    list_alarms, list_events, list_tasks, update_event,
 )
+from aria_core.db.lifelog import add_journal  # noqa: E402
+from aria_core.db.sleep_log import end_sleep, get_open_session, start_sleep  # noqa: E402
 
 
 def _speech_style() -> str:
@@ -148,6 +151,14 @@ def _format_korean_time(dt: datetime) -> str:
     if dt.minute == 0:
         return f"{ampm} {hour12}시"
     return f"{ampm} {hour12}시 {dt.minute}분"
+
+
+def _time_of_day_label(dt: datetime) -> str:
+    if 5 <= dt.hour < 12:
+        return "아침"
+    if 12 <= dt.hour < 18:
+        return "낮"
+    return "저녁"
 
 
 def _format_alarm_datetime(dt: datetime, base: datetime | None = None) -> str:
@@ -439,11 +450,38 @@ def _server_chat_model() -> str:
     return (os.getenv("ARIA_SERVER_CHAT_MODEL") or os.getenv("GPT_MODEL") or "gpt-4o-mini").strip() or "gpt-4o-mini"
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _paid_ai_enabled() -> bool:
+    """Whether automatic OpenAI fallback is allowed for ordinary requests."""
+    return _env_flag("ARIA_ALLOW_PAID_AI", False)
+
+
+_EXPLICIT_PAID_AI_RE = re.compile(
+    r"^\s*(?:온라인\s*(?:AI|에이아이)|클라우드\s*(?:AI|에이아이)|GPT|챗GPT)"
+    r"(?:로|에게)?\s*(?:답해\s*줘?|물어봐\s*줘?|질문해\s*줘?|대화해\s*줘?)?"
+    r"\s*[:：,\-]?\s*(.*)$",
+    re.IGNORECASE,
+)
+
+
+def _extract_explicit_paid_prompt(text: str) -> tuple[bool, str]:
+    match = _EXPLICIT_PAID_AI_RE.match(text or "")
+    if not match:
+        return False, text
+    return True, (match.group(1) or "").strip()
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 로컬 LLM (Ollama) — 설정돼 있고 살아 있으면 일반 대화를 로컬로 처리 (토큰 비용 0)
 # .env: LOCAL_LLM_CHAT_MODEL=qwen3:8b  /  LOCAL_LLM_URL=http://127.0.0.1:11434/v1
 # Ollama의 OpenAI 호환 API를 쓰므로 도구 호출까지 같은 코드 경로로 동작.
-# 실패 시 자동으로 OpenAI(gpt-4o-mini)로 폴백.
+# 유료 AI 허용 시에만 OpenAI(gpt-4o-mini)로 폴백.
 # ─────────────────────────────────────────────────────────────────────────────
 
 _ollama_status: dict[str, Any] = {"alive": False, "checked_at": 0.0}
@@ -465,25 +503,34 @@ def _ollama_alive(base_url: str) -> bool:
     return bool(_ollama_status["alive"])
 
 
-def _chat_backend() -> tuple[OpenAI | None, str, bool]:
+def _chat_backend(
+    *,
+    allow_paid_override: bool = False,
+    force_paid: bool = False,
+) -> tuple[OpenAI | None, str, bool]:
     """
     (client, model, is_local) 반환.
-    로컬 LLM 설정 + Ollama 살아있음 → 로컬. 아니면 OpenAI. 둘 다 없으면 (None, "", False).
+    로컬 LLM 설정 + Ollama 살아있음 → 로컬.
+    OpenAI는 ARIA_ALLOW_PAID_AI=true 또는 명시적 사용자 요청일 때만 사용한다.
     """
     local_model = (os.getenv("LOCAL_LLM_CHAT_MODEL") or "").strip()
-    if local_model:
+    if local_model and not force_paid:
         base_url = (os.getenv("LOCAL_LLM_URL") or "http://127.0.0.1:11434/v1").strip()
         if _ollama_alive(base_url):
             return OpenAI(base_url=base_url, api_key="ollama"), local_model, True
 
+    if not (_paid_ai_enabled() or allow_paid_override):
+        return None, "", False
     api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
     if not api_key:
         return None, "", False
     return OpenAI(api_key=api_key), _server_chat_model(), False
 
 
-def _openai_fallback_backend() -> tuple[OpenAI | None, str]:
+def _openai_fallback_backend(*, allow_paid_override: bool = False) -> tuple[OpenAI | None, str]:
     """로컬 LLM 실패 시 쓸 OpenAI 백엔드."""
+    if not (_paid_ai_enabled() or allow_paid_override):
+        return None, ""
     api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
     if not api_key:
         return None, ""
@@ -1032,6 +1079,9 @@ def _handle_general_chat(
     user_id: str,
     history: list[dict[str, Any]] | None,
     session_id: str | None = None,
+    *,
+    allow_paid_override: bool = False,
+    force_paid: bool = False,
 ) -> tuple[str | None, bool]:
     """
     일반 대화 폴백 + GPT 도구 라우터.
@@ -1039,15 +1089,19 @@ def _handle_general_chat(
     반환: (답변, mutated)
     """
     # 1. QA 캐시 체크 — 비슷한 질문이 있으면 GPT 없이 반환
-    try:
-        from aria_core.db.qa_cache import find_cached
-        cached = find_cached(text)
-        if cached:
-            return cached, False
-    except Exception:
-        pass
+    if not force_paid:
+        try:
+            from aria_core.db.qa_cache import find_cached
+            cached = find_cached(text)
+            if cached:
+                return cached, False
+        except Exception:
+            pass
 
-    client, model, is_local = _chat_backend()
+    client, model, is_local = _chat_backend(
+        allow_paid_override=allow_paid_override,
+        force_paid=force_paid,
+    )
     if client is None:
         return None, False
 
@@ -1087,7 +1141,7 @@ def _handle_general_chat(
         if is_local:
             # 로컬 LLM 실패 → OpenAI 폴백
             logger_exc = repr(exc)
-            client2, model2 = _openai_fallback_backend()
+            client2, model2 = _openai_fallback_backend(allow_paid_override=allow_paid_override)
             if client2 is None:
                 raise
             log_gpt_usage(
@@ -1896,16 +1950,19 @@ def _handle_wake_up_at_time(text: str, user_id: str) -> tuple[str, bool]:
 
 
 def _handle_day_plan(text: str, user_id: str) -> tuple[str, bool]:
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        return "서버에 OPENAI_API_KEY가 없어서 하루 계획은 아직 자동으로 짜지 못하고 있어요.", False
-    client = OpenAI(api_key=api_key)
+    client, model, _is_local = _chat_backend()
+    if client is None:
+        return (
+            "자동 하루 계획은 AI 모델이 필요해요. 로컬 Ollama를 연결하거나 "
+            "'온라인 AI로 답해줘: ...'처럼 명시적으로 요청해 주세요.",
+            False,
+        )
     base_date = now_local()
     if "모레" in text:
         base_date = base_date + timedelta(days=2)
     elif "내일" in text:
         base_date = base_date + timedelta(days=1)
-    return plan_from_text(client, text, base_date=base_date), True
+    return plan_from_text(client, text, base_date=base_date, model=model), True
 
 
 def _gpt_action_reply(
@@ -1916,11 +1973,10 @@ def _gpt_action_reply(
     session_id: str | None = None,
 ) -> str | None:
     """DB 저장 완료 후 GPT에게 자연스러운 응답 생성 위임."""
-    api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
-    if not api_key:
+    client, model, _is_local = _chat_backend()
+    if client is None:
         return None
     try:
-        client = OpenAI(api_key=api_key)
         system_prompt = (
             _build_server_general_prompt(user_id)
             + f"\n\n[방금 완료된 작업]\n{action_done}\n"
@@ -1932,7 +1988,7 @@ def _gpt_action_reply(
         messages.extend(_trim_history_for_chat(history))
         messages.append({"role": "user", "content": original_text})
         resp = client.chat.completions.create(
-            model=_server_chat_model(),
+            model=model,
             messages=messages,
             temperature=0.9,
             max_tokens=120,
@@ -2685,6 +2741,153 @@ def _handle_tapo_status(text: str, user_id: str) -> tuple[str, bool]:
         return f"상태 조회 중 오류: {e}", False
 
 
+def _handle_greeting(text: str, user_id: str) -> tuple[str, bool]:
+    now = now_local()
+    if 5 <= now.hour < 12:
+        answer = "좋은 아침이에요. 오늘도 천천히 시작해 봐요."
+    elif 12 <= now.hour < 18:
+        answer = "좋은 오후예요. 지금 필요한 것부터 같이 챙겨봐요."
+    else:
+        answer = "안녕하세요. 오늘 있었던 일이나 챙길 일을 편하게 말해 주세요."
+
+    today = now.strftime("%Y-%m-%d")
+    remaining = list_events(
+        user_id=user_id,
+        start_date=now.isoformat(timespec="seconds"),
+        end_date=f"{today}T23:59:59",
+    )
+    if remaining:
+        answer += f" 오늘 남은 일정은 {len(remaining)}개예요."
+    return answer, False
+
+
+def _handle_thanks(text: str, user_id: str) -> tuple[str, bool]:
+    return "별말씀을요. 또 필요한 게 있으면 편하게 말해 주세요.", False
+
+
+def _handle_bye(text: str, user_id: str) -> tuple[str, bool]:
+    if 22 <= now_local().hour or now_local().hour < 5:
+        return "푹 쉬어요. 다음에 이어서 도와드릴게요.", False
+    return "좋아요. 필요할 때 다시 불러 주세요.", False
+
+
+def _handle_stressed(text: str, user_id: str) -> tuple[str, bool]:
+    return "많이 지쳤나 봐요. 지금 가장 급한 것 하나만 남기고 잠깐 쉬어도 괜찮아요.", False
+
+
+def _handle_happy(text: str, user_id: str) -> tuple[str, bool]:
+    return "잘됐네요. 좋은 일은 충분히 기뻐해도 돼요.", False
+
+
+def _handle_apologetic(text: str, user_id: str) -> tuple[str, bool]:
+    return "괜찮아요. 지금부터 다시 정리하면 돼요.", False
+
+
+def _handle_confused(text: str, user_id: str) -> tuple[str, bool]:
+    return "한꺼번에 정리하려 하지 말고, 지금 해야 할 것부터 하나씩 말해 주세요.", False
+
+
+def _handle_weight_record(text: str, user_id: str) -> tuple[str, bool]:
+    weight: float | None = None
+    for pattern in (
+        r"몸무게\s*(\d+(?:\.\d+)?)\s*(?:키로|kg|킬로)?",
+        r"(\d+(?:\.\d+)?)\s*(?:키로|kg|킬로)",
+        r"(?:아침|저녁|낮)\s*(?:에)?\s*(\d+(?:\.\d+)?)\s*(?:키로|kg|킬로)?",
+        r"오늘\s*(?:아침|저녁)?\s*(\d+(?:\.\d+)?)\s*(?:키로|kg|킬로)?",
+    ):
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            weight = float(match.group(1))
+            break
+    if weight is None:
+        return "몸무게를 잘 못 알아들었어요. '몸무게 70kg'처럼 말해 주세요.", False
+    if not 20 <= weight <= 300:
+        return "몸무게가 일반적인 기록 범위를 벗어났어요. 숫자를 다시 확인해 주세요.", False
+
+    now = now_local()
+    add_weight_log(
+        user_id=user_id,
+        weight_kg=weight,
+        recorded_at=now.isoformat(timespec="seconds"),
+    )
+    return f"{_time_of_day_label(now)} 몸무게 {weight:g}kg로 기록했어요.", True
+
+
+def _handle_weight_query(text: str, user_id: str) -> tuple[str, bool]:
+    logs = get_today_weight_logs(user_id=user_id)
+    if not logs:
+        return "오늘은 아직 몸무게 기록이 없어요.", False
+    parts: list[str] = []
+    for row in reversed(logs):
+        recorded_at = _safe_parse_iso(str(row.get("recorded_at") or ""))
+        if recorded_at is None:
+            continue
+        parts.append(f"{_time_of_day_label(recorded_at)} {float(row['weight_kg']):g}kg")
+    if not parts:
+        return "오늘 몸무게 기록을 읽지 못했어요.", False
+    return "오늘 기록은 " + ", ".join(parts) + "예요.", False
+
+
+def _handle_water_record(text: str, user_id: str) -> tuple[str, bool]:
+    add_water_log(user_id=user_id, recorded_at=now_local().isoformat(timespec="seconds"))
+    count = get_today_water_count(user_id=user_id)
+    return f"물 한 잔 기록했어요. 오늘 {count}잔째예요.", True
+
+
+def _handle_water_query(text: str, user_id: str) -> tuple[str, bool]:
+    count = get_today_water_count(user_id=user_id)
+    if count == 0:
+        return "오늘은 아직 물 기록이 없어요.", False
+    return f"오늘 물 {count}잔 기록돼 있어요.", False
+
+
+def _handle_condition_manual(text: str, user_id: str) -> tuple[str, bool]:
+    match = re.search(r"(\d+)\s*점", text)
+    if not match:
+        return "컨디션을 1점부터 10점 사이로 말해 주세요.", False
+    score = int(match.group(1))
+    if not 1 <= score <= 10:
+        return "컨디션은 1점부터 10점 사이로 기록할 수 있어요.", False
+
+    mood = "happy" if score >= 8 else "neutral" if score >= 5 else "tired"
+    add_journal(
+        user_id=user_id,
+        content=f"컨디션 {score}점 (수동 입력)",
+        mood=mood,
+        mood_score=score,
+        tags="condition",
+    )
+    if score >= 8:
+        answer = f"컨디션 {score}점으로 기록했어요. 오늘 상태가 좋네요."
+    elif score >= 5:
+        answer = f"컨디션 {score}점으로 기록했어요. 무리하지 말고 차근차근 해봐요."
+    else:
+        answer = f"컨디션 {score}점으로 기록했어요. 오늘은 중요한 것만 챙기고 쉬어요."
+    return answer, True
+
+
+def _handle_sleep_manual(text: str, user_id: str) -> tuple[str, bool]:
+    is_sleep = re.search(r"(방금\s*잠들었|자러\s*갈|잘게요?|취침(?:했|할|기록)|지금\s*잔다)", text)
+    is_wake = re.search(r"(방금\s*일어났|지금\s*일어났|기상했|잠\s*깼|깨어났)", text)
+
+    if is_sleep:
+        if get_open_session(user_id=user_id):
+            return "이미 취침 기록이 진행 중이에요. 일어나면 기상했다고 말해 주세요.", False
+        start_sleep(user_id=user_id, sleep_at=now_local().isoformat(timespec="seconds"), note="수동 기록")
+        return "취침 기록을 시작했어요. 푹 쉬어요.", True
+    if is_wake:
+        session = get_open_session(user_id=user_id)
+        if not session:
+            return "진행 중인 수면 기록이 없어요. 다음에는 잘 때 먼저 말해 주세요.", False
+        minutes = end_sleep(session["id"], wake_at=now_local().isoformat(timespec="seconds"))
+        if minutes is None:
+            return "기상 시각은 기록했지만 수면 시간을 계산하지 못했어요.", True
+        hours, remainder = divmod(minutes, 60)
+        duration = f"{hours}시간 {remainder}분" if hours else f"{remainder}분"
+        return f"기상 기록했어요. 이번 수면은 {duration}이에요.", True
+    return "잠들 때나 일어났을 때 다시 말해 주세요.", False
+
+
 def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] | None]:
     diagnostics_keywords = (
         "서버 진단",
@@ -2700,6 +2903,20 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         return "server_diagnostics", _handle_server_diagnostics(text, user_id)
 
     rules: list[tuple[str, str, Any, tuple[str, ...]]] = [
+        # ── 매일 쓰는 생활 기록·짧은 대화: 전부 로컬 처리 (AI 토큰 0)
+        ("weight_query", r"(오늘\s*)?몸무게\s*(어때|얼마|알려|보여|확인|기록)", _handle_weight_query, ()),
+        ("weight_record", r"(몸무게\s*\d|\d+(?:\.\d+)?\s*(키로|kg|킬로)|(아침|저녁|낮)\s*\d)", _handle_weight_record, ()),
+        ("water_query", r"(오늘\s*)?물\s*(몇\s*잔|얼마나)\s*(마셨어|마셨|먹었|기록)", _handle_water_query, ()),
+        ("water_record", r"물\s*(?:한\s*잔\s*)?(마셨어|마셨|마셔|먹었어)", _handle_water_record, ("몇 잔", "얼마나")),
+        ("condition_manual", r"(컨디션|기분|몸\s*상태).{0,10}\d+\s*점|\d+\s*점.{0,10}(컨디션|기분)", _handle_condition_manual, ("일정", "할일")),
+        ("sleep_manual", r"(방금\s*잠들었|자러\s*갈|잘게요?|취침(?:했|할|기록)|방금\s*일어났|지금\s*일어났|기상했|잠\s*깼|깨어났)", _handle_sleep_manual, ("브리핑", "정리", "체크")),
+        ("greeting", r"^(안녕|하이|헬로|반가워|뭐해|잘\s*지내|오랜만|좋은\s*아침|굿모닝)", _handle_greeting, ("일정", "할일", "스케줄", "약속", "미팅", "회의")),
+        ("thanks", r"(고마워|감사해|땡큐|thanks|감사합니다|고맙습니다|덕분)", _handle_thanks, ()),
+        ("bye", r"(잘\s*가|바이|종료|나갈게|다음에|끝낼게|그만할게|잘\s*자)", _handle_bye, ()),
+        ("stressed", r"(짜증|빡쳐|열받|스트레스|미치겠|힘들어|지겨워|귀찮|싫어|짜증나|화나|답답)", _handle_stressed, ("일정", "할일", "스케줄")),
+        ("happy", r"(기분\s*좋|신나|행복|좋은\s*일|잘\s*됐|성공했|합격|붙었|기쁘|최고야|대박)", _handle_happy, ("일정", "할일", "스케줄")),
+        ("apologetic", r"(미안|죄송|잘못했|실수했|sorry|괜히)", _handle_apologetic, ("일정", "할일", "삭제")),
+        ("confused", r"(모르겠|헷갈|어떻게\s*해야|뭘\s*해야|어디서부터|감이\s*안|뭐부터)", _handle_confused, ("일정", "할일", "날씨")),
         # ── 가격/장바구니 — "넣어줘"/"알려줘"가 일정/할일로 새지 않게 최상단
         ("shopping_price",  r"(장바구니|장보기\s*목록|쇼핑\s*목록).*(최저가|가격|얼마)", _handle_shopping_price, ()),
         ("price_check",     r".+(최저가|얼마야|얼마예요|얼마임)\s*[?.!]*$|.+(최저가|가격)\s*(알려줘|찾아줘|검색해줘|확인해줘)", _handle_price_check, ("날씨", "기온", "온도", "시간", "몇 시")),
@@ -2776,6 +2993,54 @@ def respond_to_user_text(
 
     # ── 대명사 해소 ("그거 취소해줘" → "<마지막 엔티티> 취소해줘") ──────────
     text = _resolve_pronouns(text, session_key, user_id)
+
+    # 유료 AI는 기본 자동 폴백이 아니라 사용자가 이 턴에서 명시했을 때만 허용한다.
+    explicit_paid, paid_prompt = _extract_explicit_paid_prompt(text)
+    if explicit_paid:
+        if not paid_prompt:
+            answer = "온라인 AI에 물어볼 내용을 뒤에 붙여 주세요. 예: '온라인 AI로 답해줘: 여행 준비물 알려줘'"
+            return {
+                "handled": True,
+                "intent": "explicit_paid_ai_help",
+                "answer": _apply_speech_style(answer, user_id=user_id),
+                "mutated": False,
+                "checked_at": now_iso(),
+                "history_used": len(history or []),
+                "session_id": session_id,
+            }
+        try:
+            answer, chat_mutated = _handle_general_chat(
+                paid_prompt,
+                user_id=user_id,
+                history=history,
+                session_id=session_id,
+                allow_paid_override=True,
+                force_paid=True,
+            )
+        except Exception:
+            answer, chat_mutated = None, False
+        if not answer:
+            if not (os.getenv("OPENAI_API_KEY") or "").strip():
+                answer = "온라인 AI를 요청했지만 서버에 OPENAI_API_KEY가 설정되어 있지 않아요."
+            else:
+                answer = "온라인 AI 호출에 실패했어요. 잠시 후 다시 시도해 주세요."
+        answer = _apply_speech_style(answer, user_id=user_id)
+        _save_turn_safe(text, answer, user_id)
+        payload = {
+            "handled": True,
+            "intent": "explicit_paid_ai",
+            "answer": answer,
+            "mutated": chat_mutated,
+            "checked_at": now_iso(),
+            "history_used": len(history or []),
+            "session_id": session_id,
+        }
+        if chat_mutated:
+            try:
+                payload["post_sync"] = ensure_proactive_alarms(user_id=user_id)
+            except Exception as exc:
+                payload["post_sync_error"] = repr(exc)
+        return _style_payload_answer(payload, user_id)
 
     # ── 슬롯 되묻기: 직전 턴에서 "몇 시에요?"라고 물었으면 이번 답으로 완성 ──
     pending = _ctx_get(_session_pending, session_key, user_id)
@@ -3111,7 +3376,11 @@ def stream_assistant_response(
 
     client, model, is_local = _chat_backend()
     if client is None:
-        yield f"data: {json.dumps({'error': '서버의 일반 대화 모델이 아직 설정되지 않았어요.', 'done': True}, ensure_ascii=False)}\n\n"
+        message = (
+            "일반 대화용 로컬 모델이 설정되지 않았어요. 생활 기록과 일정 명령은 그대로 쓸 수 있고, "
+            "필요한 질문만 '온라인 AI로 답해줘: ...'라고 말하면 돼요."
+        )
+        yield f"data: {json.dumps({'error': message, 'done': True}, ensure_ascii=False)}\n\n"
         yield "data: [DONE]\n\n"
         return
 

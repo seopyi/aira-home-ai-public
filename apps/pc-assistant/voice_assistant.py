@@ -1,9 +1,9 @@
 """
 Aria_home_ai - ARIA 음성 비서
-마이크 → Whisper API (STT) → GPT-4o-mini → 텍스트 출력 + 캘린더 연동
+마이크 → 로컬 STT → 규칙/서버 응답 → 로컬 TTS + 캘린더 연동
 
 실행: python voice_assistant.py
-필요: OPENAI_API_KEY 환경변수 또는 .env 파일
+OpenAI API는 ARIA_ALLOW_PAID_AI=true일 때만 자동 사용
 
 크로스플랫폼: Windows / Linux(라즈베리파이)
  - 설정은 config.py에서 관리 (하드웨어 경로 등)
@@ -70,6 +70,7 @@ from config import (
     LOCAL_TTS_VOICE,
     USE_REMOTE_SERVER,
     ARIA_SERVER_URL,
+    ARIA_ALLOW_PAID_AI,
 )
 from remote_server_client import RemoteServerClient
 from desktop_platform import get_desktop_platform_profile, play_wake_ack, poll_console_command
@@ -1685,6 +1686,8 @@ def _handle_remote_client_action(action: dict | None) -> None:
 
 
 def _client_needs_openai_api() -> tuple[bool, list[str]]:
+    if not ARIA_ALLOW_PAID_AI:
+        return False, []
     reasons: list[str] = []
     if not USE_REMOTE_SERVER:
         reasons.append("로컬 GPT 응답")
@@ -1712,7 +1715,9 @@ def _print_startup_banner(remote_server: RemoteServerClient | None) -> None:
         else:
             print(f"  Remote server: {ARIA_SERVER_URL} unavailable")
     else:
-        print("  Local mode: GPT reasoning runs on this desktop client")
+        print("  Local mode: rules run on this desktop client")
+
+    print(f"  Paid AI fallback: {'enabled' if ARIA_ALLOW_PAID_AI else 'disabled'}")
 
     needs_api, reasons = _client_needs_openai_api()
     if needs_api:
@@ -1734,7 +1739,7 @@ def main():
         print("  서버 모드에서 local STT/TTS를 쓰면 클라이언트에서 API 키 없이도 실행할 수 있어요.")
         sys.exit(1)
 
-    client = OpenAI(api_key=api_key) if api_key else None
+    client = OpenAI(api_key=api_key) if api_key and ARIA_ALLOW_PAID_AI else None
 
     # DB ?????(?????
     try:

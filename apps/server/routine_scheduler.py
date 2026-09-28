@@ -37,7 +37,7 @@ def _make_encouragement(title: str) -> str:
             "저녁" if hour < 22 else "밤"
         )
 
-        # 로컬 LLM(Ollama) 우선, 없으면 OpenAI — 격려 문구는 로컬 모델로 충분
+        # 로컬 LLM 우선. 유료 AI는 ARIA_ALLOW_PAID_AI=true일 때만 폴백한다.
         from .assistant_service import _chat_backend
         client, model, _is_local = _chat_backend()
         if client is None:

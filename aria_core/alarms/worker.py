@@ -37,6 +37,7 @@ ARIA_TTS_BRIDGE_FALLBACK = _env_flag("ARIA_TTS_BRIDGE_FALLBACK", True)
 ARIA_TTS_BRIDGE_TIMEOUT_SEC = float(os.getenv("ARIA_TTS_BRIDGE_TIMEOUT_SEC", "8"))
 ARIA_TTS_BRIDGE_TOKEN = os.getenv("ARIA_TTS_BRIDGE_TOKEN", "").strip()
 ARIA_TTS_BRIDGE_URL = os.getenv("ARIA_TTS_BRIDGE_URL", "").strip()
+ARIA_ALLOW_PAID_AI = _env_flag("ARIA_ALLOW_PAID_AI", False)
 TTS_ENABLED = _env_flag("TTS_ENABLED", True)
 USE_LOCAL_TTS = _env_flag("USE_LOCAL_TTS", False)
 
@@ -257,11 +258,11 @@ def _deliver_alarm_audio(client: OpenAI | None, text: str) -> bool:
 
 def run_loop(poll_interval: int = 10):
     api_key = os.getenv("OPENAI_API_KEY")
-    client = OpenAI(api_key=api_key) if api_key else None
+    client = OpenAI(api_key=api_key) if api_key and ARIA_ALLOW_PAID_AI else None
     bridge_enabled = bool(ARIA_TTS_BRIDGE_URL)
 
     if TTS_ENABLED and not bridge_enabled and not USE_LOCAL_TTS and client is None:
-        logger.error("OPENAI_API_KEY is missing, so direct OpenAI TTS is unavailable.")
+        logger.error("No local/bridge TTS is available and paid OpenAI TTS is disabled or unconfigured.")
         return
 
     init_db()
