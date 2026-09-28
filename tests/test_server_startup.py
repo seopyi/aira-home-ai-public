@@ -22,7 +22,7 @@ class ServerStartupContractTests(unittest.TestCase):
         code = (
             "import sys; from apps.server.main import app; "
             "assert not any(p.replace('\\\\','/').endswith('apps/pc-assistant') for p in sys.path); "
-            "assert len(app.openapi()['paths']) == 57"
+            "assert len(app.openapi()['paths']) == 62"
         )
         env = os.environ.copy()
         env["PYTHONPATH"] = str(root)
@@ -49,6 +49,11 @@ class ServerStartupContractTests(unittest.TestCase):
             ("/api/today", "GET"),
             ("/api/events", "GET"),
             ("/api/tasks", "GET"),
+            ("/api/health/weight/today", "GET"),
+            ("/api/health/condition", "POST"),
+            ("/api/sleep/active", "GET"),
+            ("/api/sleep/start", "POST"),
+            ("/api/sleep/end", "POST"),
             ("/server/assistant/respond", "POST"),
             ("/server/assistant/stream", "POST"),
             ("/server/profile", "GET"),
@@ -70,7 +75,7 @@ class ServerStartupContractTests(unittest.TestCase):
         self.assertIs(desktop_api_router, server_api_router)
 
     def test_openapi_path_count_remains_stable(self) -> None:
-        self.assertEqual(len(app.openapi()["paths"]), 57)
+        self.assertEqual(len(app.openapi()["paths"]), 62)
 
 
 if __name__ == "__main__":

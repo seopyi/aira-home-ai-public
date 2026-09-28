@@ -173,6 +173,20 @@ def get_journal(user_id: str = DEFAULT_USER, entry_date: Optional[str] = None) -
     return row
 
 
+def get_latest_condition_entry(
+    user_id: str = DEFAULT_USER,
+    entry_date: Optional[str] = None,
+) -> Optional[dict]:
+    """특정 날짜에 사용자가 직접 입력한 가장 최근 컨디션 기록."""
+    date = entry_date or _today()
+    conn = _conn(); cur = conn.cursor()
+    cur.execute(Q("""SELECT * FROM journal_entries
+               WHERE user_id=? AND entry_date=? AND tags LIKE ?
+               ORDER BY created_at DESC LIMIT 1"""), (user_id, date, "%condition%"))
+    row = fetchone(cur); conn.close()
+    return row
+
+
 def list_journals(user_id: str = DEFAULT_USER, days: int = 30) -> list[dict]:
     """최근 N일 일기 목록 (최신순)"""
     since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")

@@ -1,7 +1,7 @@
 # ARIA iOS 현재 구조와 기능
 
-> 기준일: 2026-07-14  
-> 코드 기준 경로: `apps/mobile/ios/AiraHomeAI`  
+> 기준일: 2026-09-28
+> 코드 기준 경로: `apps/mobile/ios/AiraHomeAI`
 > 목적: 다음 AI 작업자가 iOS 전체를 다시 스캔하지 않고 구조, 연결 상태, 위험 요소를 빠르게 파악하게 한다.
 
 ## 1. 가장 먼저 읽을 요약
@@ -11,8 +11,10 @@
 - 하단 탭은 `ARIA(홈) / 흐름(월간) / 오늘 / 인사이트 / 설정` 5개다.
 - 중앙 FastAPI 서버와 HTTP/SSE로 통신하며 기본 주소는 `http://localhost:8000/`이다.
 - 실제 iPhone에서는 `localhost`가 iPhone 자신을 뜻하므로 설정에서 Mac mini의 같은 Wi-Fi IP를 넣어야 한다.
-- 화면 데이터는 대부분 `[String: Any]`로 파싱한다. 서버 응답 변경이 컴파일 시점에 잡히지 않는 구조다.
+- 일정/대화 화면 데이터는 아직 `[String: Any]` 중심이지만 오늘 건강 상태와 진행 중 수면은 typed `Decodable` DTO로 파싱한다.
 - 텍스트 AI 대화, 오늘 요약, 일정 조회, 캡처, 인사이트, 장기 기억 UI가 있다.
+- 인사이트 탭 상단은 물·몸무게·체감 컨디션·취침/기상을 직접 기록하는 `오늘 상태` 허브다.
+- 홈에는 계산 컨디션/체감 컨디션, 물, 몸무게, 최근 수면을 보여주는 상태 스트립이 있다.
 - iOS 자체 음성 입력/STT/TTS/웨이크워드는 없으며 설정 화면도 이를 정확히 구분해 표시한다.
 - 알림 권한 요청, APNs 등록, 조건부 Firebase Messaging 토큰 교환, 알림 action 딥링크가 구현됐다. 실제 원격 푸시에는 Firebase 패키지/설정 파일과 Apple capability가 추가로 필요하다.
 - URL 정규화/검증 Swift 테스트와 iOS-서버 기억/SSE 계약 Python 테스트가 있다.
@@ -70,8 +72,10 @@ AiraHomeAIApp
 
 주의:
 
-- 인사말 `안녕, 진.`과 `집에서 듣는 중`은 사용자 설정이나 실제 음성 상태와 무관한 고정 문구다.
-- 서버 오프라인 시 `refreshTodayLine`과 대화 기록 로드는 오류를 화면에 명시하지 않고 기존 상태를 유지한다.
+- 인사말은 설정의 표시 이름을 사용한다.
+- 상단 상태는 실제 서버 연결 상태(`확인 중 / 연결됨 / 오프라인`)를 표시한다.
+- 마이크처럼 보이던 빠른 캡처 버튼은 실제 역할에 맞는 작성 아이콘과 접근성 레이블을 사용한다.
+- 서버 오프라인이고 캐시도 없으면 홈 상태 문구에서 설정 확인을 안내한다.
 
 ### 4.2 흐름(월간) — `ScheduleView.swift`
 
@@ -107,12 +111,15 @@ AiraHomeAIApp
 
 - `/server/planning/today`, `/api/sleep/stats`, `/api/today`, `/api/report/weekly`를 병렬 호출한다.
 - 컨디션, 수면 평균/패턴, 수분, 오늘 할 일 부하, 서버 신호 또는 주간 리포트를 시각화한다.
+- 상단 상태 허브에서 물 한 잔, 몸무게, 체감 컨디션 1~10점, 취침/기상을 직접 기록한다.
+- 상태 허브는 typed DTO를 사용하며 인사이트 일부 API가 실패해도 성공한 상태 데이터는 계속 표시한다.
+- pull-to-refresh와 기록 성공/실패 피드백을 제공한다.
 
 주의:
 
 - 네 요청은 병렬 실행하며 일부가 실패해도 성공한 데이터로 나머지 인사이트를 표시한다.
 - 인사이트는 서버 계산 결과를 보여주는 클라이언트이며 iOS에서 자체 AI 분석을 하지 않는다.
-- `AriaAPI.conditionToday()`와 `addWater()`는 정의돼 있지만 현재 화면에서는 직접 사용하지 않는다.
+- 몸무게·컨디션 입력은 검증 후 저장하고, 취침 시작은 중복 요청에도 안전하게 동작한다.
 
 ### 4.5 설정 — `SettingsView.swift`, `AppSettings.swift`
 
@@ -125,6 +132,7 @@ AiraHomeAIApp
 - 취침 브리핑 표시와 진동 피드백 설정을 영속화하고 실제 화면/성공·실패 피드백에 반영.
 - 현재 알림 권한 상태 표시와 권한 요청.
 - iPhone 텍스트 입력과 PC 음성 클라이언트의 책임을 구분해 표시.
+- 현재 로컬 우선 비용 모드와 “유료 AI는 명시적 요청만” 정책을 실제 런타임에 맞게 표시.
 
 ### 4.6 빠른 캡처 — `CaptureView.swift`
 
@@ -163,14 +171,20 @@ AiraHomeAIApp
 | `GET /server/chat/history` | 홈/대화 데이터 | 사용 중 |
 | `GET /server/planning/today` | 인사이트 | 사용 중 |
 | `GET /api/sleep/stats` | 인사이트 | 사용 중 |
+| `GET /api/sleep/active` | 상태 허브 | 사용 중 |
+| `POST /api/sleep/start` | 상태 허브 취침 버튼 | 사용 중 |
+| `POST /api/sleep/end` | 상태 허브 기상 버튼 | 사용 중 |
+| `POST /api/health/weight` | 상태 허브 몸무게 입력 | 사용 중 |
+| `POST /api/health/water` | 상태 허브 물 +1 | 사용 중 |
+| `POST /api/health/condition` | 상태 허브 체감 컨디션 | 사용 중 |
 | `GET /api/report/weekly` | 인사이트 | 사용 중 |
-| `GET /api/memory` | 기억 목록 | 계약 불일치로 화면이 비게 됨 |
+| `GET /api/memory` | 기억 목록 | 사용 중 |
 | `DELETE /api/memory/{key}` | 기억 개별 삭제 | 연결됨, URL 인코딩 필요 |
 | `DELETE /api/memory` | 기억 전체 삭제 | 연결됨 |
 | `GET /server/briefing/*` | 숨은 BriefingView | API 연결, 진입 경로 없음 |
 | `POST /api/device/register` | AppDelegate | 등록 흐름 미완성 |
 
-`AriaAPI.swift`에 있으나 활성 UI에서 사용하지 않는 주요 메서드: task 생성/삭제/목록, alarm 목록/삭제, condition 단독 조회, 물 추가, 비스트리밍 assistant 응답.
+`AriaAPI.swift`에 있으나 활성 UI에서 사용하지 않는 주요 메서드: task 생성/목록, alarm 목록/삭제, condition 단독 조회, 비스트리밍 assistant 응답.
 
 ## 6. AI 대화 데이터 흐름
 
@@ -228,19 +242,21 @@ AiraHomeAIApp
 ### P1 — 출시/실기기 완성에 필요한 항목
 
 1. Firebase 패키지/설정 파일, Push capability, 실제 APNs/FCM 실기기 검증.
-2. typed `Codable` DTO와 공통 오류 응답 모델 도입.
+2. 오늘 상태 DTO에 이어 일정·할 일·알람·대화까지 typed `Codable` DTO 확대.
 3. 일정/할 일/알람 생성·수정·삭제 UI 완성.
 4. 서버 URL 인증 및 운영 HTTPS 설계.
 
 ### P2 — 정확도와 UX 개선
 
 1. 일정 행 상세/편집 화면과 일정·알람 CRUD UI.
-2. 날짜 계산과 ViewModel request cancellation에 대한 Swift 단위 테스트 확대.
+2. 날짜 계산과 ViewModel request cancellation 테스트 확대(런타임 취소 로직은 적용됨).
 3. 앱 내 처리 대기 캡처의 자동 재시도 정책.
 
 ## 10. 테스트와 검증
 
 - `AiraHomeAITests.swift`에 서버 URL 정규화/검증과 localhost 테스트가 있다.
+- 오늘 상태 typed DTO 디코딩과 체중/수면 표시 포맷 Swift 테스트가 있다.
+- `tests/test_mobile_health_contract.py`가 몸무게·체감 컨디션·취침/기상 API의 저장 계약과 범위 검증을 확인한다.
 - `tests/test_ios_server_contract.py`가 기억 id 계약, SSE fast path, 숨김 마커 필터와 단일 OpenAI 호출을 검증한다.
 - UI 테스트는 여전히 Xcode 템플릿 수준이며 날짜/ViewModel 테스트 확대가 필요하다.
 - Windows 환경에서는 Xcode 빌드가 불가능하다. 최종 iOS 검증은 macOS에서 다음 순서로 해야 한다.
@@ -263,6 +279,7 @@ AiraHomeAIApp
 | `AppSettings.swift` | 서버 URL/userId 저장 및 정규화 |
 | `AriaAPI.swift` | 전체 HTTP/SSE 클라이언트 |
 | `AriaViewModel.swift` | 홈/대화/캡처, 일간/월간, 인사이트 ViewModel |
+| `PersonalStatusViewModel.swift` | 오늘 건강 상태 조회, 물·몸무게·컨디션·수면 mutation |
 | `HomeView.swift` | 홈 대시보드와 텍스트 composer |
 | `ScheduleView.swift` | 월간 달력과 선택일 아젠다 |
 | `DayView.swift` | 오늘 세로 타임라인 |

@@ -4,6 +4,7 @@ struct SettingsView: View {
     @ObservedObject private var settings = AppSettings.shared
     @State private var urlInput = ""
     @State private var userIdInput = ""
+    @State private var displayNameInput = ""
     @State private var statusMessage = ""
     @State private var isTesting = false
     @State private var sleepBriefing = true
@@ -30,6 +31,14 @@ struct SettingsView: View {
                             onTest: testConnection
                         )
 
+                        if !statusMessage.isEmpty {
+                            Text(statusMessage)
+                                .font(.system(size: 11))
+                                .foregroundColor(statusMessage.contains("실패") ? AriaTheme.rose : AriaTheme.textDim)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 4)
+                        }
+
                         if shouldWarnAboutLocalhost {
                             DeviceWarningCard()
                         }
@@ -43,9 +52,8 @@ struct SettingsView: View {
                         }
 
                         SettingsGroup {
-                            SettingsInfoRow(icon: "mic", tint: AriaTheme.mint, label: "웨이크워드", value: "ARIA")
-                            SettingsInfoRow(icon: "waveform", tint: AriaTheme.purple, label: "노이즈 필터", value: "중간")
-                            SettingsInfoRow(icon: "timer", tint: AriaTheme.amber, label: "침묵 타임아웃", value: "2.5초")
+                            SettingsInfoRow(icon: "keyboard", tint: AriaTheme.mint, label: "모바일 입력", value: "텍스트 · 빠른 캡처")
+                            SettingsInfoRow(icon: "desktopcomputer", tint: AriaTheme.purple, label: "음성 비서", value: "PC 클라이언트")
                         }
 
                         SettingsGroup {
@@ -54,9 +62,9 @@ struct SettingsView: View {
                         }
 
                         SettingsGroup {
-                            SettingsInfoRow(icon: "brain.head.profile", tint: AriaTheme.mint, label: "AI 모델", value: "GPT-4o + 로컬 NLP")
-                            SettingsInfoRow(icon: "shippingbox", tint: AriaTheme.amber, label: "STT 엔진", value: "faster-whisper")
-                            SettingsInfoRow(icon: "speaker.wave.2", tint: AriaTheme.purple, label: "TTS 엔진", value: "edge-tts")
+                            SettingsInfoRow(icon: "leaf", tint: AriaTheme.mint, label: "AI 비용 모드", value: "로컬 우선")
+                            SettingsInfoRow(icon: "lock.shield", tint: AriaTheme.amber, label: "유료 AI", value: "명시적 요청만")
+                            SettingsInfoRow(icon: "waveform", tint: AriaTheme.purple, label: "음성 처리", value: "로컬 STT · TTS")
                         }
 
                         // 사용자 데이터
@@ -70,6 +78,27 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.plain)
                         }
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            AriaSectionHeader(title: "표시 이름")
+                            TextField("사용자", text: $displayNameInput)
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundColor(AriaTheme.textPrimary)
+                                .padding(14)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(AriaTheme.surface)
+                                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
+                                )
+
+                            Button("이름 저장") {
+                                settings.updateDisplayName(displayNameInput)
+                                displayNameInput = settings.displayName
+                                statusMessage = "표시 이름 저장됨: \(settings.displayName)"
+                            }
+                            .buttonStyle(PrimarySmallButtonStyle())
+                        }
+                        .padding(.top, 4)
 
                         // 사용자 ID
                         VStack(alignment: .leading, spacing: 10) {
@@ -158,7 +187,16 @@ struct SettingsView: View {
         .onAppear {
             urlInput = settings.serverUrl
             userIdInput = settings.userId
+            displayNameInput = settings.displayName
+            sleepBriefing = settings.sleepBriefingEnabled
+            hapticResponse = settings.hapticResponseEnabled
             loadProfile()
+        }
+        .onChange(of: sleepBriefing) { _, enabled in
+            settings.updateSleepBriefingEnabled(enabled)
+        }
+        .onChange(of: hapticResponse) { _, enabled in
+            settings.updateHapticResponseEnabled(enabled)
         }
     }
 
@@ -403,9 +441,6 @@ private struct SettingsInfoRow: View {
                 .font(.system(size: 12))
                 .foregroundColor(AriaTheme.textDim)
                 .lineLimit(1)
-            Image(systemName: "chevron.right")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(AriaTheme.textDim.opacity(0.7))
         }
     }
 }

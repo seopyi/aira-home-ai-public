@@ -14,13 +14,18 @@ React Native 앱 전용 REST API 라우터 (/api/*)
   DELETE     /api/memory              전체 기억 초기화
   GET        /api/sleep               최근 수면 기록
   GET        /api/sleep/stats         수면 통계
+  GET        /api/sleep/active        진행 중인 수면 상태
+  POST       /api/sleep/start         취침 기록 시작
+  POST       /api/sleep/end           기상 기록 완료
   GET        /api/condition/today     오늘 컨디션 점수
   POST       /api/lifelog/exercise    운동 기록 추가
   POST       /api/lifelog/meal        식사 기록 추가
   GET/POST   /api/lifelog/journal     일기 조회 / 추가
   GET        /api/lifelog/summary     오늘 라이프로그 텍스트 요약
   POST       /api/health/weight       몸무게 기록
+  GET        /api/health/weight/today 오늘 몸무게 기록
   POST       /api/health/water        물 한 잔 기록
+  POST       /api/health/condition    주관적 컨디션 기록
   GET        /api/today               오늘 전체 데이터 집계 (앱 홈 화면용)
   GET        /api/report/weekly       주간 리포트 텍스트
   GET        /api/report/monthly      월간 리포트 텍스트
@@ -52,6 +57,7 @@ from aria_core.db.calendar import (
     mark_alarm_triggered,
     update_event,
     get_today_water_count,
+    get_today_weight_logs,
 )
 from aria_core.db.lifelog import (
     add_exercise,
@@ -59,12 +65,16 @@ from aria_core.db.lifelog import (
     add_meal,
     get_daily_summary,
     get_journal,
+    get_latest_condition_entry,
     list_exercise_logs,
     list_meal_logs,
 )
 from aria_core.db.sleep_log import (
+    end_sleep,
+    get_open_session,
     get_sleep_stats,
     list_sleep_logs,
+    start_sleep,
 )
 
 from aria_core.db.chat_history import (
@@ -156,6 +166,18 @@ class WeightIn(BaseModel):
     recorded_at: Optional[str] = None
     note: Optional[str] = None
     user_id: str = DEFAULT_USER
+
+
+class ConditionIn(BaseModel):
+    score: int
+    note: Optional[str] = None
+    user_id: str = DEFAULT_USER
+
+
+class SleepIn(BaseModel):
+    user_id: str = DEFAULT_USER
+    recorded_at: Optional[str] = None
+    note: Optional[str] = None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -321,6 +343,40 @@ def api_sleep_stats(user_id: str = DEFAULT_USER, days: int = 7):
     return get_sleep_stats(user_id=user_id, days=days)
 
 
+@api_router.get("/sleep/active")
+def api_active_sleep(user_id: str = DEFAULT_USER):
+    """현재 진행 중인 수면 세션. 모바일의 취침/기상 버튼 상태에 사용한다."""
+    session = get_open_session(user_id=user_id)
+    return {"active": session is not None, "session": session}
+
+
+@api_router.post("/sleep/start")
+def api_start_sleep(body: SleepIn):
+    """취침 기록을 시작한다. 중복 요청은 기존 세션을 그대로 반환한다."""
+    active = get_open_session(user_id=body.user_id)
+    if active:
+        return {"ok": True, "already_active": True, "session": active}
+    log_id = start_sleep(
+        user_id=body.user_id,
+        sleep_at=body.recorded_at or now_local().isoformat(timespec="seconds"),
+        note=body.note or "모바일 수동 기록",
+    )
+    return {"ok": True, "already_active": False, "id": log_id}
+
+
+@api_router.post("/sleep/end")
+def api_end_sleep(body: SleepIn):
+    """진행 중인 수면 세션을 종료하고 수면 시간을 반환한다."""
+    active = get_open_session(user_id=body.user_id)
+    if not active:
+        raise HTTPException(status_code=409, detail="진행 중인 수면 기록이 없어요.")
+    duration = end_sleep(
+        active["id"],
+        wake_at=body.recorded_at or now_local().isoformat(timespec="seconds"),
+    )
+    return {"ok": True, "id": active["id"], "duration_minutes": duration}
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 컨디션 (Condition)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -430,6 +486,8 @@ def api_lifelog_summary(user_id: str = DEFAULT_USER, date: Optional[str] = None)
 @api_router.post("/health/weight", status_code=201)
 def api_add_weight(body: WeightIn):
     """몸무게 기록"""
+    if not 20 <= body.weight_kg <= 300:
+        raise HTTPException(status_code=422, detail="몸무게는 20kg부터 300kg 사이로 입력해 주세요.")
     wid = add_weight_log(
         user_id=body.user_id,
         weight_kg=body.weight_kg,
@@ -437,6 +495,13 @@ def api_add_weight(body: WeightIn):
         note=body.note,
     )
     return {"id": wid}
+
+
+@api_router.get("/health/weight/today")
+def api_today_weight(user_id: str = DEFAULT_USER):
+    """오늘 몸무게 기록과 가장 최근 값을 반환한다."""
+    logs = get_today_weight_logs(user_id=user_id)
+    return {"logs": logs, "latest": logs[0] if logs else None}
 
 
 @api_router.post("/health/water", status_code=201)
@@ -452,6 +517,25 @@ def api_today_water(user_id: str = DEFAULT_USER):
     """오늘 물 섭취 잔 수"""
     cups = get_today_water_count(user_id=user_id)
     return {"today_cups": cups}
+
+
+@api_router.post("/health/condition", status_code=201)
+def api_add_condition(body: ConditionIn):
+    """사용자가 체감한 오늘 컨디션을 1~10점으로 기록한다."""
+    if not 1 <= body.score <= 10:
+        raise HTTPException(status_code=422, detail="컨디션은 1점부터 10점 사이로 입력해 주세요.")
+    mood = "happy" if body.score >= 8 else "neutral" if body.score >= 5 else "tired"
+    content = f"컨디션 {body.score}점 (모바일 입력)"
+    if body.note and body.note.strip():
+        content += f" · {body.note.strip()}"
+    entry_id = add_journal(
+        user_id=body.user_id,
+        content=content,
+        mood=mood,
+        mood_score=body.score,
+        tags="condition",
+    )
+    return {"id": entry_id, "score": body.score, "mood": mood}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -495,8 +579,24 @@ def api_today(user_id: str = DEFAULT_USER):
     except Exception:
         pass
 
+    condition_entry = get_latest_condition_entry(
+        user_id=user_id,
+        entry_date=now.strftime("%Y-%m-%d"),
+    )
+    self_reported_condition = None
+    if condition_entry and condition_entry.get("mood_score") is not None:
+        self_reported_condition = {
+            "score": int(condition_entry["mood_score"]),
+            "note": condition_entry.get("content"),
+            "recorded_at": condition_entry.get("created_at"),
+        }
+
     # 물 섭취
     water_cups = get_today_water_count(user_id=user_id)
+
+    # 오늘 가장 최근 몸무게
+    weight_logs = get_today_weight_logs(user_id=user_id)
+    latest_weight = weight_logs[0] if weight_logs else None
 
     return {
         "date": now.strftime("%Y-%m-%d"),
@@ -505,7 +605,9 @@ def api_today(user_id: str = DEFAULT_USER):
         "alarms": alarms,
         "last_sleep": last_sleep,
         "condition": condition,
+        "self_reported_condition": self_reported_condition,
         "water_cups": water_cups,
+        "latest_weight": latest_weight,
     }
 
 

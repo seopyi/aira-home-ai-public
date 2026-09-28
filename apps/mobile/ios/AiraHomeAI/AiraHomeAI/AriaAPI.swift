@@ -22,6 +22,71 @@ struct HealthResponse: Decodable {
     let checked_at: String?
 }
 
+struct ConditionSummary: Decodable, Equatable {
+    let total: Int?
+    let label: String?
+    let advice: String?
+}
+
+struct SelfReportedCondition: Decodable, Equatable {
+    let score: Int
+    let note: String?
+    let recordedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case score, note
+        case recordedAt = "recorded_at"
+    }
+}
+
+struct WeightRecord: Decodable, Equatable {
+    let id: String?
+    let weightKg: Double
+    let recordedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case weightKg = "weight_kg"
+        case recordedAt = "recorded_at"
+    }
+}
+
+struct SleepRecord: Decodable, Equatable {
+    let id: String?
+    let sleepAt: String?
+    let wakeAt: String?
+    let durationMinutes: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case sleepAt = "sleep_at"
+        case wakeAt = "wake_at"
+        case durationMinutes = "duration_minutes"
+    }
+}
+
+struct TodayStatusResponse: Decodable, Equatable {
+    let date: String
+    let condition: ConditionSummary?
+    let selfReportedCondition: SelfReportedCondition?
+    let waterCups: Int
+    let lastSleep: SleepRecord?
+    let latestWeight: WeightRecord?
+
+    enum CodingKeys: String, CodingKey {
+        case date, condition
+        case selfReportedCondition = "self_reported_condition"
+        case waterCups = "water_cups"
+        case lastSleep = "last_sleep"
+        case latestWeight = "latest_weight"
+    }
+}
+
+struct ActiveSleepResponse: Decodable, Equatable {
+    let active: Bool
+    let session: SleepRecord?
+}
+
 struct AriaAPI {
     let baseUrl: String
 
@@ -44,6 +109,11 @@ struct AriaAPI {
 
     func today(userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
         try await getDict("api/today", params: ["user_id": userId])
+    }
+
+    func todayStatus(userId: String = AppSettings.shared.userId) async throws -> TodayStatusResponse {
+        let data = try await fetch("api/today", params: ["user_id": userId])
+        return try JSONDecoder().decode(TodayStatusResponse.self, from: data)
     }
 
     func listEvents(userId: String = AppSettings.shared.userId, days: Int = 7) async throws -> [[String: Any]] {
@@ -92,6 +162,38 @@ struct AriaAPI {
 
     func addWater(userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
         try await request(method: "POST", path: "api/health/water", params: ["user_id": userId], body: [:])
+    }
+
+    func addWeight(_ weightKg: Double, userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
+        try await request(method: "POST", path: "api/health/weight", body: [
+            "weight_kg": weightKg,
+            "user_id": userId,
+        ])
+    }
+
+    func addCondition(
+        _ score: Int,
+        note: String? = nil,
+        userId: String = AppSettings.shared.userId
+    ) async throws -> [String: Any] {
+        var body: [String: Any] = ["score": score, "user_id": userId]
+        if let note, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            body["note"] = note
+        }
+        return try await request(method: "POST", path: "api/health/condition", body: body)
+    }
+
+    func activeSleep(userId: String = AppSettings.shared.userId) async throws -> ActiveSleepResponse {
+        let data = try await fetch("api/sleep/active", params: ["user_id": userId])
+        return try JSONDecoder().decode(ActiveSleepResponse.self, from: data)
+    }
+
+    func startSleep(userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
+        try await request(method: "POST", path: "api/sleep/start", body: ["user_id": userId])
+    }
+
+    func endSleep(userId: String = AppSettings.shared.userId) async throws -> [String: Any] {
+        try await request(method: "POST", path: "api/sleep/end", body: ["user_id": userId])
     }
 
     func capture(text: String, userId: String = AppSettings.shared.userId, source: String = "ios") async throws -> [String: Any] {

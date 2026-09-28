@@ -11,7 +11,12 @@ struct ContentView: View {
             Group {
                 switch selectedTab {
                 case 0:
-                    HomeView(vm: ariaVm, onOpenSchedule: { selectedTab = 1 }, onCapture: { showCapture = true })
+                    HomeView(
+                        vm: ariaVm,
+                        onOpenSchedule: { selectedTab = 1 },
+                        onOpenInsight: { selectedTab = 3 },
+                        onCapture: { showCapture = true }
+                    )
                 case 1:
                     ScheduleView(ariaVm: ariaVm)
                 case 2:
@@ -21,7 +26,12 @@ struct ContentView: View {
                 case 4:
                     MemoryView()
                 default:
-                    HomeView(vm: ariaVm, onOpenSchedule: { selectedTab = 1 }, onCapture: { showCapture = true })
+                    HomeView(
+                        vm: ariaVm,
+                        onOpenSchedule: { selectedTab = 1 },
+                        onOpenInsight: { selectedTab = 3 },
+                        onCapture: { showCapture = true }
+                    )
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

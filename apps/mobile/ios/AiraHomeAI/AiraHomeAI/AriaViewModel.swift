@@ -34,6 +34,20 @@ struct UrgentItem {
     let timeDescription: String
 }
 
+enum AriaConnectionState {
+    case checking
+    case connected
+    case offline
+
+    var label: String {
+        switch self {
+        case .checking: return "서버 확인 중"
+        case .connected: return "서버 연결됨"
+        case .offline: return "오프라인"
+        }
+    }
+}
+
 struct TodayHomeSnapshot {
     let eventCount: Int
     let taskCount: Int
@@ -44,6 +58,12 @@ struct TodayHomeSnapshot {
     let tasks: [[String: Any]]
     let events: [[String: Any]]
     let alarms: [[String: Any]]
+    let conditionScore: Int?
+    let selfConditionScore: Int?
+    let conditionLabel: String?
+    let waterCups: Int
+    let latestWeightKg: Double?
+    let lastSleepMinutes: Int?
 }
 
 @MainActor
@@ -56,6 +76,7 @@ class AriaViewModel: ObservableObject {
     @Published var urgentItem: UrgentItem? = nil
     @Published var pendingCaptures: [CaptureItem] = []
     @Published var chatHistory: [ChatMessage] = []
+    @Published var connectionState: AriaConnectionState = .checking
 
     private let settings: AppSettings
     let sessionId = UUID().uuidString
@@ -91,8 +112,12 @@ class AriaViewModel: ObservableObject {
                 homeSnapshot = snap
                 homeStatusMessage = emotionalStatus(snap)
                 urgentItem = buildUrgentItem(today)
+                connectionState = .connected
             } catch {
-                // Keep existing message — server may be offline
+                connectionState = .offline
+                if homeSnapshot == nil {
+                    homeStatusMessage = "서버에 연결하지 못했어요. 설정에서 주소를 확인해 주세요."
+                }
             }
         }
     }
@@ -139,11 +164,13 @@ class AriaViewModel: ObservableObject {
                         id: cardId
                     )
                 }
+                AriaHaptics.success()
                 loadChatHistory()
             } catch {
                 if let idx = receipts.firstIndex(where: { $0.id == cardId }) {
                     receipts[idx] = ReceiptCard(title: "오류", subtitle: error.localizedDescription, id: cardId)
                 }
+                AriaHaptics.error()
             }
         }
     }
@@ -161,9 +188,11 @@ class AriaViewModel: ObservableObject {
                 receipts.insert(ReceiptCard(title: title, subtitle: answer), at: 0)
                 pendingCaptures.removeAll { $0.id == item.id }
                 refreshTodayLine()
+                AriaHaptics.success()
                 onDone?()
             } catch {
                 receipts.insert(ReceiptCard(title: "캡처 실패", subtitle: error.localizedDescription), at: 0)
+                AriaHaptics.error()
                 onDone?()
             }
         }
@@ -213,6 +242,10 @@ class AriaViewModel: ObservableObject {
         let events = today["events"] as? [[String: Any]] ?? []
         let tasks  = today["tasks"]  as? [[String: Any]] ?? []
         let alarms = today["alarms"] as? [[String: Any]] ?? []
+        let condition = today["condition"] as? [String: Any]
+        let selfCondition = today["self_reported_condition"] as? [String: Any]
+        let latestWeight = today["latest_weight"] as? [String: Any]
+        let lastSleep = today["last_sleep"] as? [String: Any]
 
         return TodayHomeSnapshot(
             eventCount: events.count,
@@ -223,8 +256,22 @@ class AriaViewModel: ObservableObject {
             notesLine: summarizeTasks(tasks),
             tasks: tasks,
             events: events,
-            alarms: alarms
+            alarms: alarms,
+            conditionScore: number(condition?["total"]).map { Int($0) },
+            selfConditionScore: number(selfCondition?["score"]).map { Int($0) },
+            conditionLabel: condition?["label"] as? String,
+            waterCups: Int(number(today["water_cups"]) ?? 0),
+            latestWeightKg: number(latestWeight?["weight_kg"]),
+            lastSleepMinutes: number(lastSleep?["duration_minutes"]).map { Int($0) }
         )
+    }
+
+    private func number(_ value: Any?) -> Double? {
+        if let value = value as? Double { return value }
+        if let value = value as? Int { return Double(value) }
+        if let value = value as? NSNumber { return value.doubleValue }
+        if let value = value as? String { return Double(value) }
+        return nil
     }
 
     private func buildUrgentItem(_ today: [String: Any]) -> UrgentItem? {
@@ -367,6 +414,8 @@ class DayViewModel: ObservableObject {
     @Published var monthEventCounts: [String: Int] = [:]
 
     private let settings: AppSettings
+    private var dayLoadTask: Task<Void, Never>?
+    private var monthLoadTask: Task<Void, Never>?
 
     init(settings: AppSettings = .shared) {
         self.settings = settings
@@ -380,15 +429,21 @@ class DayViewModel: ObservableObject {
             dayState = .loading
         }
         let dateStr = isoDate(date)
-        Task {
+        dayLoadTask?.cancel()
+        dayLoadTask = Task {
             do {
                 let events = try await api.listEvents(
                     startDate: "\(dateStr)T00:00:00",
                     endDate: "\(dateStr)T23:59:59"
                 )
+                try Task.checkCancellation()
                 let todayEvents = events.filter { ($0["start_at"] as? String)?.hasPrefix(dateStr) == true }
-                let summary = try? await api.today()
+                let summary = Calendar.current.isDateInToday(date) ? (try? await api.today()) : nil
+                try Task.checkCancellation()
+                guard Calendar.current.isDate(selectedDate, inSameDayAs: date) else { return }
                 dayState = .success(events: todayEvents, summary: summary)
+            } catch is CancellationError {
+                return
             } catch {
                 dayState = .error(error.localizedDescription)
             }
@@ -396,22 +451,34 @@ class DayViewModel: ObservableObject {
     }
 
     func loadMonth(_ year: Int, _ month: Int) {
-        Task {
+        var components = DateComponents()
+        components.year = year
+        components.month = month
+        components.day = 1
+        guard let monthStart = Calendar.current.date(from: components),
+              let nextMonth = Calendar.current.date(byAdding: .month, value: 1, to: monthStart),
+              let monthEnd = Calendar.current.date(byAdding: .second, value: -1, to: nextMonth) else { return }
+        let start = "\(isoDate(monthStart))T00:00:00"
+        let end = "\(isoDate(monthEnd))T23:59:59"
+
+        monthLoadTask?.cancel()
+        monthLoadTask = Task {
             do {
-                let events = try await api.listEvents(days: 60)
+                let events = try await api.listEvents(startDate: start, endDate: end)
+                try Task.checkCancellation()
                 var counts: [String: Int] = [:]
-                let cal = Calendar.current
                 for ev in events {
                     guard let startAt = ev["start_at"] as? String else { continue }
                     let dayStr = String(startAt.prefix(10))
-                    guard let date = iso8601Date(dayStr) else { continue }
-                    let comps = cal.dateComponents([.year, .month], from: date)
-                    if comps.year == year && comps.month == month {
-                        counts[dayStr, default: 0] += 1
-                    }
+                    counts[dayStr, default: 0] += 1
                 }
+                try Task.checkCancellation()
                 monthEventCounts = counts
-            } catch {}
+            } catch is CancellationError {
+                return
+            } catch {
+                monthEventCounts = [:]
+            }
         }
     }
 
@@ -426,11 +493,6 @@ class DayViewModel: ObservableObject {
         return f.string(from: date)
     }
 
-    private func iso8601Date(_ str: String) -> Date? {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        return f.date(from: str)
-    }
 }
 
 // MARK: - InsightViewModel
@@ -456,26 +518,35 @@ class InsightViewModel: ObservableObject {
     func refresh() {
         state = .loading
         Task {
-            do {
-                async let planning = api.planningToday()
-                async let sleep = api.sleepStats()
-                async let today = api.today()
-                async let weekly = api.weeklyReport()
-                let (p, s, t, w) = try await (planning, sleep, today, weekly)
-                var merged = p
-                merged["sleep_stats"] = s
-                merged["today"] = t
-                merged["weekly_report"] = w
-                if var condition = merged["condition"] as? [String: Any],
-                   condition["avg_sleep"] == nil,
-                   let avgSleep = s["avg_sleep_hours"] {
-                    condition["avg_sleep"] = "\(avgSleep)h"
-                    merged["condition"] = condition
-                }
-                state = .success(merged)
-            } catch {
-                state = .error(error.localizedDescription)
+            async let planning = try? await api.planningToday()
+            async let sleep = try? await api.sleepStats()
+            async let today = try? await api.today()
+            async let weekly = try? await api.weeklyReport()
+            let (p, s, t, w) = await (planning, sleep, today, weekly)
+
+            guard p != nil || s != nil || t != nil || w != nil else {
+                state = .error("서버에서 상태 데이터를 불러오지 못했어요.")
+                return
             }
+
+            var merged = p ?? [:]
+            if let s {
+                merged["sleep_stats"] = s
+            }
+            if let t {
+                merged["today"] = t
+            }
+            if let w {
+                merged["weekly_report"] = w
+            }
+            if let s,
+               var condition = merged["condition"] as? [String: Any],
+               condition["avg_sleep"] == nil,
+               let avgSleep = s["avg_sleep_hours"] {
+                condition["avg_sleep"] = "\(avgSleep)h"
+                merged["condition"] = condition
+            }
+            state = .success(merged)
         }
     }
 }

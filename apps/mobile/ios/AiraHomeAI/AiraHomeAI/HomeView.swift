@@ -3,7 +3,9 @@ import Combine
 
 struct HomeView: View {
     @ObservedObject var vm: AriaViewModel
+    @ObservedObject private var settings = AppSettings.shared
     var onOpenSchedule: () -> Void
+    var onOpenInsight: () -> Void
     var onCapture: () -> Void
     @State private var showSettings = false
     @State private var composerText = ""
@@ -52,19 +54,32 @@ struct HomeView: View {
 
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
-                    HomeEditorialHeader(onSettings: { showSettings = true })
+                    HomeEditorialHeader(
+                        connectionState: vm.connectionState,
+                        onSettings: { showSettings = true }
+                    )
                         .padding(.top, 8)
 
-                    OrbStatusSection(status: vm.isSending ? "응답 중" : "대기 중", active: vm.isSending)
+                    OrbStatusSection(
+                        status: vm.isSending ? "응답 중" : vm.connectionState.label,
+                        active: vm.isSending
+                    )
                         .padding(.top, 6)
 
                     HomeGreeting(
+                        displayName: settings.displayName,
                         conversationCount: vm.chatHistory.count,
                         rememberedCount: rememberedCount,
                         statusLine: vm.homeStatusMessage
                     )
                     .padding(.horizontal, 28)
                     .padding(.top, 2)
+
+                    if let snapshot = vm.homeSnapshot {
+                        HomeVitalsStrip(snapshot: snapshot, action: onOpenInsight)
+                            .padding(.horizontal, 20)
+                            .padding(.top, 16)
+                    }
 
                     HomeComposer(
                         text: $composerText,
@@ -120,6 +135,7 @@ struct HomeView: View {
 }
 
 private struct HomeEditorialHeader: View {
+    let connectionState: AriaConnectionState
     let onSettings: () -> Void
 
     var body: some View {
@@ -131,10 +147,10 @@ private struct HomeEditorialHeader: View {
             Spacer()
             HStack(spacing: 7) {
                 Circle()
-                    .fill(AriaTheme.mint)
+                    .fill(statusColor)
                     .frame(width: 5, height: 5)
-                    .shadow(color: AriaTheme.mint.opacity(0.9), radius: 8)
-                Text("집에서 듣는 중")
+                    .shadow(color: statusColor.opacity(0.9), radius: 8)
+                Text(connectionState.label)
                     .font(AriaTheme.mono(10))
                     .tracking(1.4)
                     .foregroundColor(AriaTheme.textDim)
@@ -149,6 +165,14 @@ private struct HomeEditorialHeader: View {
         }
         .padding(.horizontal, 28)
         .padding(.bottom, 4)
+    }
+
+    private var statusColor: Color {
+        switch connectionState {
+        case .checking: return AriaTheme.gold
+        case .connected: return AriaTheme.mint
+        case .offline: return AriaTheme.rose
+        }
     }
 }
 
@@ -171,13 +195,14 @@ private struct OrbStatusSection: View {
 }
 
 private struct HomeGreeting: View {
+    let displayName: String
     let conversationCount: Int
     let rememberedCount: Int
     let statusLine: String
 
     var body: some View {
         VStack(spacing: 10) {
-            Text("안녕, 진.")
+            Text("안녕, \(displayName).")
                 .font(AriaTheme.editorial(34))
                 .foregroundColor(AriaTheme.textPrimary)
             Text(subtitle)
@@ -194,6 +219,97 @@ private struct HomeGreeting: View {
             return "최근 대화 \(conversationCount)개를 이어보고 있어.\n오늘 챙길 건 \(rememberedCount)개로 정리했어."
         }
         return statusLine.isEmpty ? "아직 기록된 데이터가 없어." : statusLine
+    }
+}
+
+private struct HomeVitalsStrip: View {
+    let snapshot: TodayHomeSnapshot
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 0) {
+                HomeVitalMetric(
+                    icon: "bolt.heart.fill",
+                    value: snapshot.selfConditionScore.map { "\($0)/10" }
+                        ?? snapshot.conditionScore.map { "\($0)" }
+                        ?? "—",
+                    unit: snapshot.selfConditionScore == nil ? "컨디션" : "체감",
+                    tint: AriaTheme.mint
+                )
+                HomeVitalDivider()
+                HomeVitalMetric(
+                    icon: "drop.fill",
+                    value: "\(snapshot.waterCups)",
+                    unit: "물 · 잔",
+                    tint: Color.cyan
+                )
+                HomeVitalDivider()
+                HomeVitalMetric(
+                    icon: "scalemass.fill",
+                    value: snapshot.latestWeightKg.map(PersonalStatusViewModel.weightText) ?? "—",
+                    unit: "몸무게",
+                    tint: AriaTheme.gold
+                )
+                HomeVitalDivider()
+                HomeVitalMetric(
+                    icon: "bed.double.fill",
+                    value: shortSleep,
+                    unit: "수면",
+                    tint: AriaTheme.purple
+                )
+            }
+            .padding(.vertical, 14)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(AriaTheme.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(AriaTheme.hairline, lineWidth: 1)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("오늘 상태 열기")
+    }
+
+    private var shortSleep: String {
+        guard let minutes = snapshot.lastSleepMinutes, minutes > 0 else { return "—" }
+        let hours = Double(minutes) / 60.0
+        return String(format: "%.1fh", hours)
+    }
+}
+
+private struct HomeVitalMetric: View {
+    let icon: String
+    let value: String
+    let unit: String
+    let tint: Color
+
+    var body: some View {
+        VStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(tint)
+            Text(value)
+                .font(AriaTheme.mono(13, weight: .semibold))
+                .foregroundColor(AriaTheme.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+            Text(unit)
+                .font(.system(size: 8.5, weight: .medium))
+                .foregroundColor(AriaTheme.textDim)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+private struct HomeVitalDivider: View {
+    var body: some View {
+        Rectangle()
+            .fill(AriaTheme.hairline)
+            .frame(width: 1, height: 38)
     }
 }
 
@@ -240,12 +356,13 @@ private struct HomeComposer: View {
                     .frame(width: 1, height: 16)
 
                 Button(action: onCapture) {
-                    Image(systemName: "mic")
+                    Image(systemName: "square.and.pencil")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundColor(AriaTheme.mint)
                         .frame(width: 26, height: 26)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("빠른 캡처 열기")
 
                 Button(action: onSend) {
                     Image(systemName: "arrow.up")
