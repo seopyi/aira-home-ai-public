@@ -10,11 +10,24 @@ from tests.test_support import ensure_test_import_paths
 
 ensure_test_import_paths()
 
+from voice_assistant import _OWNER_ENROLL_TRIGGER  # noqa: E402
 from wake_word_listener import WakeWordListener  # noqa: E402
 from voice_profiles import VoiceProfileManager  # noqa: E402
 
 
 class VoiceFlowContractTests(unittest.TestCase):
+    def test_owner_enrollment_phrases_are_recognized(self) -> None:
+        phrases = [
+            "내 목소리 등록해줘",
+            "제 음성을 기억해줘",
+            "화자 등록 시작해줘",
+            "목소리 학습할게",
+        ]
+
+        for phrase in phrases:
+            with self.subTest(phrase=phrase):
+                self.assertIsNotNone(_OWNER_ENROLL_TRIGGER.search(phrase))
+
     def test_pause_and_resume_drain_stale_audio(self) -> None:
         listener = WakeWordListener(lambda *_: None, cooldown=1.0)
         listener._audio_queue.put(b"stale")

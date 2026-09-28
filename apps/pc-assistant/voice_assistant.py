@@ -1469,12 +1469,20 @@ _ENROLL_TRIGGER = re.compile(
     re.IGNORECASE,
 )
 
+_OWNER_ENROLL_TRIGGER = re.compile(
+    r"((내|제)\s*)?(목소리|음성|화자).{0,8}(등록|기억|저장|학습)"
+    r"|(목소리|음성|화자)\s*(등록|기억|저장|학습)\s*(시작|해줘|할게|하자)",
+    re.IGNORECASE,
+)
+
 _ENROLL_PROMPTS = [
     "아리아, 안녕!",
     "오늘 일정 알려줘.",
     "할 일 추가해줘.",
     "지금 날씨 어때?",
     "타이머 5분 맞춰줘.",
+    "내일 오전 10시에 알람 맞춰줘.",
+    "오늘 하루 브리핑해줘.",
 ]
 
 _RELATION_TO_ID: dict[str, str] = {
@@ -2024,6 +2032,19 @@ def main():
 
         return interrupted
 
+    def _start_voice_enrollment(*, user_id: str, name: str, relation: str) -> None:
+        _enrolling[0] = {
+            "relation": relation,
+            "user_id": user_id,
+            "name": name,
+            "samples": [],
+        }
+        _speak_tts_interruptible(
+            f"{name} 목소리를 등록할게요. 제가 말하는 문장을 평소 목소리로 따라 해주세요. "
+            f"총 {len(_ENROLL_PROMPTS)}개 문장을 녹음할게요."
+        )
+        _speak_tts_interruptible(f"첫 번째 문장입니다. '{_ENROLL_PROMPTS[0]}'")
+
     def _handle_transcribed_text(transcribed: str, session_id: str | None = None) -> bool:
         """인식된 텍스트 처리. 반환값: 연속 대화를 이어갈지 여부."""
         nonlocal history
@@ -2047,23 +2068,28 @@ def main():
             print("   ↩ 대기 모드로 돌아갑니다.")
             return False
 
-        # ── 목소리 등록 트리거 (주인만 새 사용자 등록 가능) ──────────────────
+        # 프로필이 없어도 음성만으로 최초 주인 등록을 시작할 수 있다.
+        if _OWNER_ENROLL_TRIGGER.search(normalized_text):
+            if (
+                _voice_profiles.has_profiles
+                and _current_user_id[0] != _voice_profiles.owner_user_id
+            ):
+                _speak_tts_interruptible("주인 목소리로 확인된 경우에만 다시 등록할 수 있어요.")
+                return False
+            _start_voice_enrollment(user_id="owner", name="주인", relation="owner")
+            return True
+
+        # ── 가족 목소리 등록 트리거 (주인만 새 사용자 등록 가능) ────────────
         if _current_user_id[0] == _voice_profiles.owner_user_id:
             enroll_match = _ENROLL_TRIGGER.search(normalized_text)
             if enroll_match:
                 relation = enroll_match.group(2)
                 user_id_key = _RELATION_TO_ID.get(relation, relation)
-                _enrolling[0] = {
-                    "relation": relation,
-                    "user_id": user_id_key,
-                    "name": relation,
-                    "samples": [],
-                }
-                _speak_tts_interruptible(
-                    f"{relation} 분 목소리를 등록할게요. "
-                    "제 안내에 따라 말씀하신 문장을 읽어 주시면 돼요."
+                _start_voice_enrollment(
+                    user_id=user_id_key,
+                    name=relation,
+                    relation=relation,
                 )
-                _speak_tts_interruptible(f"첫 번째: '{_ENROLL_PROMPTS[0]}'라고 말씀해 주세요.")
                 return True
 
         if not _is_valid_user_text(normalized_text):
@@ -2169,15 +2195,17 @@ def main():
             elif _should_use_wake_carry_over(carry_over_text, match_score=carry_over_score):
                 logger.info("Using wake carry-over command text: %r", carry_over_text)
                 _handle_transcribed_text(carry_over_text, session_id=session_id)
-                return
+                if _enrolling[0] is None:
+                    return
             else:
                 logger.info(
                     "Wake carry-over rejected. Falling back to live capture. text=%r score=%.3f",
                     carry_over_text,
                     carry_over_score,
                 )
-            _acknowledge_wake()
-            time.sleep(0.18)
+            if _enrolling[0] is None:
+                _acknowledge_wake()
+                time.sleep(0.18)
 
         try:
             from config import FOLLOW_UP_WINDOW_SEC
@@ -2216,19 +2244,42 @@ def main():
                     if audio_data.ndim > 1:
                         audio_data = audio_data[:, 0]
                     state = _enrolling[0]
-                    state["samples"].append((audio_data, sr))
+                    quality = audio_quality_stats(audio_data, int(sr))
+                    if (
+                        quality["duration_sec"] < 0.6
+                        or quality["rms"] < 0.003
+                        or quality["activity"] < 0.05
+                    ):
+                        prompt_index = len(state["samples"])
+                        _speak_tts_interruptible(
+                            "목소리가 너무 작거나 짧게 들렸어요. "
+                            f"같은 문장을 다시 말해주세요. '{_ENROLL_PROMPTS[prompt_index]}'"
+                        )
+                        continue
+
+                    normalized_audio = (
+                        resample_audio(audio_data, int(sr), SAMPLE_RATE)
+                        if int(sr) != SAMPLE_RATE
+                        else np.asarray(audio_data, dtype=np.float32)
+                    )
+                    state["samples"].append(normalized_audio)
                     idx = len(state["samples"])
-                    needed = 5
+                    needed = len(_ENROLL_PROMPTS)
                     if idx < needed:
-                        _speak_tts_interruptible(f"{idx + 1}번째: '{_ENROLL_PROMPTS[idx]}'라고 말씀해 주세요.")
+                        _speak_tts_interruptible(
+                            f"좋아요. {idx + 1}번째 문장입니다. '{_ENROLL_PROMPTS[idx]}'"
+                        )
                     else:
-                        raw_audio = [s for s, _ in state["samples"]]
                         count = _voice_profiles.enroll(
                             state["user_id"], state["name"], state["relation"],
-                            raw_audio, sr,
+                            state["samples"], SAMPLE_RATE,
                         )
                         if count >= 3:
-                            _speak_tts_interruptible(f"{state['name']} 분 목소리가 등록됐어요! 앞으로 부르시면 바로 알아볼게요.")
+                            _current_user_id[0] = state["user_id"]
+                            _speak_tts_interruptible(
+                                f"{state['name']} 목소리 등록이 끝났어요. "
+                                "이제 등록된 목소리인지 확인하고 명령을 들을게요."
+                            )
                             print(f"  ✅ 등록 완료: {state['name']} ({state['user_id']}) — 샘플 {count}개")
                         else:
                             _speak_tts_interruptible("등록 중 문제가 생겼어요. 다시 시도해 주세요.")
