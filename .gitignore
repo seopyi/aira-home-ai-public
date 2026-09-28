@@ -9,11 +9,14 @@ __pycache__/
 venv/
 
 # IDE / local tooling
+.DS_Store
 .idea/
 .vscode/
 *.swp
 .claude/
 node_modules/
+xcuserdata/
+*.xcuserstate
 
 # Local DB data
 data/
