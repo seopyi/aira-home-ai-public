@@ -109,6 +109,7 @@ ipconfig getifaddr en0
 | 음성 대화 (로컬) | `OPENAI_API_KEY` (GPT용), 마이크 |
 | 음성 대화 (TTS API) | `OPENAI_API_KEY`, `USE_LOCAL_TTS=False` |
 | 일정/할일 관리 | 없음 (SQLite 자동) |
+| 목표 추적·상기 | 서버 + 알람 워커, 모바일 푸시는 FCM 설정 |
 | 날씨 | `KMA_API_KEY` |
 | 이동 시간 계산 | `HOME_ADDRESS` 설정 |
 | 카메라 행동 감지 | 웹캠, `pip install mediapipe opencv-python` |
@@ -160,6 +161,27 @@ curl http://localhost:8000/health
 
 기본 `VOICE_ACCESS_MODE=owner`는 주인 프로필만 허용합니다. 등록된 가족 목소리도
 허용하려면 `registered`, 화자 제한을 끄려면 `off`로 바꿉니다.
+
+### 목표 추적과 상기
+
+목표는 등록과 상기를 분리합니다. `영어 강의 끝내기를 목표로 등록해줘`는 기록만
+하고, `2일마다 저녁 8시에 챙겨줘`까지 명시해야 알림이 생성됩니다. 다음 문장을
+음성과 앱 대화창에서 동일하게 사용할 수 있습니다.
+
+```text
+이번 주에 영어 강의 끝내기를 목표로 등록하고 2일마다 저녁 8시에 챙겨줘
+내 목표 보여줘
+영어 강의 끝내기 목표 40% 진행했어
+영어 강의 끝내기 목표 오늘은 상기하지 마
+영어 강의 끝내기 목표 다시 챙겨줘
+영어 강의 끝내기 목표 완료했어
+```
+
+웹사이트와 Obsidian 연동은 `GET/POST /api/goals`, `PATCH /api/goals/{goal_id}`와
+`POST /api/goals/{goal_id}/checkins`를 사용합니다. 외부 항목은 `source`와
+`source_ref`를 함께 보내면 같은 항목을 중복 생성하지 않고 갱신할 수 있습니다.
+서버가 실제 푸시를 발송하려면 `ARIA_SERVER_RUN_ALARM_WORKER=true`와 FCM 설정이
+필요합니다.
 
 ---
 

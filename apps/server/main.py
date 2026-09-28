@@ -74,6 +74,7 @@ def capabilities() -> dict[str, object]:
         "server_owned": [
             "schedule-crud",
             "task-crud",
+            "opt-in-goal-tracking",
             "alarm-storage",
             "sleep-and-lifelog",
             "chat-history",

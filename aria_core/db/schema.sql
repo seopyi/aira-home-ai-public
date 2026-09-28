@@ -50,6 +50,50 @@ CREATE TABLE IF NOT EXISTS tasks (
 
 CREATE INDEX IF NOT EXISTS idx_tasks_user_due ON tasks(user_id, due_at);
 
+-- 사용자가 명시적으로 등록한 장기 목표
+CREATE TABLE IF NOT EXISTS tracked_goals (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT,
+    source TEXT DEFAULT 'conversation',
+    source_ref TEXT,
+    target_at TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    progress_percent INTEGER DEFAULT 0,
+    reminder_enabled INTEGER DEFAULT 0,
+    reminder_interval_days INTEGER DEFAULT 3,
+    preferred_time TEXT DEFAULT '19:00',
+    next_reminder_at TEXT,
+    last_reminded_at TEXT,
+    paused_until TEXT,
+    completed_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tracked_goals_user_status
+    ON tracked_goals(user_id, status, next_reminder_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tracked_goals_source_ref
+    ON tracked_goals(user_id, source, source_ref) WHERE source_ref IS NOT NULL;
+
+-- 목표에 대해 사용자가 직접 남긴 진행 상황과 상태 변경 기록
+CREATE TABLE IF NOT EXISTS goal_checkins (
+    id TEXT PRIMARY KEY,
+    goal_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    note TEXT,
+    progress_percent INTEGER,
+    event_type TEXT NOT NULL DEFAULT 'checkin',
+    created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+    FOREIGN KEY (goal_id) REFERENCES tracked_goals(id),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_goal_checkins_goal_created
+    ON goal_checkins(goal_id, created_at);
+
 -- 알람 (alarms)
 CREATE TABLE IF NOT EXISTS alarms (
     id TEXT PRIMARY KEY,

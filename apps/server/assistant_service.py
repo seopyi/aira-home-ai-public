@@ -55,6 +55,7 @@ from aria_core.db.calendar import (  # noqa: E402
 )
 from aria_core.db.lifelog import add_journal  # noqa: E402
 from aria_core.db.sleep_log import end_sleep, get_open_session, start_sleep  # noqa: E402
+from aria_core.db.goals import add_checkin, add_goal, list_goals, update_goal  # noqa: E402
 
 
 def _speech_style() -> str:
@@ -617,6 +618,19 @@ def _build_dynamic_context(user_id: str, query_text: str | None = None) -> str:
         task_line = ""
 
     try:
+        goals = list_goals(user_id=user_id, status=None)
+        active_goals = [goal for goal in goals if goal.get("status") in {"active", "paused"}]
+        goal_line = "사용자가 등록한 목표: " + (
+            ", ".join(
+                f"{goal.get('title', '')} ({int(goal.get('progress_percent') or 0)}%)"
+                for goal in active_goals[:5]
+            )
+            if active_goals else "없음"
+        )
+    except Exception:
+        goal_line = ""
+
+    try:
         alarms = list_alarms(
             user_id=user_id,
             start_date=now.isoformat(timespec="seconds"),
@@ -630,11 +644,11 @@ def _build_dynamic_context(user_id: str, query_text: str | None = None) -> str:
     except Exception:
         alarm_line = ""
 
-    context_lines = "\n".join(line for line in [today_line, tomorrow_line, task_line, alarm_line] if line)
+    context_lines = "\n".join(line for line in [today_line, tomorrow_line, task_line, goal_line, alarm_line] if line)
 
     context_block = (
         f"\n\n[현재 상황]\n{context_lines}"
-        "\n위 데이터에 없는 일정·알람·할 일은 있다고 지어내지 마."
+        "\n위 데이터에 없는 일정·알람·할 일·목표는 있다고 지어내지 마."
         if context_lines else ""
     )
 
@@ -652,7 +666,7 @@ def _build_dynamic_context(user_id: str, query_text: str | None = None) -> str:
         "\n\n[절대 규칙 — 어기면 안 됨]"
         "\n- 사용자가 날짜·시간을 명시하지 않으면 절대 임의로 추측하거나 만들어내지 마."
         "\n  예: '아버지 생신이시거든' → '언제야? 일정에 넣어줄게' (O) / '내일 오전 9시구나' (X)"
-        "\n- 위 [현재 상황] 데이터에 없는 일정·알람·할 일을 있다고 말하지 마."
+        "\n- 위 [현재 상황] 데이터에 없는 일정·알람·할 일·목표를 있다고 말하지 마."
         "\n- 확실하지 않은 사실을 단정하지 마. 모르면 물어봐."
         "\n\n[말하는 방식]"
         "\n- 한국어로 말해. 따뜻하고 자연스럽고 가볍게."
@@ -2888,6 +2902,220 @@ def _handle_sleep_manual(text: str, user_id: str) -> tuple[str, bool]:
     return "잠들 때나 일어났을 때 다시 말해 주세요.", False
 
 
+_GOAL_REMINDER_RE = re.compile(r"(챙겨|상기|잊지\s*않|리마인드|알려줘)")
+
+
+def _goal_interval_days(text: str) -> int:
+    match = re.search(r"(\d+)\s*일\s*(?:마다|간격)", text)
+    if match:
+        return max(1, min(int(match.group(1)), 30))
+    if re.search(r"(매일|매일마다|하루마다)", text):
+        return 1
+    if re.search(r"(매주|일주일마다|주마다)", text):
+        return 7
+    return 3
+
+
+def _goal_preferred_time(text: str) -> str:
+    match = re.search(r"(오전|오후|저녁|밤|아침)?\s*(\d{1,2})\s*시(?:\s*(\d{1,2})\s*분)?", text)
+    if not match:
+        return "19:00"
+    label = match.group(1) or ""
+    hour = int(match.group(2))
+    minute = int(match.group(3) or 0)
+    if label in {"오후", "저녁", "밤"} and 1 <= hour <= 11:
+        hour += 12
+    elif label in {"오전", "아침"} and hour == 12:
+        hour = 0
+    return f"{hour % 24:02d}:{min(minute, 59):02d}"
+
+
+def _goal_target_at(text: str) -> str | None:
+    if not re.search(r"(까지|기한|마감|목표일)", text):
+        return None
+    date_range = parse_date_range(text)
+    if date_range:
+        return f"{date_range[1].isoformat()}T23:59:59"
+    try:
+        from .nlp.date_parser import parse_date_only
+
+        target = parse_date_only(text, now=now_local())
+    except Exception:
+        target = None
+    return f"{target.isoformat()}T23:59:59" if target else None
+
+
+def _clean_goal_title(text: str) -> str:
+    cleaned = re.sub(r"^(내\s*)?(이번\s*주|다음\s*주|이번\s*달|다음\s*달)(에|는)?\s*", "", text.strip())
+    cleaned = re.sub(r"(이번\s*주|다음\s*주|이번\s*달|다음\s*달|오늘|내일)\s*까지", " ", cleaned)
+    cleaned = re.sub(r"\d+\s*일\s*(마다|간격)|매일(?:마다)?|매주|일주일마다", " ", cleaned)
+    cleaned = re.sub(r"(?:오전|오후|저녁|밤|아침)?\s*\d{1,2}\s*시(?:\s*\d{1,2}\s*분)?(?:쯤|에)?", " ", cleaned)
+    cleaned = re.sub(r"^(내\s*)?목표(?:는|가)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*(?:을|를|하는\s*걸|하는\s*것을)?\s*목표(?:로|에)?\s*.*$", "", cleaned)
+    cleaned = re.sub(r"\s*목표\s*(완료|달성|끝냈|진행|상태|현황).*$", "", cleaned)
+    cleaned = re.sub(r"\s*(챙겨줘|챙겨\s*줘|상기시켜줘|리마인드해줘|잊지\s*않게\s*해줘).*$", "", cleaned)
+    cleaned = re.sub(r"\s*(등록|추가|저장|만들|세워)(해)?\s*줘.*$", "", cleaned)
+    cleaned = re.sub(r"\s*(했어|완료했어|달성했어|끝냈어)\s*$", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.!?~'")
+    cleaned = re.sub(r"(을|를|이|가|은|는|로)$", "", cleaned).strip()
+    return cleaned
+
+
+def _goal_candidates(user_id: str, *, include_completed: bool = False) -> list[dict[str, Any]]:
+    goals = list_goals(user_id=user_id, status=None)
+    if include_completed:
+        return goals
+    return [goal for goal in goals if goal.get("status") in {"active", "paused"}]
+
+
+def _find_goal_for_text(text: str, user_id: str, *, include_completed: bool = False) -> tuple[dict[str, Any] | None, bool]:
+    goals = _goal_candidates(user_id, include_completed=include_completed)
+    direct = [goal for goal in goals if str(goal.get("title") or "") in text]
+    if len(direct) == 1:
+        return direct[0], False
+    if len(direct) > 1:
+        return None, True
+
+    hint = _clean_goal_title(text)
+    hinted = [
+        goal for goal in goals
+        if hint and (hint in str(goal.get("title") or "") or str(goal.get("title") or "") in hint)
+    ]
+    if len(hinted) == 1:
+        return hinted[0], False
+    if len(hinted) > 1:
+        return None, True
+    if len(goals) == 1:
+        return goals[0], False
+    return None, len(goals) > 1
+
+
+def _goal_choice_message(user_id: str) -> str:
+    goals = _goal_candidates(user_id)
+    if not goals:
+        return "진행 중인 목표가 없어요. 먼저 목표를 등록해 주세요."
+    titles = ", ".join(f"'{goal.get('title', '목표')}'" for goal in goals[:5])
+    return f"어떤 목표인지 이름을 같이 말해 주세요. 현재 목표는 {titles}예요."
+
+
+def _handle_goal_add(text: str, user_id: str) -> tuple[str, bool]:
+    title = _clean_goal_title(text)
+    if not title or title in {"내", "이", "이거", "그거", "목표", "계획"}:
+        goals = _goal_candidates(user_id)
+        if len(goals) == 1 and _GOAL_REMINDER_RE.search(text):
+            goal = goals[0]
+            updated = update_goal(
+                str(goal["id"]),
+                user_id=user_id,
+                status="active",
+                reminder_enabled=True,
+                reminder_interval_days=_goal_interval_days(text),
+                preferred_time=_goal_preferred_time(text),
+            )
+            return f"'{(updated or goal).get('title', '목표')}' 목표를 챙겨드릴게요.", True
+        return "어떤 목표를 챙길지 말해 주세요. 예: '이번 달에 책 한 권 읽기를 목표로 등록하고 챙겨줘'.", False
+
+    reminder_enabled = bool(_GOAL_REMINDER_RE.search(text))
+    interval = _goal_interval_days(text)
+    preferred_time = _goal_preferred_time(text)
+    goal_id = add_goal(
+        user_id=user_id,
+        title=title,
+        source="conversation",
+        target_at=_goal_target_at(text),
+        reminder_enabled=reminder_enabled,
+        reminder_interval_days=interval,
+        preferred_time=preferred_time,
+    )
+    if reminder_enabled:
+        time_label = preferred_time
+        return f"'{title}' 목표를 등록했어요. {interval}일 간격으로 {time_label}쯤 가볍게 상기해 드릴게요.", True
+    return f"'{title}' 목표를 등록했어요. 상기는 켜지 않았고, 원할 때 '이 목표 챙겨줘'라고 말하면 시작할게요.", True
+
+
+def _handle_goal_query(text: str, user_id: str) -> tuple[str, bool]:
+    goals = _goal_candidates(user_id)
+    if not goals:
+        return "현재 추적 중인 목표가 없어요.", False
+    lines = []
+    for goal in goals[:8]:
+        status = "잠시 멈춤" if goal.get("status") == "paused" else f"{int(goal.get('progress_percent') or 0)}%"
+        reminder = " · 상기 켜짐" if goal.get("reminder_enabled") else ""
+        lines.append(f"• {goal.get('title', '목표')} — {status}{reminder}")
+    return f"현재 목표 {len(goals)}개예요.\n" + "\n".join(lines), False
+
+
+def _handle_goal_complete(text: str, user_id: str) -> tuple[str, bool]:
+    goal, _ambiguous = _find_goal_for_text(text, user_id)
+    if not goal:
+        return _goal_choice_message(user_id), False
+    updated = add_checkin(
+        str(goal["id"]),
+        user_id=user_id,
+        note=text,
+        progress_percent=100,
+        event_type="completed",
+    )
+    return f"'{(updated or goal).get('title', '목표')}' 목표를 완료로 기록했어요. 더 이상 이 목표로 상기하지 않을게요.", True
+
+
+def _handle_goal_checkin(text: str, user_id: str) -> tuple[str, bool]:
+    goal, _ambiguous = _find_goal_for_text(text, user_id)
+    if not goal:
+        return _goal_choice_message(user_id), False
+    percent_match = re.search(r"(\d{1,3})\s*%", text)
+    progress = min(100, int(percent_match.group(1))) if percent_match else (50 if "절반" in text else None)
+    updated = add_checkin(
+        str(goal["id"]),
+        user_id=user_id,
+        note=text,
+        progress_percent=progress,
+    )
+    if progress is not None:
+        return f"'{goal.get('title', '목표')}' 진행률을 {progress}%로 기록했어요.", True
+    return f"'{goal.get('title', '목표')}'의 진행 기록으로 남겼어요.", True
+
+
+def _handle_goal_pause(text: str, user_id: str) -> tuple[str, bool]:
+    goal, _ambiguous = _find_goal_for_text(text, user_id)
+    if not goal:
+        return _goal_choice_message(user_id), False
+    paused_until = None
+    days_match = re.search(r"(\d+)\s*일", text)
+    if days_match:
+        paused_until = (now_local() + timedelta(days=max(1, int(days_match.group(1))))).isoformat(timespec="seconds")
+    elif "일주일" in text or "이번 주" in text:
+        paused_until = (now_local() + timedelta(days=7)).isoformat(timespec="seconds")
+    elif "오늘" in text:
+        paused_until = (now_local() + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+    updated = update_goal(str(goal["id"]), user_id=user_id, status="paused", paused_until=paused_until)
+    suffix = " 정한 기간이 지나면 다시 이어갈게요." if paused_until else " 다시 챙겨 달라고 할 때까지 기다릴게요."
+    return f"'{(updated or goal).get('title', '목표')}' 상기를 잠시 멈췄어요.{suffix}", True
+
+
+def _handle_goal_resume(text: str, user_id: str) -> tuple[str, bool]:
+    goal, _ambiguous = _find_goal_for_text(text, user_id)
+    if not goal:
+        return _goal_choice_message(user_id), False
+    updated = update_goal(
+        str(goal["id"]),
+        user_id=user_id,
+        status="active",
+        reminder_enabled=True,
+        reminder_interval_days=_goal_interval_days(text) if re.search(r"(마다|매일|매주|간격)", text) else int(goal.get("reminder_interval_days") or 3),
+        preferred_time=_goal_preferred_time(text) if re.search(r"\d{1,2}\s*시", text) else str(goal.get("preferred_time") or "19:00"),
+    )
+    return f"'{(updated or goal).get('title', '목표')}'를 다시 챙겨드릴게요.", True
+
+
+def _handle_goal_reminder_off(text: str, user_id: str) -> tuple[str, bool]:
+    goal, _ambiguous = _find_goal_for_text(text, user_id)
+    if not goal:
+        return _goal_choice_message(user_id), False
+    updated = update_goal(str(goal["id"]), user_id=user_id, reminder_enabled=False)
+    return f"'{(updated or goal).get('title', '목표')}'는 기록만 유지하고 상기는 끄겠습니다.", True
+
+
 def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] | None]:
     diagnostics_keywords = (
         "서버 진단",
@@ -2903,6 +3131,14 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         return "server_diagnostics", _handle_server_diagnostics(text, user_id)
 
     rules: list[tuple[str, str, Any, tuple[str, ...]]] = [
+        # 목표는 사용자가 등록하거나 챙겨 달라고 한 항목만 추적한다.
+        ("goal_query", r"(내\s*)?(목표|챙겨\s*달라고\s*한\s*(것|거)).*(뭐|목록|보여|알려|현황|상태|있어)", _handle_goal_query, ()),
+        ("goal_complete", r"목표.*(완료|달성|끝냈)|.+목표를?\s*(완료|달성)|.+(완료|달성|끝냈).*(목표)", _handle_goal_complete, ()),
+        ("goal_pause", r"(목표|챙겨).*(당분간|잠깐|오늘|\d+\s*일|일주일).*(멈춰|쉬어|말하지\s*마|상기하지\s*마|챙기지\s*마)|(당분간|잠깐).*(목표|챙겨).*(멈춰|말하지\s*마)", _handle_goal_pause, ()),
+        ("goal_reminder_off", r"(목표|목표명|챙겨).*(알림|상기|챙기).*(꺼|그만|중지|하지\s*마)|(알림|상기).*(그만|꺼|중지).*(목표)", _handle_goal_reminder_off, ()),
+        ("goal_resume", r"(목표|목표명).*(다시\s*챙겨|상기\s*시작|알림\s*켜)|(다시\s*챙겨|상기\s*시작).*(목표)", _handle_goal_resume, ()),
+        ("goal_checkin", r"목표.*(\d{1,3}\s*%|절반|진행\s*기록|진행했)|(.+\s*목표).*(\d{1,3}\s*%|절반)", _handle_goal_checkin, ()),
+        ("goal_add", r"목표.*(등록|추가|저장|만들|세워|챙겨|상기|잊지\s*않|리마인드)|(.+)(목표로).*(등록|추가|저장|챙겨|상기)|(챙겨|상기|잊지\s*않).*(목표)", _handle_goal_add, ("목록", "뭐", "현황")),
         # ── 매일 쓰는 생활 기록·짧은 대화: 전부 로컬 처리 (AI 토큰 0)
         ("weight_query", r"(오늘\s*)?몸무게\s*(어때|얼마|알려|보여|확인|기록)", _handle_weight_query, ()),
         ("weight_record", r"(몸무게\s*\d|\d+(?:\.\d+)?\s*(키로|kg|킬로)|(아침|저녁|낮)\s*\d)", _handle_weight_record, ()),
@@ -3088,7 +3324,8 @@ def respond_to_user_text(
         }
 
     # ── 복합 의도 분리 ("A하고 B해줘" → 순차 처리) ────────────────────────
-    if not _no_split:
+    keep_goal_request_together = bool("목표" in text and _GOAL_REMINDER_RE.search(text))
+    if not _no_split and not keep_goal_request_together:
         parts = _split_multi_intents(text)
         if parts:
             answers: list[str] = []

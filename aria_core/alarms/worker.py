@@ -188,6 +188,9 @@ def _build_alarm_message(alarm: dict) -> str:
         return _build_departure_reminder_message(alarm)
     if atype == "sleep_briefing":
         return _build_sleep_briefing_message(alarm)
+    if atype == "goal_nudge":
+        title = str(alarm.get("title") or "목표").removeprefix("목표 확인:").strip()
+        return f"챙겨 달라고 한 '{title}' 목표가 있어요. 오늘 할 수 있는 만큼만 이어가 볼까요?"
     title = alarm.get("title") or "알람 시간입니다."
     trigger_at = alarm.get("trigger_at") or ""
     try:
@@ -335,6 +338,17 @@ def run_loop(poll_interval: int = 10):
                         )
                 elif atype == "wake_up_follow":
                     mark_alarm_triggered(alarm["id"])
+                elif atype == "goal_nudge":
+                    mark_alarm_triggered(alarm["id"])
+                    try:
+                        from aria_core.db.goals import mark_reminder_delivered
+                        from aria_core.goals.service import goal_id_from_alarm
+
+                        goal_id = goal_id_from_alarm(alarm)
+                        if goal_id:
+                            mark_reminder_delivered(goal_id, delivered_at=current_iso)
+                    except Exception as exc:
+                        logger.warning("Goal reminder state update failed: %s", exc)
                 else:
                     mark_alarm_triggered(alarm["id"])
             time.sleep(poll_interval)

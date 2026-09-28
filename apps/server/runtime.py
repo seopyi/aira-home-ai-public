@@ -25,6 +25,7 @@ _runtime_state: dict[str, Any] = {
     "proactive_scheduler_started": False,
     "proactive_last_run_at": None,
     "proactive_last_created_count": 0,
+    "goal_reminder_last_synced_count": 0,
     "proactive_runs": 0,
     "proactive_last_error": None,
 }
@@ -58,8 +59,12 @@ def _proactive_scheduler_runner(interval_sec: int) -> None:
             from .planning_service import ensure_proactive_alarms
 
             result = ensure_proactive_alarms(user_id="default")
+            from aria_core.goals.service import ensure_goal_reminders
+
+            goal_result = ensure_goal_reminders(user_id="default")
             _runtime_state["proactive_last_run_at"] = _now_stamp()
             _runtime_state["proactive_last_created_count"] = int(result.get("created_count") or 0)
+            _runtime_state["goal_reminder_last_synced_count"] = int(goal_result.get("synced_count") or 0)
             _runtime_state["proactive_runs"] = int(_runtime_state.get("proactive_runs") or 0) + 1
             _runtime_state["proactive_last_error"] = None
         except Exception as exc:
@@ -194,6 +199,7 @@ def runtime_snapshot() -> dict[str, Any]:
         "proactive_interval_sec": proactive_interval,
         "proactive_last_run_at": _runtime_state.get("proactive_last_run_at"),
         "proactive_last_created_count": int(_runtime_state.get("proactive_last_created_count") or 0),
+        "goal_reminder_last_synced_count": int(_runtime_state.get("goal_reminder_last_synced_count") or 0),
         "proactive_runs": int(_runtime_state.get("proactive_runs") or 0),
         "proactive_last_error": _runtime_state.get("proactive_last_error"),
         "watchdog_enabled": watchdog_enabled,

@@ -76,6 +76,14 @@ from aria_core.db.sleep_log import (
     list_sleep_logs,
     start_sleep,
 )
+from aria_core.db.goals import (
+    add_checkin,
+    add_goal,
+    get_goal,
+    list_checkins,
+    list_goals,
+    update_goal,
+)
 
 from aria_core.db.chat_history import (
     load_history as _load_chat_history,
@@ -180,6 +188,40 @@ class SleepIn(BaseModel):
     note: Optional[str] = None
 
 
+class GoalIn(BaseModel):
+    title: str
+    description: Optional[str] = None
+    source: str = "api"
+    source_ref: Optional[str] = None
+    target_at: Optional[str] = None
+    reminder_enabled: bool = False
+    reminder_interval_days: int = 3
+    preferred_time: str = "19:00"
+    next_reminder_at: Optional[str] = None
+    user_id: str = DEFAULT_USER
+
+
+class GoalPatch(BaseModel):
+    title: Optional[str] = None
+    description: Optional[str] = None
+    source_ref: Optional[str] = None
+    target_at: Optional[str] = None
+    status: Optional[str] = None
+    progress_percent: Optional[int] = None
+    reminder_enabled: Optional[bool] = None
+    reminder_interval_days: Optional[int] = None
+    preferred_time: Optional[str] = None
+    next_reminder_at: Optional[str] = None
+    paused_until: Optional[str] = None
+
+
+class GoalCheckinIn(BaseModel):
+    note: Optional[str] = None
+    progress_percent: Optional[int] = None
+    event_type: str = "checkin"
+    user_id: str = DEFAULT_USER
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 일정 (Events)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -272,6 +314,82 @@ def api_delete_task(task_id: str):
     """할일 삭제"""
     delete_task(task_id)
     return {"ok": True}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 명시적 목표 추적 (Goals)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@api_router.get("/goals")
+def api_list_goals(
+    user_id: str = DEFAULT_USER,
+    status: Optional[str] = "active",
+    include_archived: bool = False,
+):
+    """웹·앱·음성이 공유하는 목표 목록. 상기는 각 목표에서 별도로 동의한다."""
+    return list_goals(user_id=user_id, status=status or None, include_archived=include_archived)
+
+
+@api_router.post("/goals", status_code=201)
+def api_create_goal(body: GoalIn):
+    try:
+        goal_id = add_goal(**body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return get_goal(goal_id, user_id=body.user_id)
+
+
+@api_router.patch("/goals/{goal_id}")
+def api_update_goal(goal_id: str, body: GoalPatch, user_id: str = DEFAULT_USER):
+    try:
+        goal = update_goal(goal_id, user_id=user_id, **body.model_dump(exclude_none=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not goal:
+        raise HTTPException(status_code=404, detail="목표를 찾을 수 없어요.")
+    return goal
+
+
+@api_router.post("/goals/{goal_id}/checkins", status_code=201)
+def api_goal_checkin(goal_id: str, body: GoalCheckinIn):
+    goal = add_checkin(
+        goal_id,
+        user_id=body.user_id,
+        note=body.note,
+        progress_percent=body.progress_percent,
+        event_type=body.event_type,
+    )
+    if not goal:
+        raise HTTPException(status_code=404, detail="목표를 찾을 수 없어요.")
+    return goal
+
+
+@api_router.get("/goals/{goal_id}/checkins")
+def api_goal_checkins(goal_id: str, user_id: str = DEFAULT_USER, limit: int = 30):
+    if not get_goal(goal_id, user_id=user_id):
+        raise HTTPException(status_code=404, detail="목표를 찾을 수 없어요.")
+    return list_checkins(goal_id, user_id=user_id, limit=limit)
+
+
+@api_router.post("/goals/{goal_id}/complete")
+def api_complete_goal(goal_id: str, user_id: str = DEFAULT_USER):
+    goal = add_checkin(
+        goal_id,
+        user_id=user_id,
+        progress_percent=100,
+        event_type="completed",
+    )
+    if not goal:
+        raise HTTPException(status_code=404, detail="목표를 찾을 수 없어요.")
+    return goal
+
+
+@api_router.delete("/goals/{goal_id}")
+def api_archive_goal(goal_id: str, user_id: str = DEFAULT_USER):
+    goal = update_goal(goal_id, user_id=user_id, status="archived", reminder_enabled=False)
+    if not goal:
+        raise HTTPException(status_code=404, detail="목표를 찾을 수 없어요.")
+    return {"ok": True, "id": goal_id}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
