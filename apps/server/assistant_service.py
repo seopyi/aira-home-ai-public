@@ -2946,7 +2946,12 @@ def _match_rule(text: str, user_id: str) -> tuple[str | None, tuple[str, bool] |
         ("proactive_sync", r"(프로액티브|신호|알람|브리핑).*(동기화|재생성|다시\s*만들|다시\s*맞춰)|오늘\s*신호\s*다시", _handle_proactive_sync_command, ()),
         ("set_home_location", r"(우리\s*집은|집\s*주소는|집은)", _handle_set_home_location, ()),
         ("home_location_query", r"(우리\s*집.*어디|우리집이\s*어디|집이\s*어디|집\s*주소.*뭐였지|집\s*주소.*어디)", _handle_home_location_query, ()),
-        ("today_briefing", r"(오늘|지금|아침).*(브리핑|체크)|브리핑.*(오늘|일정|알람|할일)", _handle_today_briefing, ()),
+        (
+            "today_briefing",
+            r"(오늘|금일|아침|하루).*(브리핑|체크|요약|정리)|(브리핑|요약).*(오늘|일정|할\s*일|알람)|(일정|할\s*일|알람).*(브리핑|요약)|오늘\s*(뭐\s*(있어|해야)|어떻게\s*보내|하루\s*어때)",
+            _handle_today_briefing,
+            (),
+        ),
         ("leave_home_checklist", r"(외출|나갈|집\s*나가|출근|학교\s*가).*(준비|체크|점검|확인|브리핑|정리)|외출\s*준비|출발\s*브리핑", _handle_leave_briefing, ()),
         ("sleep_briefing", r"(취침|자기\s*전|잘\s*시간|잠들기\s*전).*(브리핑|정리|체크)|내일.*(언제\s*자|몇\s*시.*자면)", _handle_sleep_briefing, ()),
         ("replan_day", r"(일정|할일|할\s*일|오늘).*(다시\s*짜|재조정|재정리|재배치)|겹치는\s*일정.*(정리|조정)|밀린\s*할\s*일.*(정리|배치)", _handle_replan, ()),

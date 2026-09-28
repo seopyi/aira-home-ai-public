@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any
 
 
-from aria_core.db.calendar import list_events, list_pending_alarms, list_tasks  # noqa: E402
+from aria_core.db.calendar import list_alarms, list_events, list_tasks  # noqa: E402
 from aria_core.db.sleep_log import get_sleep_stats  # noqa: E402
 from aria_core.location import describe_current_home_location
 from aria_core.time_utils import now_iso, now_local
@@ -88,7 +88,14 @@ def build_today_schedule_snapshot(user_id: str = "default") -> dict[str, Any]:
 
     events = _sort_by_start(list_events(user_id=user_id, start_date=today_start, end_date=today_end))
     tasks = list_tasks(user_id=user_id, include_completed=False)
-    alarms = list_pending_alarms(now_iso=now_iso(), user_id=user_id)
+    # Briefing needs future alarms. list_pending_alarms() is for the alarm
+    # worker and intentionally returns alarms whose trigger time has passed.
+    alarms = list_alarms(
+        user_id=user_id,
+        start_date=now_iso(),
+        end_date=today_end,
+        include_triggered=False,
+    )
     sleep_stats = get_sleep_stats(user_id=user_id, days=7)
 
     future_events = []
@@ -154,11 +161,22 @@ def format_today_briefing(snapshot: dict[str, Any]) -> str:
         address = weather_now.get("address") or "집"
         parts.append(f"우선 {address} 기준 날씨는 {weather_now['summary']}")
 
+    future_events = []
+    if isinstance(snapshot, dict):
+        for event in snapshot.get("today_events") or []:
+            if not isinstance(event, dict):
+                continue
+            start_dt = _safe_parse_iso(event.get("start_at"))
+            if start_dt and start_dt >= now:
+                future_events.append(event)
+
     next_event = snapshot.get("next_event") if isinstance(snapshot, dict) else None
     if isinstance(next_event, dict) and next_event.get("start_at"):
         start_dt = _safe_parse_iso(next_event.get("start_at"))
         title = next_event.get("title") or "일정"
         where = next_event.get("location") or ""
+        if len(future_events) > 1:
+            parts.append(f"오늘 남은 일정은 {len(future_events)}개예요")
         if start_dt:
             event_part = f"가장 가까운 일정은 {_format_korean_time(start_dt)}에 '{title}'"
         else:
@@ -171,6 +189,12 @@ def format_today_briefing(snapshot: dict[str, Any]) -> str:
         if isinstance(next_event_weather, dict) and next_event_weather.get("summary"):
             event_part += f". 그쪽 날씨는 {next_event_weather['summary']}"
         parts.append(event_part)
+        if len(future_events) > 1:
+            second = future_events[1]
+            second_dt = _safe_parse_iso(second.get("start_at"))
+            second_title = second.get("title") or "다음 일정"
+            if second_dt:
+                parts.append(f"그다음은 {_format_korean_time(second_dt)}에 '{second_title}'예요")
     else:
         parts.append("오늘 남은 일정은 아직 없어요")
 
@@ -184,6 +208,10 @@ def format_today_briefing(snapshot: dict[str, Any]) -> str:
         parts.append(f"마감이 지난 할 일은 {overdue_task_count}개 남아 있어요")
     elif due_today_count > 0:
         parts.append(f"오늘 안에 볼 할 일은 {due_today_count}개예요")
+    else:
+        task_count = int(snapshot.get("task_count") or 0) if isinstance(snapshot, dict) else 0
+        if task_count > 0:
+            parts.append(f"마감일 없는 할 일은 {task_count}개 남아 있어요")
 
     next_alarm = snapshot.get("next_alarm") if isinstance(snapshot, dict) else None
     if isinstance(next_alarm, dict) and next_alarm.get("trigger_at"):
