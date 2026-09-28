@@ -3,12 +3,15 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
+import numpy as np
+
 from tests.test_support import ensure_test_import_paths
 
 
 ensure_test_import_paths()
 
 from wake_word_listener import WakeWordListener  # noqa: E402
+from voice_profiles import VoiceProfileManager  # noqa: E402
 
 
 class VoiceFlowContractTests(unittest.TestCase):
@@ -29,6 +32,85 @@ class VoiceFlowContractTests(unittest.TestCase):
         self.assertTrue(listener._audio_queue.empty())
         self.assertEqual(listener._paused_until, 200.4)
         self.assertEqual(listener._last_triggered_at, 199.4)
+
+    def _speaker_manager(self, windows: list[float]) -> VoiceProfileManager:
+        manager = VoiceProfileManager.__new__(VoiceProfileManager)
+        manager._profiles = {
+            "owner": {
+                "name": "주인",
+                "relation": "owner",
+                "user_id": "owner",
+                "embeddings": [[1.0, 0.0]],
+                "mean_embedding": [1.0, 0.0],
+                "num_samples": 1,
+                "threshold": 0.80,
+            },
+            "other": {
+                "name": "다른 사람",
+                "relation": "guest",
+                "user_id": "other",
+                "embeddings": [[0.0, 1.0]],
+                "mean_embedding": [0.0, 1.0],
+                "num_samples": 1,
+                "threshold": 0.80,
+            },
+        }
+        manager._encoder = object()
+        manager.verify_threshold = None
+        manager.fast_threshold = 0.73
+        manager.min_window_ratio = 0.55
+        manager.window_seconds = 1.6
+        manager.window_stride_seconds = 0.8
+        manager.max_windows = 6
+        manager.min_profile_margin = 0.025
+        manager._embed = lambda audio, _sr: (
+            np.asarray([1.0, 0.0], dtype=np.float32)
+            if float(np.asarray(audio)[0]) >= 0
+            else np.asarray([0.0, 1.0], dtype=np.float32)
+        )
+        manager._iter_windows = lambda _audio, _sr: (
+            np.asarray([marker], dtype=np.float32) for marker in windows
+        )
+        return manager
+
+    def test_owner_voice_passes_when_all_windows_are_consistent(self) -> None:
+        manager = self._speaker_manager([1.0, 1.0, 1.0])
+
+        match = manager.identify_detailed(
+            np.ones(32000, dtype=np.float32),
+            16000,
+            required_user_id="owner",
+        )
+
+        self.assertTrue(match.accepted)
+        self.assertEqual(match.user_id, "owner")
+        self.assertEqual(match.window_ratio, 1.0)
+
+    def test_mixed_media_voice_is_rejected_even_when_full_clip_matches_owner(self) -> None:
+        manager = self._speaker_manager([1.0, -1.0, 1.0, -1.0])
+
+        match = manager.identify_detailed(
+            np.ones(64000, dtype=np.float32),
+            16000,
+            required_user_id="owner",
+        )
+
+        self.assertFalse(match.accepted)
+        self.assertEqual(match.user_id, "unknown")
+        self.assertEqual(match.window_ratio, 0.5)
+        self.assertIn("not dominant", match.reason)
+
+    def test_other_speaker_is_rejected_in_owner_only_mode(self) -> None:
+        manager = self._speaker_manager([-1.0, -1.0, -1.0])
+
+        match = manager.identify_detailed(
+            -np.ones(32000, dtype=np.float32),
+            16000,
+            required_user_id="owner",
+        )
+
+        self.assertFalse(match.accepted)
+        self.assertEqual(match.user_id, "unknown")
 
 
 if __name__ == "__main__":

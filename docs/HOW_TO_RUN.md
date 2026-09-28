@@ -127,6 +127,13 @@ python list_audio_devices.py
 # 현재 마이크 입력이 실제로 들어오는지 RMS 확인
 python check_audio_input.py
 
+# 주인 목소리 등록/강화 (실사용 마이크와 거리에서 10개 권장)
+python3 voice_registrar.py --name 주인 --samples 10
+
+# 실제 환경 화자 정확도 측정
+# 조용한 주인, 소음 속 주인, 타인, 유튜브/노래, 방 소음을 차례로 녹음합니다.
+python3 voice_calibrator.py
+
 # DB 초기화 (처음 한 번만)
 python init_db.py
 
@@ -139,6 +146,14 @@ python test_calendar.py
 # 서버 헬스체크
 curl http://localhost:8000/health
 ```
+
+화자 정확도 측정이 끝나면 `data/voice_calibration.json`에 다음 실행부터 사용할
+임계값과 결과가 저장됩니다. 출력의 `내 목소리 통과율`과
+`타인/미디어/소음 차단율`을 함께 확인해야 합니다. 한쪽만 높으면 실사용 정확도가
+좋다고 볼 수 없습니다.
+
+기본 `VOICE_ACCESS_MODE=owner`는 주인 프로필만 허용합니다. 등록된 가족 목소리도
+허용하려면 `registered`, 화자 제한을 끄려면 `off`로 바꿉니다.
 
 ---
 

@@ -71,6 +71,7 @@ from config import (
     USE_REMOTE_SERVER,
     ARIA_SERVER_URL,
     ARIA_ALLOW_PAID_AI,
+    VOICE_ACCESS_MODE,
 )
 from remote_server_client import RemoteServerClient
 from desktop_platform import get_desktop_platform_profile, play_wake_ack, poll_console_command
@@ -1766,17 +1767,29 @@ def main():
         except Exception:
             pass
 
-    from voice_profiles import VoiceProfileManager, _ENROLL_TRIGGER, _ENROLL_PROMPTS, _RELATION_TO_ID
+    from voice_profiles import VoiceProfileManager
     _voice_profiles = VoiceProfileManager()
     _current_user_id: list[str] = ["default"]   # 리스트로 감싸 클로저에서 수정 가능
     _enrolling: list[dict | None] = [None]       # 등록 진행 상태
+    _voice_access_mode = VOICE_ACCESS_MODE if VOICE_ACCESS_MODE in {"owner", "registered", "off"} else "owner"
+
+    def _required_speaker_id() -> str | None:
+        if _voice_access_mode == "owner":
+            return _voice_profiles.owner_user_id
+        return None
 
     if _voice_profiles.has_profiles:
         users = _voice_profiles.list_users()
         names = " · ".join(f"{u['name']}({u['user_id']})" for u in users)
-        print(f"  🔐 화자 식별 활성: {names}")
+        access_label = {
+            "owner": "주인만",
+            "registered": "등록 사용자",
+            "off": "제한 없음",
+        }[_voice_access_mode]
+        print(f"  🔐 화자 식별 활성: {names} · 접근={access_label}")
     else:
-        print("  🔓 화자 식별 비활성  →  python voice_registrar.py --name 이름")
+        print("  🔓 화자 보호 비활성: 등록된 프로필이 없습니다")
+        print("     먼저 python voice_registrar.py --name 이름 으로 주인 목소리를 등록하세요")
 
     # ── 웨이크워드 초기화 ────────────────────────────────────────────────
     import threading as _threading
@@ -1794,21 +1807,28 @@ def main():
 
         def _wake_speaker_gate(audio, sample_rate: int) -> bool:
             """웨이크 세그먼트가 등록된 목소리인지 검사. 프로필 없으면 통과."""
-            if not _voice_profiles.has_profiles:
+            if not _voice_profiles.has_profiles or _voice_access_mode == "off":
                 return True
             try:
-                uid, _name, sim = _voice_profiles.identify(audio, sample_rate)
-                if uid != "unknown":
-                    return True
-                # 웨이크 클립은 짧아서 정식 임계값에 못 미칠 수 있음 —
-                # 근접 유사도면 웨이크만 허용 (명령 단계에서 정식 재검증됨)
                 from config import WAKE_SPEAKER_MIN_SIM
-                if sim >= WAKE_SPEAKER_MIN_SIM:
+                match = _voice_profiles.identify_detailed(
+                    audio,
+                    sample_rate,
+                    required_user_id=_required_speaker_id(),
+                    threshold_override=WAKE_SPEAKER_MIN_SIM,
+                    min_window_ratio=0.34,
+                )
+                if match.accepted:
                     return True
-                print(f"  🔒 웨이크 무시 — 등록되지 않은 목소리 (유사도 {sim:.0%})", flush=True)
+                print(
+                    "  🔒 웨이크 무시 — 대상 화자 불일치 "
+                    f"(유사도 {match.similarity:.0%}, 구간 일치 {match.window_ratio:.0%})",
+                    flush=True,
+                )
                 return False
             except Exception:
-                return True
+                logger.exception("Wake speaker gate failed; rejecting wake")
+                return False
 
         from config import WAKE_SPEAKER_GATE
         _wake_listener = WakeWordListener(
@@ -1817,7 +1837,11 @@ def main():
         )
         _wake_listener.start()
         _wake_mode = True
-        gate_label = " (화자 게이트 ON)" if WAKE_SPEAKER_GATE and _voice_profiles.has_profiles else ""
+        gate_label = (
+            " (화자 게이트 ON)"
+            if WAKE_SPEAKER_GATE and _voice_profiles.has_profiles and _voice_access_mode != "off"
+            else ""
+        )
         print(f"  🎙  웨이크워드 활성: \"아리아\"/\"아리야\" 라고 부르면 시작해요{gate_label}")
     except Exception as _we:
         print(f"  ⚠  웨이크워드 비활성 ({_we})")
@@ -2137,7 +2161,7 @@ def main():
         if prefilled_text and prefilled_text.strip():
             carry_over_text = prefilled_text.strip()
             carry_over_score = float((wake_payload or {}).get("match_score") or 0.0)
-            if _voice_profiles.has_profiles:
+            if _voice_profiles.has_profiles and _voice_access_mode != "off":
                 logger.info(
                     "Wake carry-over ignored because speaker identification is active. text=%r",
                     carry_over_text,
@@ -2221,27 +2245,45 @@ def main():
             transcribed = ""
 
             # ── 화자 식별 + STT 병렬 실행 ───────────────────────────────────
-            if _voice_profiles.has_profiles:
+            if _voice_profiles.has_profiles and _voice_access_mode != "off":
                 try:
                     audio_data, sr = sf.read(str(audio_path), dtype="float32")
                     if audio_data.ndim > 1:
                         audio_data = audio_data[:, 0]
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-                        identify_future = executor.submit(_voice_profiles.identify, audio_data, sr)
+                        identify_future = executor.submit(
+                            _voice_profiles.identify_detailed,
+                            audio_data,
+                            sr,
+                            required_user_id=_required_speaker_id(),
+                        )
                         stt_future = executor.submit(transcribe_with_whisper, client, audio_path, session_id)
 
-                        identified_uid, identified_name, similarity = identify_future.result()
+                        speaker_match = identify_future.result()
 
-                        if identified_uid == "unknown":
+                        if not speaker_match.accepted:
                             stt_future.cancel()
-                            print(f"   🔒 등록된 목소리가 아닙니다. (유사도: {similarity:.0%})")
+                            print(
+                                "   🔒 대상 목소리가 아닙니다. "
+                                f"(유사도 {speaker_match.similarity:.0%}, "
+                                f"구간 일치 {speaker_match.window_ratio:.0%}, "
+                                f"SNR {speaker_match.snr_db:.1f}dB)"
+                            )
                             audio_path.unlink(missing_ok=True)
                             break
 
+                        identified_uid = speaker_match.user_id
+                        identified_name = speaker_match.name
                         _current_user_id[0] = identified_uid
                         if identified_uid != _voice_profiles.owner_user_id:
-                            print(f"   👤 {identified_name} 으로 인식됨 (유사도: {similarity:.0%})")
+                            print(f"   👤 {identified_name} 으로 인식됨 (유사도: {speaker_match.similarity:.0%})")
+                        else:
+                            print(
+                                "   🔐 주인 목소리 확인 "
+                                f"(유사도 {speaker_match.similarity:.0%}, "
+                                f"구간 일치 {speaker_match.window_ratio:.0%})"
+                            )
 
                         transcribed = stt_future.result()
 
@@ -2253,7 +2295,7 @@ def main():
 
                 except Exception:
                     error_logger.exception("Speaker identification path failed")
-                    if _voice_profiles.has_profiles:
+                    if _voice_profiles.has_profiles and _voice_access_mode != "off":
                         audio_path.unlink(missing_ok=True)
                         print("   🔒 화자 식별 중 오류가 생겨 이번 명령은 처리하지 않았어요.")
                         break

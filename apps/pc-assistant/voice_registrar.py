@@ -21,12 +21,14 @@ import argparse
 import pickle
 import sys
 import time
-from pathlib import Path
+from datetime import datetime
 
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
 from app_runtime import data_dir
+from audio_input import VAD_COMPATIBLE_SAMPLE_RATES, choose_input_stream_config
+from voice_profiles import PROFILES_PATH
 
 # ── config ──────────────────────────────────────────────────────────────────
 from config import SAMPLE_RATE, CHANNELS, INPUT_DEVICE
@@ -52,35 +54,68 @@ SAMPLE_PROMPTS = [
 
 # ── 녹음 ─────────────────────────────────────────────────────────────────────
 
-def _record_sample(duration: float = 4.0) -> np.ndarray:
+def _record_sample(duration: float = 4.0) -> tuple[np.ndarray, int]:
     """
     duration초 동안 마이크 녹음 → float32 1D numpy 배열 반환.
     """
-    print(f"   [녹음 중... {duration:.0f}초]", end="", flush=True)
-    audio = sd.rec(
-        int(SAMPLE_RATE * duration),
-        samplerate=SAMPLE_RATE,
+    stream = choose_input_stream_config(
+        INPUT_DEVICE,
+        requested_samplerate=SAMPLE_RATE,
         channels=CHANNELS,
+        candidate_samplerates=VAD_COMPATIBLE_SAMPLE_RATES,
+    )
+    print(f"   [녹음 중... {duration:.0f}초 · {stream.samplerate}Hz]", end="", flush=True)
+    audio = sd.rec(
+        int(stream.samplerate * duration),
+        samplerate=stream.samplerate,
+        channels=stream.channels,
         dtype="float32",
-        device=INPUT_DEVICE,
+        device=stream.device,
     )
     sd.wait()
     print(" 완료")
-    return audio.flatten()
+    return audio.flatten(), int(stream.samplerate)
 
 
-def _get_embedding(encoder, audio: np.ndarray) -> np.ndarray | None:
+def _get_embedding(encoder, audio: np.ndarray, sample_rate: int) -> np.ndarray | None:
     """resemblyzer로 임베딩 추출. 실패 시 None 반환."""
     try:
         from resemblyzer import preprocess_wav
-        wav = preprocess_wav(audio, source_sr=SAMPLE_RATE)
-        if len(wav) < SAMPLE_RATE * 0.5:
+        wav = preprocess_wav(audio, source_sr=sample_rate)
+        if len(wav) < 16000 * 0.5:
             print("   ⚠ 음성이 너무 짧습니다. 다시 시도하세요.")
             return None
         return encoder.embed_utterance(wav)
     except Exception as e:
         print(f"   ⚠ 임베딩 추출 실패: {e}")
         return None
+
+
+def _sync_owner_profile(data: dict) -> None:
+    """Keep the multi-user runtime profile in sync with owner registration."""
+    profiles: dict = {}
+    if PROFILES_PATH.exists():
+        try:
+            with open(PROFILES_PATH, "rb") as f:
+                stored = pickle.load(f)
+            profiles = stored.get("profiles", {}) if isinstance(stored, dict) else {}
+        except Exception:
+            profiles = {}
+
+    profiles["owner"] = {
+        "name": data.get("name", "주인"),
+        "relation": "owner",
+        "user_id": "owner",
+        "embeddings": data["embeddings"],
+        "mean_embedding": data["mean_embedding"],
+        "num_samples": data["num_samples"],
+        "threshold": 0.80,
+        "registered_at": datetime.now().isoformat(),
+        "last_seen_at": datetime.now().isoformat(),
+    }
+    PROFILES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(PROFILES_PATH, "wb") as f:
+        pickle.dump({"profiles": profiles}, f)
 
 
 # ── 등록 ─────────────────────────────────────────────────────────────────────
@@ -108,8 +143,8 @@ def register(name: str, num_samples: int = 5) -> None:
         print(f"   [{i}/{num_samples}] \"{prompt}\"")
         input("   Enter를 누르고 말씀하세요... ")
 
-        audio = _record_sample(duration=4.0)
-        emb = _get_embedding(encoder, audio)
+        audio, sample_rate = _record_sample(duration=4.0)
+        emb = _get_embedding(encoder, audio, sample_rate)
 
         if emb is None:
             print("   ↩ 이 샘플은 건너뜁니다.")
@@ -131,6 +166,7 @@ def register(name: str, num_samples: int = 5) -> None:
     }
     with open(PROFILE_PATH, "wb") as f:
         pickle.dump(data, f)
+    _sync_owner_profile(data)
 
     print(f"\n✅ 등록 완료!")
     print(f"   이름: {name}")
@@ -176,11 +212,11 @@ def verify_test(num_tests: int = 3) -> None:
     scores = []
     for i in range(1, num_tests + 1):
         input(f"   [{i}/{num_tests}] Enter를 누르고 아무 말이나 해보세요... ")
-        audio = _record_sample(duration=4.0)
+        audio, sample_rate = _record_sample(duration=4.0)
 
         try:
             from resemblyzer import preprocess_wav
-            wav = preprocess_wav(audio, source_sr=SAMPLE_RATE)
+            wav = preprocess_wav(audio, source_sr=sample_rate)
             emb = encoder.embed_utterance(wav)
             mean_sim = float(
                 np.dot(emb, mean_emb)
@@ -216,6 +252,16 @@ def delete_profile() -> None:
         print("삭제할 프로필이 없습니다.")
         return
     PROFILE_PATH.unlink()
+    if PROFILES_PATH.exists():
+        try:
+            with open(PROFILES_PATH, "rb") as f:
+                stored = pickle.load(f)
+            profiles = stored.get("profiles", {}) if isinstance(stored, dict) else {}
+            profiles.pop("owner", None)
+            with open(PROFILES_PATH, "wb") as f:
+                pickle.dump({"profiles": profiles}, f)
+        except Exception:
+            pass
     print(f"✅ 프로필 삭제 완료: {PROFILE_PATH}")
 
 
@@ -254,8 +300,8 @@ def add_samples(num_samples: int = 5) -> None:
     for i, prompt in enumerate(prompts, start=1):
         print(f"   [{i}/{num_samples}] \"{prompt}\"")
         input("   Enter를 누르고 말씀하세요... ")
-        audio = _record_sample(duration=4.0)
-        emb = _get_embedding(encoder, audio)
+        audio, sample_rate = _record_sample(duration=4.0)
+        emb = _get_embedding(encoder, audio, sample_rate)
         if emb is None:
             print("   ↩ 건너뜁니다.\n")
             continue
@@ -275,6 +321,7 @@ def add_samples(num_samples: int = 5) -> None:
     }
     with open(PROFILE_PATH, "wb") as f:
         pickle.dump(save_data, f)
+    _sync_owner_profile(save_data)
 
     added = len(new_embs) - len(existing_embs)
     print(f"✅ 완료! {added}개 추가 → 총 {len(new_embs)}개 샘플로 프로필 업데이트됨")

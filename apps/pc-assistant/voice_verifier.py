@@ -201,7 +201,9 @@ class VoiceVerifier:
         from resemblyzer import preprocess_wav
 
         wav = preprocess_wav(audio_data, source_sr=sample_rate)
-        if len(wav) < sample_rate * 0.5:
+        # preprocess_wav resamples to 16 kHz, so source sample_rate must not be
+        # used for the post-resample duration check (notably for 48 kHz mics).
+        if len(wav) < 16000 * 0.5:
             return None
         return self._encoder.embed_utterance(wav)
 

@@ -172,6 +172,8 @@ ENDPOINT_STT_MODEL = _env_str("ENDPOINT_STT_MODEL", "base")
 
 # 웨이크워드 화자 게이트: 목소리 프로필이 등록돼 있으면 주인/등록자 목소리에만 반응
 WAKE_SPEAKER_GATE = _env_bool("WAKE_SPEAKER_GATE", True)
+# owner: 주인 프로필만 허용 / registered: 등록된 모든 사용자 / off: 화자 제한 없음
+VOICE_ACCESS_MODE = _env_str("VOICE_ACCESS_MODE", "owner").lower()
 # 웨이크 클립은 짧아서(~0.5초) 명령 단계보다 관대한 최소 유사도를 쓴다.
 # 게이트를 통과해도 명령 녹음 단계에서 정식 임계값으로 다시 검증됨.
 WAKE_SPEAKER_MIN_SIM = _env_float("WAKE_SPEAKER_MIN_SIM", 0.68)

@@ -15,9 +15,11 @@ identify()로 현재 발화자가 누구인지 반환하고, 각 사용자별 us
 from __future__ import annotations
 
 import logging
+import json
+import os
 import pickle
+from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -27,9 +29,11 @@ logger = logging.getLogger("voice_profiles")
 
 PROFILES_PATH = data_dir() / "voice_profiles.pkl"
 LEGACY_PATH = data_dir() / "voice_profile.pkl"   # 이전 단일 프로필 자동 마이그레이션용
+CALIBRATION_PATH = data_dir() / "voice_calibration.json"
 
 IDENTIFY_THRESHOLD = 0.78   # 식별 최소 유사도 (verify보다 약간 낮음)
 MAX_POOL = 25               # 프로필당 최대 임베딩 수
+EMBEDDING_SAMPLE_RATE = 16000
 
 # 문장 안내 시 사용할 다국어 등록 프롬프트
 ENROLL_PROMPTS = [
@@ -41,6 +45,23 @@ ENROLL_PROMPTS = [
     "내일 오전 10시 알람 맞춰줘.",
     "오늘 뭐 먹을까?",
 ]
+
+
+@dataclass(frozen=True)
+class SpeakerMatch:
+    user_id: str
+    name: str
+    accepted: bool
+    similarity: float
+    median_similarity: float
+    threshold: float
+    window_ratio: float
+    checked_windows: int
+    second_similarity: float
+    profile_margin: float
+    snr_db: float
+    activity: float
+    reason: str
 
 
 class VoiceProfileManager:
@@ -69,6 +90,28 @@ class VoiceProfileManager:
     def __init__(self) -> None:
         self._profiles: dict[str, dict] = {}
         self._encoder = None
+        self._calibration = self._load_calibration()
+        self.verify_threshold = self._optional_setting_float(
+            "VOICE_VERIFY_THRESHOLD", "threshold"
+        )
+        self.fast_threshold = self._setting_float(
+            "VOICE_VERIFY_FAST_THRESHOLD", "fast_threshold", 0.73
+        )
+        self.min_window_ratio = self._setting_float(
+            "VOICE_VERIFY_MIN_OWNER_RATIO", "min_owner_ratio", 0.55
+        )
+        self.window_seconds = self._setting_float(
+            "VOICE_VERIFY_WINDOW_SEC", "window_seconds", 1.6
+        )
+        self.window_stride_seconds = self._setting_float(
+            "VOICE_VERIFY_WINDOW_STRIDE_SEC", "window_stride_seconds", 0.8
+        )
+        self.max_windows = max(1, int(self._setting_float(
+            "VOICE_VERIFY_MAX_WINDOWS", "max_windows", 6
+        )))
+        self.min_profile_margin = self._setting_float(
+            "VOICE_VERIFY_MIN_PROFILE_MARGIN", "min_profile_margin", 0.025
+        )
         self._load_encoder()
         self._load_profiles()
 
@@ -83,6 +126,44 @@ class VoiceProfileManager:
             logger.warning("resemblyzer 미설치 → 화자 식별 비활성 (pip install resemblyzer)")
         except Exception:
             logger.exception("resemblyzer 로드 실패")
+
+    def _load_calibration(self) -> dict[str, object]:
+        if not CALIBRATION_PATH.exists():
+            return {}
+        try:
+            with open(CALIBRATION_PATH, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            recommended = payload.get("recommended")
+            return recommended if isinstance(recommended, dict) else {}
+        except Exception:
+            logger.exception("음성 보정 파일 로드 실패")
+            return {}
+
+    def _setting_float(self, env_name: str, calibration_name: str, default: float) -> float:
+        raw = os.getenv(env_name)
+        if raw is not None and raw.strip():
+            try:
+                return float(raw)
+            except ValueError:
+                return default
+        value = self._calibration.get(calibration_name)
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _optional_setting_float(self, env_name: str, calibration_name: str) -> float | None:
+        raw = os.getenv(env_name)
+        if raw is not None and raw.strip():
+            try:
+                return float(raw)
+            except ValueError:
+                return None
+        value = self._calibration.get(calibration_name)
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
 
     def _load_profiles(self) -> None:
         # 새 다중 프로필 파일 우선 로드
@@ -157,7 +238,8 @@ class VoiceProfileManager:
         try:
             from resemblyzer import preprocess_wav
             wav = preprocess_wav(audio, source_sr=sr)
-            if len(wav) < sr * 0.5:
+            # preprocess_wav always returns 16 kHz audio, regardless of source_sr.
+            if len(wav) < EMBEDDING_SAMPLE_RATE * 0.5:
                 return None
             return self._encoder.embed_utterance(wav)
         except Exception:
@@ -175,6 +257,190 @@ class VoiceProfileManager:
         )
         return max(float(np.max(sims)), mean_sim)
 
+    def _iter_windows(self, audio: np.ndarray, sr: int):
+        arr = np.asarray(audio, dtype=np.float32)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=1)
+        window = max(int(self.window_seconds * sr), int(0.8 * sr))
+        stride = max(int(self.window_stride_seconds * sr), int(0.4 * sr))
+        if arr.size <= window:
+            yield arr
+            return
+
+        start = 0
+        count = 0
+        while start + int(0.5 * sr) <= arr.size and count < self.max_windows:
+            chunk = arr[start : start + window]
+            if chunk.size >= int(0.5 * sr):
+                yield chunk
+                count += 1
+            start += stride
+
+    def _scores_for_embedding(self, embedding: np.ndarray) -> dict[str, float]:
+        return {
+            uid: self._score(profile, embedding)
+            for uid, profile in self._profiles.items()
+        }
+
+    def identify_detailed(
+        self,
+        audio: np.ndarray,
+        sr: int = 16000,
+        *,
+        required_user_id: str | None = None,
+        threshold_override: float | None = None,
+        min_window_ratio: float | None = None,
+    ) -> SpeakerMatch:
+        """Identify a speaker using full-clip and overlapping-window consistency."""
+        if not self.has_profiles:
+            return SpeakerMatch(
+                user_id=self.owner_user_id,
+                name="기본 사용자",
+                accepted=True,
+                similarity=1.0,
+                median_similarity=1.0,
+                threshold=0.0,
+                window_ratio=1.0,
+                checked_windows=0,
+                second_similarity=0.0,
+                profile_margin=1.0,
+                snr_db=0.0,
+                activity=0.0,
+                reason="speaker verification unavailable",
+            )
+
+        arr = np.asarray(audio, dtype=np.float32)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=1)
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+
+        try:
+            from audio_enhancement import audio_quality_stats
+            quality = audio_quality_stats(arr, sr)
+        except Exception:
+            quality = {"snr_db": 0.0, "activity": 0.0}
+
+        full_embedding = self._embed(arr, sr)
+        if full_embedding is None:
+            return SpeakerMatch(
+                user_id="unknown",
+                name="알 수 없음",
+                accepted=False,
+                similarity=0.0,
+                median_similarity=0.0,
+                threshold=threshold_override or IDENTIFY_THRESHOLD,
+                window_ratio=0.0,
+                checked_windows=0,
+                second_similarity=0.0,
+                profile_margin=0.0,
+                snr_db=float(quality.get("snr_db") or 0.0),
+                activity=float(quality.get("activity") or 0.0),
+                reason="not enough usable speech",
+            )
+
+        full_scores = self._scores_for_embedding(full_embedding)
+        if required_user_id is not None:
+            if required_user_id not in self._profiles:
+                return SpeakerMatch(
+                    user_id="unknown", name="알 수 없음", accepted=False,
+                    similarity=0.0, median_similarity=0.0,
+                    threshold=threshold_override or IDENTIFY_THRESHOLD,
+                    window_ratio=0.0, checked_windows=0,
+                    second_similarity=max(full_scores.values(), default=0.0),
+                    profile_margin=0.0,
+                    snr_db=float(quality.get("snr_db") or 0.0),
+                    activity=float(quality.get("activity") or 0.0),
+                    reason=f"required profile {required_user_id!r} is missing",
+                )
+            candidate_uid = required_user_id
+        else:
+            candidate_uid = max(full_scores, key=full_scores.get)
+
+        profile = self._profiles[candidate_uid]
+        threshold = float(
+            threshold_override
+            if threshold_override is not None
+            else self.verify_threshold
+            if self.verify_threshold is not None
+            else profile.get("threshold", IDENTIFY_THRESHOLD)
+        )
+        fast_threshold = min(threshold, self.fast_threshold)
+        ratio_threshold = self.min_window_ratio if min_window_ratio is None else min_window_ratio
+
+        window_rows: list[dict[str, float]] = []
+        for chunk in self._iter_windows(arr, sr):
+            embedding = self._embed(chunk, sr)
+            if embedding is not None:
+                window_rows.append(self._scores_for_embedding(embedding))
+
+        candidate_window_scores = [row.get(candidate_uid, 0.0) for row in window_rows]
+        median_similarity = (
+            float(np.median(candidate_window_scores))
+            if candidate_window_scores
+            else full_scores.get(candidate_uid, 0.0)
+        )
+        similarity = max(full_scores.get(candidate_uid, 0.0), median_similarity)
+
+        second_similarity = max(
+            (score for uid, score in full_scores.items() if uid != candidate_uid),
+            default=0.0,
+        )
+        profile_margin = full_scores.get(candidate_uid, 0.0) - second_similarity
+
+        owner_hits = 0
+        for row in window_rows:
+            score = row.get(candidate_uid, 0.0)
+            competitor = max((value for uid, value in row.items() if uid != candidate_uid), default=0.0)
+            if score >= fast_threshold and score - competitor >= self.min_profile_margin:
+                owner_hits += 1
+        window_ratio = owner_hits / len(window_rows) if window_rows else 0.0
+
+        enough_similarity = similarity >= threshold
+        enough_windows = window_ratio >= ratio_threshold
+        enough_margin = len(self._profiles) == 1 or profile_margin >= self.min_profile_margin
+        accepted = enough_similarity and enough_windows and enough_margin
+
+        if not enough_similarity:
+            reason = "speaker similarity below threshold"
+        elif not enough_windows:
+            reason = "registered voice is not dominant across the utterance"
+        elif not enough_margin:
+            reason = "speaker match is ambiguous between profiles"
+        else:
+            reason = "registered speaker matched consistently"
+
+        name = str(profile.get("name") or candidate_uid)
+        if accepted:
+            self._profiles[candidate_uid]["last_seen_at"] = datetime.now().isoformat()
+
+        logger.info(
+            "화자 판정: user=%s score=%.3f median=%.3f ratio=%.2f margin=%.3f snr=%.1fdB windows=%d -> %s (%s)",
+            candidate_uid,
+            similarity,
+            median_similarity,
+            window_ratio,
+            profile_margin,
+            float(quality.get("snr_db") or 0.0),
+            len(window_rows),
+            "통과" if accepted else "차단",
+            reason,
+        )
+        return SpeakerMatch(
+            user_id=candidate_uid if accepted else "unknown",
+            name=name if accepted else "알 수 없음",
+            accepted=accepted,
+            similarity=similarity,
+            median_similarity=median_similarity,
+            threshold=threshold,
+            window_ratio=window_ratio,
+            checked_windows=len(window_rows),
+            second_similarity=second_similarity,
+            profile_margin=profile_margin,
+            snr_db=float(quality.get("snr_db") or 0.0),
+            activity=float(quality.get("activity") or 0.0),
+            reason=reason,
+        )
+
     # ── 핵심 API ─────────────────────────────────────────────────────────────
 
     def identify(
@@ -191,37 +457,8 @@ class VoiceProfileManager:
             프로필 없거나 resemblyzer 미설치 → (owner_user_id, ?, 1.0) 패스스루
             임계값 미달 → ("unknown", "알 수 없음", score)
         """
-        if not self.has_profiles:
-            return self.owner_user_id, "기본 사용자", 1.0
-
-        embedding = self._embed(audio, sr)
-        if embedding is None:
-            return self.owner_user_id, "기본 사용자", 0.0
-
-        best_uid = "unknown"
-        best_name = "알 수 없음"
-        best_score = 0.0
-
-        for uid, profile in self._profiles.items():
-            score = self._score(profile, embedding)
-            if score > best_score:
-                best_score = score
-                best_uid = uid
-                best_name = profile["name"]
-
-        per_threshold = (
-            self._profiles[best_uid].get("threshold", IDENTIFY_THRESHOLD)
-            if best_uid != "unknown"
-            else IDENTIFY_THRESHOLD
-        )
-
-        if best_score < per_threshold:
-            logger.info("화자 미식별: best_score=%.3f < %.2f", best_score, per_threshold)
-            return "unknown", "알 수 없음", best_score
-
-        self._profiles[best_uid]["last_seen_at"] = datetime.now().isoformat()
-        logger.info("화자 식별: user=%s(%s) score=%.3f", best_uid, best_name, best_score)
-        return best_uid, best_name, best_score
+        match = self.identify_detailed(audio, sr)
+        return match.user_id, match.name, match.similarity
 
     def enroll(
         self,
