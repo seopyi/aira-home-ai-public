@@ -323,6 +323,28 @@ CREATE INDEX IF NOT EXISTS idx_api_usage_type     ON api_usage_logs(call_type);
 
 -- Google Calendar 연동 (예비)
 -- Explicitly recorded personal finances, separate from investment simulations.
+CREATE TABLE IF NOT EXISTS finance_entries (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    occurred_on TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('expense', 'income')),
+    amount_krw BIGINT NOT NULL CHECK (amount_krw > 0),
+    description TEXT NOT NULL,
+    payment_method TEXT NOT NULL DEFAULT 'unspecified',
+    source_ref TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (user_id, source_ref)
+);
+CREATE INDEX IF NOT EXISTS idx_finance_user_date ON finance_entries(user_id, occurred_on);
+CREATE TABLE IF NOT EXISTS finance_card_bills (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    card_name TEXT NOT NULL,
+    due_on TEXT NOT NULL,
+    amount_krw BIGINT NOT NULL CHECK (amount_krw >= 0),
+    created_at TEXT NOT NULL,
+    UNIQUE (user_id, card_name, due_on)
+);
 
 CREATE TABLE IF NOT EXISTS sync_sources (
     id TEXT PRIMARY KEY,

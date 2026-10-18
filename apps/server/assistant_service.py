@@ -886,6 +886,10 @@ def _parse_memory_markers(text: str, user_id: str) -> str:
 def _save_turn_safe(text: str, answer: str, user_id: str) -> None:
     if not answer:
         return
+    from .finance_service import is_finance_request
+    if is_finance_request(text):
+        # Common chat history has wider access than the private finance ledger.
+        return
     try:
         from aria_core.db.chat_history import save_turn
         save_turn(text, answer, user_id=user_id)
@@ -3128,6 +3132,12 @@ def _match_rule(text: str, user_id: str, session_id: str | None = None) -> tuple
         return "nlp_event_add", _handle_nlp_event_add(parsed, user_id, session_id=session_id)
     if _MEDICATION_RECORD_REMINDER_RE.fullmatch(text):
         return "medication_record_reminder", _handle_medication_record_reminder(text, user_id)
+    from .finance_service import handle_finance_text, is_finance_request, is_personal_briefing, personal_finance_briefing
+    if is_personal_briefing(text):
+        briefing, _ = _handle_today_briefing(text, user_id)
+        return "personal_briefing", (briefing + " " + personal_finance_briefing(user_id), False)
+    if is_finance_request(text):
+        return "finance", handle_finance_text(text, user_id)
     diagnostics_keywords = (
         "서버 진단",
         "시스템 진단",
@@ -3325,7 +3335,8 @@ def _respond_single(
     session_key = session_id or user_id
 
     # Cost/status answers come from enforced policy, without model latency.
-    if re.search(r"AI|API|토큰|GPT|에이아이|인공지능", text, re.I) and re.search(r"유료|무료|비용|요금|돈", text):
+    from .finance_service import is_finance_request
+    if re.search(r"AI|API|토큰|GPT|에이아이|인공지능", text, re.I) and re.search(r"유료|무료|비용|요금|돈", text) and not is_finance_request(text):
         from .local_actions import clear_pending
         from . import schedule_commands
         clear_pending(user_id)

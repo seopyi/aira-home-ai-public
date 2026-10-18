@@ -21,6 +21,7 @@ from .sqlite_backup import backup_runtime_config, create_backup, list_backups
 from .usage_service import build_usage_dashboard_html, get_usage_dashboard_data
 
 from .api_router import api_router  # noqa: E402
+from .finance_service import is_finance_request, require_finance_access, router as finance_router
 from aria_core.location import describe_current_home_location, get_current_home_location  # noqa: E402
 from aria_core.db.bootstrap import init_db  # noqa: E402
 from aria_core.time_utils import APP_TIMEZONE_NAME, now_iso  # noqa: E402
@@ -47,6 +48,7 @@ app = FastAPI(
 
 
 app.include_router(api_router)
+app.include_router(finance_router)
 
 
 
@@ -80,6 +82,9 @@ def health() -> dict[str, object]:
 def capabilities() -> dict[str, object]:
     return {
         "server_owned": [
+            "personal-finance-ledger",
+            "csv-finance-import",
+            "private-life-briefing",
             "schedule-crud",
             "task-crud",
             "opt-in-goal-tracking",
@@ -217,6 +222,8 @@ def _request_id(payload: dict) -> str | None:
 @app.post("/server/assistant/respond")
 def server_assistant_respond(request: Request, payload: dict[str, object] = Body(...)) -> dict[str, object]:
     user_text = str(payload.get("user_text") or "").strip()
+    if is_finance_request(user_text):
+        require_finance_access(request)
     user_id = str(payload.get("user_id") or "default")
     session_id = payload.get("session_id")
     safe_session = str(session_id) if session_id is not None else None
@@ -246,6 +253,8 @@ def server_assistant_stream(request: Request, payload: dict[str, object] = Body(
     이벤트 형식: data: <chunk>\\n\\n  /  data: [DONE]\\n\\n
     """
     user_text = str(payload.get("user_text") or "").strip()
+    if is_finance_request(user_text):
+        require_finance_access(request)
     user_id = str(payload.get("user_id") or "default")
     session_id = payload.get("session_id")
     safe_session = str(session_id) if session_id is not None else None
@@ -381,6 +390,8 @@ def server_capture(request: Request, payload: dict[str, object] = Body(...)) -> 
     - DB/처리 오류는 실패 응답으로 반환하여 클라이언트의 재시도 목록 유지
     """
     text = str(payload.get("text") or "").strip()
+    if is_finance_request(text):
+        require_finance_access(request)
     user_id = str(payload.get("user_id") or "default")
     source = str(payload.get("source") or "mobile")
 
