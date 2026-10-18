@@ -2,7 +2,7 @@ name: Python contract tests
 
 on:
   push:
-    branches: [main, feature/voice-target-speaker-gate]
+    branches: [main, feature/voice-target-speaker-gate, "codex/**"]
   pull_request:
 
 permissions:
@@ -19,6 +19,8 @@ jobs:
     env:
       DATABASE_URL: ""
       OPENAI_API_KEY: ""
+      ARIA_ALLOW_PAID_AI: "false"
+      LOCAL_LLM_CHAT_MODEL: ""
 
     steps:
       - name: Check out repository
@@ -35,6 +37,9 @@ jobs:
 
       - name: Install test dependencies
         run: python -m pip install -r requirements-dev.txt
+
+      - name: Install audio libraries for synthetic voice tests
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2 libsndfile1
 
       - name: Compile Python sources
         run: python -m compileall -q aria_core apps db tests

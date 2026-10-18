@@ -5,3 +5,10 @@ httpx>=0.27.0,<1.0.0
 
 # Required when importing the desktop FastAPI form routes in smoke tests.
 python-multipart>=0.0.9
+
+# Voice contract tests use synthetic audio and mock model/device calls.
+# Keep CI independent of Whisper/MLX model downloads and real microphones.
+sounddevice>=0.4.6
+soundfile>=0.12.1
+webrtcvad-wheels>=2.0.14
+setuptools<81
