@@ -3,13 +3,14 @@ import Combine
 
 struct HomeView: View {
     @ObservedObject var vm: AriaViewModel
+    var isActive = true
     @ObservedObject private var settings = AppSettings.shared
     var onOpenSchedule: () -> Void
     var onOpenInsight: () -> Void
     var onCapture: () -> Void
     @State private var showSettings = false
-    @State private var composerText = ""
-    private let refreshTimer = Timer.publish(every: 8, on: .main, in: .common).autoconnect()
+    @Environment(\.scenePhase) private var scenePhase
+    private let refreshTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     private var keptItems: [HomeKeptItem] {
         var items: [HomeKeptItem] = []
@@ -75,6 +76,23 @@ struct HomeView: View {
                     .padding(.horizontal, 28)
                     .padding(.top, 2)
 
+                    if vm.connectionState == .authenticationRequired {
+                        Button("연결 설정 열기") { showSettings = true }
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(AriaTheme.mint)
+                            .padding(.horizontal, 28)
+                            .padding(.top, 12)
+                            .accessibilityIdentifier("open-connection-settings")
+                    }
+                    if !vm.pendingCaptures.isEmpty {
+                        Button("처리 대기 \(vm.pendingCaptures.count)개 확인", action: onCapture)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(AriaTheme.amber)
+                            .padding(.horizontal, 28)
+                            .padding(.top, 12)
+                            .accessibilityIdentifier("open-pending-inputs")
+                    }
+
                     if let snapshot = vm.homeSnapshot {
                         HomeVitalsStrip(snapshot: snapshot, action: onOpenInsight)
                             .padding(.horizontal, 20)
@@ -82,7 +100,7 @@ struct HomeView: View {
                     }
 
                     HomeComposer(
-                        text: $composerText,
+                        text: $vm.composerDraft,
                         isSending: vm.isSending,
                         onSend: sendComposer,
                         onCapture: onCapture
@@ -104,11 +122,23 @@ struct HomeView: View {
         }
         .sheet(isPresented: $showSettings) { SettingsView() }
         .onAppear {
-            vm.refreshTodayLine()
+            vm.refreshTodayLine(force: true)
             vm.loadChatHistory()
         }
+        .onChange(of: isActive) { _, active in
+            if active { vm.refreshTodayLine(force: true); vm.loadChatHistory() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .ariaConnectionChanged)) { _ in vm.refreshTodayLine(force: true) }
         .onReceive(refreshTimer) { _ in
+            guard scenePhase == .active, isActive else { return }
             vm.refreshTodayLine()
+            if !vm.isSending { vm.loadChatHistory() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active && isActive {
+                vm.refreshTodayLine(force: true)
+                vm.loadChatHistory()
+            }
         }
     }
 
@@ -127,10 +157,9 @@ struct HomeView: View {
     }
 
     private func sendComposer() {
-        let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = vm.composerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        composerText = ""
-        vm.send(text)
+        if vm.send(text) { vm.composerDraft = "" }
     }
 }
 
@@ -162,6 +191,7 @@ private struct HomeEditorialHeader: View {
                     .frame(width: 30, height: 30)
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("open-settings")
         }
         .padding(.horizontal, 28)
         .padding(.bottom, 4)
@@ -171,7 +201,7 @@ private struct HomeEditorialHeader: View {
         switch connectionState {
         case .checking: return AriaTheme.gold
         case .connected: return AriaTheme.mint
-        case .offline: return AriaTheme.rose
+        case .offline, .authenticationRequired: return AriaTheme.rose
         }
     }
 }
@@ -325,6 +355,7 @@ private struct HomeComposer: View {
         HStack(alignment: .bottom, spacing: 12) {
             ZStack(alignment: .topLeading) {
                 TextEditor(text: $text)
+                    .accessibilityIdentifier("assistant-input")
                     .font(.system(size: 13))
                     .foregroundColor(AriaTheme.textPrimary)
                     .tint(AriaTheme.mint)
@@ -373,6 +404,8 @@ private struct HomeComposer: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!sendEnabled)
+                .accessibilityLabel("보내기")
+                .accessibilityIdentifier("assistant-send")
             }
         }
         .padding(.leading, 20)

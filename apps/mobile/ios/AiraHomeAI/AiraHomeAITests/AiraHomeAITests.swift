@@ -9,6 +9,7 @@ import Foundation
 import Testing
 @testable import AiraHomeAI
 
+@MainActor
 struct AiraHomeAITests {
 
     @Test func serverURLNormalization() {
@@ -56,6 +57,26 @@ struct AiraHomeAITests {
         #expect(PersonalStatusViewModel.weightText(68.2) == "68.2")
         #expect(PersonalStatusViewModel.durationText(500) == "8시간 20분")
         #expect(PersonalStatusViewModel.durationText(nil) == "기록 없음")
+    }
+
+    @Test func scheduleClockKeepsKoreanWallTimeAndUTCConsistent() throws {
+        let local = try #require(ScheduleClock.parse("2026-10-03T09:30:00"))
+        let utc = try #require(ScheduleClock.parse("2026-10-03T00:30:00Z"))
+        #expect(local == utc)
+        #expect(ScheduleClock.string(local) == "2026-10-03T09:30:00")
+    }
+
+    @Test func externalConnectionKeysStayOnTheirOwnHTTPSOrigin() {
+        let credentials = ServerAccessCredentials(origin: "https://aria.example.com:443", clientId: "test-id", clientSecret: "test-secret")
+        var correct = URLRequest(url: URL(string: "https://aria.example.com/api/events")!)
+        credentials.authorize(&correct)
+        #expect(correct.value(forHTTPHeaderField: "CF-Access-Client-Id") == "test-id")
+        #expect(correct.value(forHTTPHeaderField: "CF-Access-Client-Secret") == "test-secret")
+        for address in ["http://aria.example.com/api/events", "https://other.example.com/api/events", "https://aria.example.com:8443/api/events"] {
+            var wrong = URLRequest(url: URL(string: address)!)
+            credentials.authorize(&wrong)
+            #expect(wrong.value(forHTTPHeaderField: "CF-Access-Client-Secret") == nil)
+        }
     }
 
 }

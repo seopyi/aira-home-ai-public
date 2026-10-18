@@ -4,11 +4,13 @@ struct CaptureItem: Identifiable, Codable {
     let id: UUID
     let text: String
     let createdAt: Date
+    let channel: InputChannel
 
-    init(id: UUID = UUID(), text: String, createdAt: Date) {
+    init(id: UUID = UUID(), text: String, createdAt: Date, channel: InputChannel = .capture) {
         self.id = id
         self.text = text
         self.createdAt = createdAt
+        self.channel = channel
     }
 
     var timeAgo: String {
@@ -23,7 +25,7 @@ struct CaptureItem: Identifiable, Codable {
 struct CaptureView: View {
     @ObservedObject var vm: AriaViewModel
     @FocusState private var focused: Bool
-    @State private var inputText = ""
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         ZStack {
@@ -32,9 +34,13 @@ struct CaptureView: View {
             VStack(alignment: .leading, spacing: 0) {
                 // Header
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("지금 적기")
+                    HStack {
+                        Text("지금 적기")
                         .font(AriaTheme.title())
                         .foregroundColor(AriaTheme.textPrimary)
+                        Spacer()
+                        Button("닫기") { dismiss() }.foregroundStyle(AriaTheme.mint)
+                    }
                     Text("뭐든 던져주세요. ARIA가 알아서 정리해요.")
                         .font(AriaTheme.caption())
                         .foregroundColor(AriaTheme.textSecondary)
@@ -46,7 +52,7 @@ struct CaptureView: View {
                 // Input area
                 VStack(alignment: .leading, spacing: 12) {
                     ZStack(alignment: .topLeading) {
-                        if inputText.isEmpty {
+                        if vm.captureDraft.isEmpty {
                             Text("예: 내일 치과 예약, 약 사기, 목요일 점심 약속...")
                                 .font(AriaTheme.body())
                                 .foregroundColor(AriaTheme.textDim)
@@ -55,7 +61,8 @@ struct CaptureView: View {
                                 .allowsHitTesting(false)
                         }
 
-                        TextEditor(text: $inputText)
+                        TextEditor(text: $vm.captureDraft)
+                            .accessibilityIdentifier("capture-input")
                             .font(AriaTheme.body())
                             .foregroundColor(AriaTheme.textPrimary)
                             .scrollContentBackground(.hidden)
@@ -86,13 +93,13 @@ struct CaptureView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
                         .background(
-                            Capsule().fill(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            Capsule().fill(vm.captureDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 ? AriaTheme.mint.opacity(0.4)
                                 : AriaTheme.mint)
                         )
                     }
                     .buttonStyle(.plain)
-                    .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || vm.isSending)
+                    .disabled(vm.captureDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || vm.isSending)
                 }
                 .padding(.horizontal, 22)
 
@@ -105,9 +112,10 @@ struct CaptureView: View {
                         ScrollView(showsIndicators: false) {
                             VStack(spacing: 8) {
                                 ForEach(vm.pendingCaptures) { item in
-                                    PendingRow(item: item, onDismiss: {
+                                    PendingRow(item: item, onRetry: { vm.retry(item) }, onDismiss: {
                                         vm.removeCapture(item)
                                     })
+                                    .disabled(vm.isSending)
                                     .padding(.horizontal, 22)
                                 }
                             }
@@ -158,11 +166,11 @@ struct CaptureView: View {
     }
 
     private func send() {
-        let text = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = vm.captureDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        let item = vm.addPendingCapture(text)
+        guard let item = vm.addPendingCapture(text) else { return }
         vm.sendCapture(item)
-        inputText = ""
+        vm.captureDraft = ""
         focused = false
     }
 }
@@ -171,6 +179,7 @@ struct CaptureView: View {
 
 private struct PendingRow: View {
     let item: CaptureItem
+    let onRetry: () -> Void
     let onDismiss: () -> Void
 
     var body: some View {
@@ -191,6 +200,11 @@ private struct PendingRow: View {
             }
 
             Spacer()
+
+            Button("다시 확인", action: onRetry)
+                .font(AriaTheme.caption())
+                .foregroundStyle(AriaTheme.mint)
+                .accessibilityIdentifier("retry-pending-\(item.id)")
 
             Button(action: onDismiss) {
                 Image(systemName: "xmark")

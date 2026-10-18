@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @ObservedObject private var settings = AppSettings.shared
@@ -13,6 +14,11 @@ struct SettingsView: View {
     @State private var speechStyle = "formal"
     @State private var isLoadingProfile = false
     @State private var isSavingSpeechStyle = false
+    @State private var accessClientId = ""
+    @State private var accessSecret = ""
+    @State private var showConnectionImport = false
+    @State private var connectionVerified = false
+    @State private var testTask: Task<Void, Never>?
 
     var body: some View {
         ZStack {
@@ -26,6 +32,7 @@ struct SettingsView: View {
                     VStack(spacing: 12) {
                         ServerStatusCard(
                             isTesting: isTesting,
+                            connected: connectionVerified,
                             statusMessage: statusMessage,
                             serverUrl: settings.serverUrl,
                             onTest: testConnection
@@ -38,6 +45,70 @@ struct SettingsView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 4)
                         }
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            AriaSectionHeader(title: "서버 주소")
+                            TextField("https://aria.hoseop.dev/", text: $urlInput)
+                                .accessibilityIdentifier("server-url")
+                                .autocorrectionDisabled()
+                                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                .foregroundColor(AriaTheme.textPrimary)
+                                .padding(14)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(AriaTheme.surface)
+                                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
+                                )
+                                #if os(iOS)
+                                .keyboardType(.URL)
+                                .textInputAutocapitalization(.never)
+                                #endif
+
+                            HStack(spacing: 10) {
+                                Button(action: testConnection) {
+                                    if isTesting {
+                                        ProgressView().tint(AriaTheme.bg).scaleEffect(0.8)
+                                    } else {
+                                        Text("테스트")
+                                    }
+                                }
+                                .buttonStyle(PrimarySmallButtonStyle())
+                                .disabled(isTesting)
+                                .accessibilityIdentifier("test-server-connection")
+
+                                Button("저장", action: save)
+                                    .buttonStyle(PrimarySmallButtonStyle())
+
+                                Button("초기화") {
+                                    settings.resetToDefault()
+                                    urlInput = settings.serverUrl
+                                    statusMessage = "기본값으로 복원됐어요."
+                                }
+                                .buttonStyle(SecondarySmallButtonStyle())
+                            }
+                        }
+                        .padding(.top, 4)
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            AriaSectionHeader(title: "외부 연결")
+                            Button("연결 파일 가져오기") { showConnectionImport = true }
+                                .buttonStyle(PrimarySmallButtonStyle())
+                                .accessibilityIdentifier("import-server-connection")
+                            Text("집 안과 밖에서 같은 HTTPS 서버 주소를 사용해요. Cloudflare Access 연결 키를 한 번 저장하면 앱이 자동으로 연결해요.")
+                                .font(AriaTheme.caption()).foregroundColor(AriaTheme.textDim)
+                            TextField("Client ID", text: $accessClientId)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .textFieldStyle(.roundedBorder)
+                            SecureField("Client Secret", text: $accessSecret)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .textFieldStyle(.roundedBorder)
+                            HStack {
+                                Button("연결 키 저장", action: saveAccess).buttonStyle(PrimarySmallButtonStyle())
+                                    .disabled(accessClientId.isEmpty || accessSecret.isEmpty)
+                                Button("연결 키 삭제", action: removeAccess).buttonStyle(SecondarySmallButtonStyle())
+                            }
+                        }
+                        .padding(.top, 4)
 
                         if shouldWarnAboutLocalhost {
                             DeviceWarningCard()
@@ -62,8 +133,8 @@ struct SettingsView: View {
                         }
 
                         SettingsGroup {
-                            SettingsInfoRow(icon: "leaf", tint: AriaTheme.mint, label: "AI 비용 모드", value: "로컬 우선")
-                            SettingsInfoRow(icon: "lock.shield", tint: AriaTheme.amber, label: "유료 AI", value: "명시적 요청만")
+                            SettingsInfoRow(icon: "leaf", tint: AriaTheme.mint, label: "AI 비용 모드", value: "무료 로컬")
+                            SettingsInfoRow(icon: "lock.shield", tint: AriaTheme.amber, label: "유료 AI", value: "사용 차단")
                             SettingsInfoRow(icon: "waveform", tint: AriaTheme.purple, label: "음성 처리", value: "로컬 STT · TTS")
                         }
 
@@ -125,48 +196,7 @@ struct SettingsView: View {
                         }
                         .padding(.top, 4)
 
-                        VStack(alignment: .leading, spacing: 10) {
-                            AriaSectionHeader(title: "서버 주소")
-                            TextField("http://192.168.0.10:8000/", text: $urlInput)
-                                .autocorrectionDisabled()
-                                .font(.system(size: 13, weight: .medium, design: .monospaced))
-                                .foregroundColor(AriaTheme.textPrimary)
-                                .padding(14)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(AriaTheme.surface)
-                                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(AriaTheme.hairline, lineWidth: 1))
-                                )
-                                #if os(iOS)
-                                .keyboardType(.URL)
-                                .textInputAutocapitalization(.never)
-                                #endif
-
-                            HStack(spacing: 10) {
-                                Button(action: testConnection) {
-                                    if isTesting {
-                                        ProgressView().tint(AriaTheme.bg).scaleEffect(0.8)
-                                    } else {
-                                        Text("테스트")
-                                    }
-                                }
-                                .buttonStyle(PrimarySmallButtonStyle())
-                                .disabled(isTesting)
-
-                                Button("저장", action: save)
-                                    .buttonStyle(PrimarySmallButtonStyle())
-
-                                Button("초기화") {
-                                    settings.resetToDefault()
-                                    urlInput = settings.serverUrl
-                                    statusMessage = "기본값으로 복원됐어요."
-                                }
-                                .buttonStyle(SecondarySmallButtonStyle())
-                            }
-                        }
-                        .padding(.top, 4)
-
-                        Text("실제 iPhone에서는 localhost가 아니라 Mac mini의 Wi-Fi IP를 사용하세요. 예: http://192.168.0.10:8000/")
+                        Text("서버 주소는 https://aria.hoseop.dev/예요. 집 안과 밖에서 같은 주소와 연결 키를 사용해요.")
                             .font(AriaTheme.caption())
                             .foregroundColor(AriaTheme.textDim)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -190,6 +220,7 @@ struct SettingsView: View {
             displayNameInput = settings.displayName
             sleepBriefing = settings.sleepBriefingEnabled
             hapticResponse = settings.hapticResponseEnabled
+            accessClientId = ServerAccessStore.load(for: settings.serverUrl)?.clientId ?? ""
             loadProfile()
         }
         .onChange(of: sleepBriefing) { _, enabled in
@@ -197,6 +228,15 @@ struct SettingsView: View {
         }
         .onChange(of: hapticResponse) { _, enabled in
             settings.updateHapticResponseEnabled(enabled)
+        }
+        .onChange(of: urlInput) { _, _ in
+            testTask?.cancel()
+            isTesting = false
+            connectionVerified = false
+        }
+        .onDisappear { testTask?.cancel() }
+        .fileImporter(isPresented: $showConnectionImport, allowedContentTypes: [.json]) { result in
+            importConnection(result)
         }
     }
 
@@ -207,21 +247,77 @@ struct SettingsView: View {
             return
         }
         isTesting = true
-        Task {
+        connectionVerified = false
+        testTask = Task {
             defer { isTesting = false }
             do {
                 let health = try await AriaAPI(baseUrl: url).health()
+                try Task.checkCancellation()
+                guard health.ok, health.service == "aria-server" else { throw AriaError.invalidResponse }
+                connectionVerified = true
                 statusMessage = "연결 성공: \(health.service ?? "aria-server") / ok=\(health.ok)"
             } catch {
+                guard !Task.isCancelled else { return }
                 statusMessage = "연결 실패: \(error.localizedDescription)"
             }
         }
     }
 
     private func save() {
+        guard AppSettings.isValidServerURL(urlInput) else {
+            statusMessage = "서버 주소를 확인해 주세요."
+            return
+        }
         settings.updateServerUrl(urlInput)
+        accessClientId = ServerAccessStore.load(for: settings.serverUrl)?.clientId ?? ""
+        accessSecret = ""
         statusMessage = "저장 완료: \(settings.serverUrl)"
         loadProfile()
+    }
+
+    private func saveAccess() {
+        let url = AppSettings.normalize(urlInput)
+        do {
+            try ServerAccessStore.save(for: url,
+                                       clientId: accessClientId.trimmingCharacters(in: .whitespacesAndNewlines),
+                                       clientSecret: accessSecret.trimmingCharacters(in: .whitespacesAndNewlines))
+            settings.updateServerUrl(url)
+            connectionVerified = false
+            accessSecret = ""
+            statusMessage = "외부 연결 키를 안전하게 저장했어요. 연결 테스트로 확인해 주세요."
+            loadProfile()
+            testConnection()
+        } catch { statusMessage = error.localizedDescription }
+    }
+
+    private func removeAccess() {
+        do {
+            try ServerAccessStore.remove(for: settings.serverUrl)
+            accessClientId = ""
+            accessSecret = ""
+            connectionVerified = false
+            statusMessage = "이 서버의 외부 연결 키를 삭제했어요."
+        } catch { statusMessage = error.localizedDescription }
+    }
+
+    private func importConnection(_ result: Result<URL, Error>) {
+        do {
+            let file = try result.get()
+            let scoped = file.startAccessingSecurityScopedResource()
+            defer { if scoped { file.stopAccessingSecurityScopedResource() } }
+            let data = try Data(contentsOf: file, options: .mappedIfSafe)
+            guard data.count <= 64 * 1024 else { throw AriaError.serverError("연결 파일 크기가 너무 커요.") }
+            let setup = try JSONDecoder().decode(ServerConnectionFile.self, from: data)
+            let address = try setup.validatedAddress()
+            try ServerAccessStore.save(for: address, clientId: setup.clientId, clientSecret: setup.clientSecret)
+            settings.updateServerUrl(address)
+            urlInput = address
+            accessClientId = setup.clientId
+            accessSecret = ""
+            statusMessage = "연결 파일을 안전하게 가져왔어요."
+            testConnection()
+            loadProfile()
+        } catch { statusMessage = "연결 파일 가져오기 실패: \(error.localizedDescription)" }
     }
 
     private func loadProfile() {
@@ -235,7 +331,7 @@ struct SettingsView: View {
                     speechStyle = style == "casual" ? "casual" : "formal"
                 }
             } catch {
-                statusMessage = "말투 설정 불러오기 실패: \(error.localizedDescription)"
+                // Connection feedback remains visible if profile loading fails.
             }
         }
     }
@@ -310,13 +406,10 @@ private struct DeviceWarningCard: View {
 
 private struct ServerStatusCard: View {
     let isTesting: Bool
+    let connected: Bool
     let statusMessage: String
     let serverUrl: String
     let onTest: () -> Void
-
-    var connected: Bool {
-        statusMessage.contains("성공")
-    }
 
     var body: some View {
         Button(action: onTest) {

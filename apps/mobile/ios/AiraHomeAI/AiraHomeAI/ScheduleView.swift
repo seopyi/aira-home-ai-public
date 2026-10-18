@@ -189,7 +189,7 @@ private struct QuickAddSheet: View {
     private func send() {
         let trimmed = text.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
-        let item = ariaVm.addPendingCapture(trimmed)
+        guard let item = ariaVm.addPendingCapture(trimmed) else { return }
         sent = true
         text = ""
         focused = false

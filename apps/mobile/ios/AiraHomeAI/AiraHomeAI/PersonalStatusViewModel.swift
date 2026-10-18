@@ -19,11 +19,13 @@ final class PersonalStatusViewModel: ObservableObject {
 
     private let settings: AppSettings
 
-    init(settings: AppSettings = .shared) {
+    init(settings: AppSettings? = nil) {
+        let settings = settings ?? .shared
         self.settings = settings
+        self.api = AriaAPI(baseUrl: settings.serverUrl, userId: settings.userId)
     }
 
-    private var api: AriaAPI { AriaAPI(baseUrl: settings.serverUrl) }
+    private let api: AriaAPI
 
     var isSleeping: Bool { activeSleep?.active == true }
     var isMutating: Bool { mutation != nil }

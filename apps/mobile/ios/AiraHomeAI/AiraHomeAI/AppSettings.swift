@@ -10,7 +10,9 @@ class AppSettings: ObservableObject {
     private let displayNameKey = "aria_display_name"
     private let sleepBriefingKey = "aria_sleep_briefing_enabled"
     private let hapticResponseKey = "aria_haptic_response_enabled"
-    static let defaultServerUrl = "http://localhost:8000/"
+    static let defaultServerUrl = "https://aria.hoseop.dev/"
+
+    var connectionScope: String { serverUrl + "\n" + userId }
 
     @Published private(set) var serverUrl: String
     @Published private(set) var userId: String
@@ -64,7 +66,9 @@ class AppSettings: ObservableObject {
         if s.isEmpty { return defaultServerUrl }
         let lowercased = s.lowercased()
         if !lowercased.hasPrefix("http://") && !lowercased.hasPrefix("https://") {
-            s = "http://" + s
+            let candidate = URLComponents(string: "http://" + s)?.host?.lowercased() ?? ""
+            let local = candidate == "localhost" || candidate == "::1" || candidate.contains(":") || candidate.hasSuffix(".local") || candidate.range(of: #"^\d{1,3}(\.\d{1,3}){3}$"#, options: .regularExpression) != nil
+            s = (local ? "http://" : "https://") + s
         }
         guard var components = URLComponents(string: s) else {
             return s.hasSuffix("/") ? s : s + "/"
@@ -82,6 +86,7 @@ class AppSettings: ObservableObject {
               scheme == "http" || scheme == "https",
               let host = components.host,
               !host.isEmpty,
+              components.user == nil, components.password == nil,
               components.query == nil,
               components.fragment == nil else { return false }
         return true

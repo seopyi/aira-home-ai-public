@@ -228,7 +228,7 @@ class MemoryViewModel: ObservableObject {
         return memories.filter { $0.category == f }
     }
 
-    private var api: AriaAPI { AriaAPI(baseUrl: AppSettings.shared.serverUrl) }
+    private let api = AriaAPI(baseUrl: AppSettings.shared.serverUrl)
 
     func setFilter(_ category: String?) {
         filter = category
