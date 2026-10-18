@@ -95,8 +95,9 @@ TTS_MODEL = _env_str("TTS_MODEL", "tts-1")
 TTS_VOICE = _env_str("TTS_VOICE", "nova")
 TTS_SPEED = _env_float("TTS_SPEED", 0.92)
 
-# False가 기본값이다. API 키가 있어도 자동 GPT/STT/TTS 폴백으로 과금하지 않는다.
-ARIA_ALLOW_PAID_AI = _env_bool("ARIA_ALLOW_PAID_AI", False)
+# ARIA is free-only, including explicit cloud requests and environment overrides.
+from aria_core.ai_policy import paid_ai_allowed
+ARIA_ALLOW_PAID_AI = paid_ai_allowed()
 
 GPT4O_MINI_INPUT_USD_PER_1K = 0.00015
 GPT4O_MINI_OUTPUT_USD_PER_1K = 0.00060
@@ -133,7 +134,7 @@ USE_LOCAL_TTS = _env_bool("USE_LOCAL_TTS", True)
 
 USE_REMOTE_SERVER = _env_bool("USE_REMOTE_SERVER", False)
 ARIA_SERVER_URL = _env_str("ARIA_SERVER_URL", "http://127.0.0.1:8000")
-ARIA_SERVER_TIMEOUT_SEC = _env_float("ARIA_SERVER_TIMEOUT_SEC", 5.0)
+ARIA_SERVER_TIMEOUT_SEC = _env_float("ARIA_SERVER_TIMEOUT_SEC", 30.0)
 ARIA_TTS_BRIDGE_URL = os.getenv("ARIA_TTS_BRIDGE_URL", "").strip()
 ARIA_TTS_BRIDGE_TOKEN = os.getenv("ARIA_TTS_BRIDGE_TOKEN", "").strip()
 ARIA_TTS_BRIDGE_TIMEOUT_SEC = _env_float("ARIA_TTS_BRIDGE_TIMEOUT_SEC", 10.0)
@@ -143,6 +144,7 @@ LOCAL_STT_MODEL = _env_str("LOCAL_STT_MODEL", "small")
 LOCAL_STT_BEAM_SIZE = _env_int("LOCAL_STT_BEAM_SIZE", 1)
 LOCAL_STT_VAD_MIN_SILENCE_MS = _env_int("LOCAL_STT_VAD_MIN_SILENCE_MS", 300)
 WAKE_STT_MODEL = _env_str("WAKE_STT_MODEL", "base")
+WAKE_STT_BACKEND = _env_str("WAKE_STT_BACKEND", "auto").lower()
 WAKE_STT_BEAM_SIZE = _env_int("WAKE_STT_BEAM_SIZE", 3)
 LOCAL_TTS_VOICE = _env_str("LOCAL_TTS_VOICE", "ko-KR-SunHiNeural")
 LOCAL_TTS_ENGINE = _env_str("LOCAL_TTS_ENGINE", "auto")
@@ -180,7 +182,9 @@ WAKE_SPEAKER_MIN_SIM = _env_float("WAKE_SPEAKER_MIN_SIM", 0.68)
 
 MAX_HISTORY_PAIRS = _env_int("MAX_HISTORY_PAIRS", 6)
 
-DB_PATH = _env_str("DB_PATH", os.path.join(BASE_DIR, "data", "calendar.db"))
+from aria_core.db.connection import get_sqlite_db_path
+
+DB_PATH = str(get_sqlite_db_path())
 
 HOME_ADDRESS = _env_str("HOME_ADDRESS", "서울시")
 KMA_API_KEY = os.getenv("KMA_API_KEY", "")

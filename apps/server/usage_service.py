@@ -28,6 +28,7 @@ PERIODS = {
 }
 
 CALL_LABELS = {
+    "llm_local": "Local AI",
     "gpt": "GPT",
     "stt_api": "STT API",
     "stt_local": "STT Local",
@@ -242,10 +243,11 @@ def log_gpt_usage(
     latency_ms: int = 0,
     request_status: str = "success",
     error_message: str | None = None,
+    is_local: bool = False,
 ) -> None:
     ensure_usage_schema()
     total_tokens = input_tokens + output_tokens
-    usd, krw = estimate_gpt_cost(input_tokens, output_tokens)
+    usd, krw = (0.0, 0.0) if is_local else estimate_gpt_cost(input_tokens, output_tokens)
     conn = get_conn()
     cur = conn.cursor()
     try:
@@ -263,7 +265,7 @@ def log_gpt_usage(
                 str(uuid.uuid4()),
                 now_iso(),
                 session_id or "",
-                "gpt",
+                "llm_local" if is_local else "gpt",
                 user_id or "default",
                 feature or "unknown",
                 model or "",

@@ -244,6 +244,7 @@ def log_stt(
     audio_seconds: float,
     is_local: bool = False,
     user_text: str | None = None,
+    latency_ms: int = 0,
 ) -> None:
     usd = 0.0 if is_local else (audio_seconds / 60.0) * WHISPER1_USD_PER_MIN
     _insert(
@@ -253,6 +254,7 @@ def log_stt(
         usd=usd,
         krw=usd * USD_TO_KRW,
         user_text=user_text,
+        latency_ms=latency_ms,
     )
 
 
@@ -260,6 +262,7 @@ def log_tts(
     session_id: str | None,
     text_chars: int,
     is_local: bool = False,
+    latency_ms: int = 0,
 ) -> None:
     usd = 0.0 if is_local else (text_chars / 1000.0) * TTS1_USD_PER_1K_CHAR
     _insert(
@@ -268,6 +271,7 @@ def log_tts(
         text_chars=text_chars,
         usd=usd,
         krw=usd * USD_TO_KRW,
+        latency_ms=latency_ms,
     )
 
 
