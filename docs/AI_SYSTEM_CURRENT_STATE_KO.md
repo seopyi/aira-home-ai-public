@@ -1,6 +1,6 @@
 # ARIA AI 시스템 현재 구조와 기능
 
-> 기준일: 2026-07-14  
+> 기준일: 2026-10-18
 > 주요 코드: `apps/server`, `apps/pc-assistant`  
 > 목적: AI 관련 작업 전에 필요한 파일과 호출 흐름만 읽어 토큰과 탐색 시간을 줄인다.
 
@@ -9,9 +9,12 @@
 - AI 판단의 중심은 `apps/server` FastAPI 서버다.
 - PC assistant는 마이크, 웨이크워드, STT, 화자 식별, TTS, 로컬 디바이스 동작을 담당하는 클라이언트다.
 - iOS는 텍스트/SSE와 조회 API를 소비하며 자체 모델 추론은 하지 않는다.
-- 서버는 룰 → 시맨틱 라우터 → NLP 파서 → Q&A 캐시 → OpenAI fallback 순으로 가능한 한 GPT 호출을 피한다.
-- 일정/할 일/알람/수면/라이프로그/기억/대화/사용량 DB 구현은 아직 `apps/pc-assistant` 아래에 있고, 서버가 bootstrap으로 해당 경로를 import한다.
-- 즉, 논리적 주인은 서버지만 물리적 공유 모듈은 PC 폴더에 남아 있는 과도기 구조다.
+- iOS는 텍스트 일정 생성·수정·삭제도 중앙 API로 수행한다. iPhone 음성 기능은 사용자 요구에 따라 제외한다. PC와 모바일이 같은 DB를 읽고 쓰며 `내일/모레 일정 브리핑`은 요청한 날짜의 최신 DB를 조회한다.
+- Mac 상시 실행은 `tools/home_service.py`로 관리한다. 외부 연결과 앱 설치는 `docs/HOME_MOBILE_SYNC_KO.md`를 따른다.
+- 16GB Mac의 명령 STT는 8비트 large-v3-turbo와 128MiB MLX 캐시를 사용한다. 언어 모델은 2분 유휴 시 해제하고 PC 대화 요청은 최소 30초를 기다린다. 설정과 측정 결과는 `docs/MEMORY_TUNING_KO.md`를 따른다.
+- 서버는 룰 → 시맨틱 라우터 → NLP 파서 → 로컬 언어 모델(JSON 제안) → 검증된 도구 순서로 처리한다. 유료 AI는 명시적 요청도 차단한다.
+- 일정/할 일/알람/수면/라이프로그/기억/대화/사용량의 공통 DB 구현은 `aria_core/db`에 있고 PC의 `db` 모듈은 호환 어댑터다.
+- 네이티브 서버와 PC는 PC `.env` → PC `.env.local` → 루트 `.env` → 루트 `.env.local` 순서로 설정을 읽는다. 프로세스 환경변수가 우선한다. 상대 `DB_PATH`는 PC 실행 폴더를 기준으로 해석하여 실행 위치에 따라 다른 DB가 생기지 않게 한다.
 - 서버 시작 시 시맨틱 임베딩 워밍업, Q&A 임베딩 backfill, 프로액티브 스케줄러, watchdog, 선택적 알람 worker가 백그라운드로 실행된다.
 
 ## 2. 최소 읽기 순서
@@ -23,7 +26,9 @@
 | 서버 API 추가/변경 | `apps/server/main.py`, 필요 시 `apps/pc-assistant/api_router.py` |
 | 사용자 발화 처리 | `apps/server/assistant_service.py` |
 | 일정/할 일 NLP | `apps/server/nlp/parser.py`, `entity_extractor.py`, `date_parser.py` |
-| 자연어 표현 확장 | `apps/server/nlp/semantic_router.py`, `training_data.py` |
+| 일정 삭제·이동 대화 | `apps/server/schedule_commands.py` (대상 선택, 날짜/시간 이동, 삭제 되돌리기) |
+| 자연어 표현 확장 | `apps/server/local_language.py`, `local_actions.py`, `aria_core/local_ai.py` |
+| AI 비용 정책 | `aria_core/ai_policy.py` (STT/TTS 포함 유료 폴백 차단) |
 | 오늘 계획/브리핑 | `apps/server/planning_service.py`, `agenda_service.py` |
 | 백그라운드 알람 | `apps/server/runtime.py`, `apps/pc-assistant/alarm_worker.py` |
 | PC 음성 루프 | `apps/pc-assistant/voice_assistant.py`, `config.py` |
@@ -41,7 +46,7 @@ iOS SwiftUI ───────┐
 PC Voice Client ───┘                 │
   │                                  ├─ 룰/NLP/시맨틱 라우팅
   ├─ 마이크/VAD/STT                  ├─ 계획/브리핑/프로액티브 판단
-  ├─ 화자 식별                       ├─ OpenAI fallback
+  ├─ 화자 식별                       ├─ 무료 Ollama 언어 해석/도구 검증
   ├─ TTS/스피커                      └─ 공유 DB 모듈
   └─ URL/로컬 기기 액션                   │
                                       SQLite 또는 DATABASE_URL
@@ -114,13 +119,13 @@ FastAPI lifespan
 
 `POST /server/assistant/stream`은 `stream_assistant_response`를 `text/event-stream`으로 감싼다.
 
-- 룰/NLP/캐시로 처리되면 완성 답을 단일 `delta` 이벤트로 보낸다.
-- GPT fallback은 일반 대화 선행 호출 없이 OpenAI 스트림을 한 번 받아 여러 `delta` 이벤트로 전달한다.
+- 룰/NLP 및 로컬 언어 모델의 검증된 답은 단일 `delta` 이벤트로 보낸다. 변경 요청의 확인/수행도 음성과 같은 경로를 사용한다.
+- 레거시 스트림 어댑터는 loopback 모델만 사용할 수 있다. 외부 OpenAI 연결은 차단된다.
 - 종료는 `data: [DONE]`이다.
 - iOS는 JSON의 `delta`만 누적한다.
 - PC assistant는 별도 `get_gpt_response_streaming` 경로에서 문장 단위 TTS 콜백을 사용하며, 중앙 서버 사용 설정 시 먼저 원격 `/server/assistant/respond`를 시도한다.
 
-`stream_assistant_response()`는 `_skip_general_chat=True`로 룰/NLP fast path만 확인한다. GPT 경로의 `MEMORY`/`SAVE` HTML 마커는 청크가 나뉘어도 SSE 사용자 화면에 노출되지 않도록 상태 기반 필터를 거친다.
+`stream_assistant_response()`는 `_skip_general_chat=True`로 룰/NLP 및 로컬 언어 해석을 확인한다. 레거시 스트림 경로의 `MEMORY`/`SAVE` HTML 마커는 청크가 나뉘어도 SSE 사용자 화면에 노출되지 않도록 상태 기반 필터를 거친다.
 
 ## 7. 토큰 절감 장치
 
@@ -139,15 +144,15 @@ FastAPI lifespan
 ### Q&A 시맨틱 캐시
 
 - `db/qa_cache.py`가 이전 질문/답과 임베딩을 저장한다.
-- 유사 질문은 OpenAI 호출 없이 재사용한다.
+- 레거시 저장 모듈은 유지하지만 새 일반 대화에서는 재사용하지 않는다. 사용자/날짜에 따라 달라지는 실행 결과를 캐시로 답하지 않는다.
 - 시작 시 기존 행의 임베딩을 backfill한다.
 - sentence-transformers 사용 불가 시 TF-IDF fallback이 있다.
 
 ### 프롬프트/문맥 제한
 
-- 서버는 최근 대화 일부만 GPT에 전달한다.
-- PC 음성 모드는 `VOICE_SYSTEM_PROMPT`를 사용하고, 일정 관련 질문일 때만 캘린더 문맥을 추가한다.
-- PC는 질문 키워드에 맞춰 tool 목록을 선택한다.
+- 로컬 해석은 같은 사용자 DB의 오늘 대화 최근 3쌍과 현재 일정/할일 일부를 참고한다. 모델의 대상은 현재 원문에 있는 글자여야 하며 날짜 계산은 프로그램이 수행한다.
+- PC의 두 응답 함수는 중앙 `respond_to_user_text` 계약을 사용한다. 원격 모드에서는 HTTP로, 로컬 모드에서는 같은 서비스를 직접 호출한다.
+- 원격 오류/미처리 응답은 명확히 전달하고 과거 PC 조회 룰이나 유료 GPT로 자동 우회하지 않는다. 일반 대화의 모델/비용 정책은 서버가 결정한다.
 
 ## 8. 장기 기억
 
@@ -199,17 +204,20 @@ FastAPI lifespan
   → 음성 전처리/품질 통계
   → STT와 화자 식별 병렬 처리 가능
   → 사용자별 history/DB 문맥 선택
-  → 중앙 서버 우선 또는 로컬 응답 경로
-  → 문장 단위 스트리밍 응답
+  → 중앙 서비스 응답 (HTTP 또는 직접 호출)
+  → 최종 답변을 인터럽트 가능한 TTS 콜백에 전달
   → TTS 합성 및 스피커 재생
   → 대화/사용량/화자 프로필 갱신
 ```
 
 ### STT
 
-- 기본 로컬 `faster-whisper`, 설정에 따라 OpenAI Whisper API fallback.
-- 녹음은 16kHz mono를 기본으로 하고 VAD/침묵 종료를 사용한다.
-- `audio_enhancement.py`에서 전처리하고 `stt_corrections.py`/도메인 정규화에서 흔한 오류를 보정한다.
+- `STT_BACKEND=auto`는 Apple Silicon에서 설치된 `mlx-whisper`의 로컬 `large-v3-turbo`를 쓰고, 다른 환경이나 MLX 실패 시 `faster-whisper` CPU를 사용한다. `requirements-local.txt`에 Apple Silicon용 MLX 의존성이 포함된다. 유료 API fallback은 `aria_core/ai_policy.py`에 의해 항상 차단된다. 로컬 인식 실패 시 API 키가 있어도 유료로 우회하지 않는다.
+- 시작할 때 명령 인식 모델을 미리 준비한다. 같은 `LOCAL_STT_MODEL`을 다시 지정해도 로딩된 모델을 버리지 않는다.
+- 녹음은 16kHz mono를 기본으로 하고 VAD/침묵 종료를 사용한다. 발화 시작 전에는 최근 200ms만 보존하고, 지속적인 말소리 없이 끝나면 STT를 실행하지 않는다.
+- 원본 WAV는 화자 식별용으로 보존하고, STT 직전에 `audio_enhancement.py`의 전처리를 한 번만 적용한다. 짧고 드문 클릭 파형을 보수적으로 억제하며, 호출/명령 VAD에서도 해당 프레임이 발화나 종료 대기를 연장하지 않게 한다. 모든 키보드 소음을 분리하는 학습 모델은 아니다.
+- `아리아 + 명령`을 함께 말하면 호출 감지기의 작은 모델이 인식한 명령을 바로 실행하지 않는다. 원본 클립을 명령 STT로 다시 인식하고 호출어를 제거한 뒤 처리한다. 재인식이 비었거나 실패하면 다시 말하도록 대기한다.
+- `stt_corrections.py`/도메인 정규화에서 흔한 오류를 보정한다.
 - STT 호출과 오디오 길이를 사용량 로그에 남긴다.
 
 ### 화자 식별
@@ -222,9 +230,21 @@ FastAPI lifespan
 
 ### TTS
 
-- 기본 로컬 edge-tts, 설정에 따라 OpenAI TTS.
+- `LOCAL_TTS_ENGINE=macos` 또는 macOS의 `auto`는 `/usr/bin/say`로 오프라인 합성한다. `MACOS_TTS_VOICE`, `MACOS_TTS_RATE`를 사용하며 선택된 `OUTPUT_DEVICE`로 재생한다.
+- 그 외 기본 로컬 엔진은 edge-tts다. 무료 전용 정책은 OpenAI TTS 등 유료 폴백을 차단한다.
+- Bluetooth 통화 모드에서 출력이 16 kHz로 바뀌면 합성 오디오를 출력 장치의 실제 샘플레이트로 변환한다.
+- `WAKE_ACK_MODE=tts`는 확인 음성을 시작 시 한 번 준비하고 호출 때 캐시 PCM을 재생한다. 준비가 3초 내 끝나지 않으면 실제 출력 장치의 짧은 확인음으로 대체한다. 확인 음성이 끝난 뒤 명령 녹음을 시작한다.
+- 호출 확인 전에 웨이크 입력 스트림을 닫아 Bluetooth 입력/출력 모드 충돌과 자기 확인 음성 재인식을 피한다. `아리아 + 명령`을 한 번에 말한 경우도 감지 후 짧은 확인음을 재생하고 원본 명령을 다시 인식한다. `beep`는 macOS/Linux에서도 선택한 스피커로 실제 PCM을 재생하므로 launchd에서 터미널 벨만 남는 문제를 피한다.
+- `WAKE_STT_BACKEND=auto`는 Apple Silicon에서 이미 준비한 로컬 MLX 명령 모델을 호출 인식에도 공유한다. 미설치/비지원 환경 또는 `cpu` 설정은 기존 faster-whisper `WAKE_STT_MODEL`을 사용하며, MLX 전사 실패 시 로컬 CPU 모델로 복구한다. 웨이크의 약한 말소리 증폭은 최대 8배로 제한하고 화자/키워드/잡음 검증은 유지한다.
+- 웨이크 구간 로그는 키워드 일치 여부, 점수, 길이, 원본 RMS, 전사 시간을 남기고 확인 재생 시간도 기록한다. 음성을 파일이나 DB에 저장하는 진단 기능은 추가하지 않았다.
+- `FULL_DUPLEX=false`에서는 TTS가 끝날 때까지 마이크 감시를 열지 않는다. Bluetooth에서 별도 입력·출력 스트림을 동시에 열 때의 재생 중단과 자기 음성 끼어들기 오탐을 방지한다.
+- Bluetooth 마이크 설정/스트림이 실패하면 다음 웨이크 재시도에서 PortAudio 장치 목록을 재초기화하고 `INPUT_DEVICE` 이름으로 다시 찾는다. 녹음·TTS·duplex 스트림 사용 중에는 재초기화를 미뤄 기존 핸들을 보호한다. 입력 스트림 비활성 또는 오디오 콜백이 5초 동안 멈춘 경우에도 실패로 전환하며, 기존 15초 재시도 루프가 재연결을 복구한다. 말소리가 없는 정상 무음은 콜백이 계속 도착하므로 장애로 보지 않는다.
+- 로컬 TTS 출력 장치를 찾거나 재생하는 데 실패한 경우에도 재생 세션을 닫은 뒤 안전하게 장치 목록을 갱신할 수 있으면 같은 `OUTPUT_DEVICE`로 한 번 재시도한다. 웨이크 리스너가 없는 서버 알람/TTS 프로세스에도 적용된다.
 - Mac TTS bridge가 구성되면 서버/다른 클라이언트에서 macOS 음성을 사용할 수 있다.
 - PC가 최종 오디오 재생을 소유한다.
+- 모바일 홈에서 `/api/home-mode`로 집/외출을 저장한다. `aria_core/home_audio.py`가 TTS·duplex·웨이크 확인 음성을 막고 재생 중에도 외출 전환을 감시한다. 집 상태 조회 실패 시 음성을 내지 않는다.
+- `aria_core/text/conversation.py`는 “안 불렀어 / 너 부른 거 아니야 / 대기 / 취소”와 명확한 인식 정정·청취 확인을 구분한다. 중앙 서버가 모델 호출 전에 처리하고, PC도 취소를 서버에 전달한 뒤 대기로 돌아간다. 대기와 인식 정정은 해당 사용자의 확인 대기·미완성 명령을 해제하며 저장된 일정·할일·알람과 실행 취소 기록은 보존한다. “듣고 있어?”는 미완성 명령을 유지한다. 날짜 정정, 명시적 일정 취소, 인용 문장을 대기 요청으로 처리하지 않는다.
+- 목표 확인 전달 방식은 `notification / home_voice / both`다. `home_voice`는 외출 중 한 건을 유지하고 귀가 후 08~22시에만 전달한다. 집 음성 확인은 사용자별 최소 30분 간격이며 실제 진행/쉼 보고가 대기 상태를 해제한다. 전달 직후 다음 알람도 갱신하므로 재시작 없이 주기가 이어진다.
 
 ## 11. 데이터 저장
 
@@ -282,6 +302,7 @@ rg -n '변경할_경로|변경할_응답키' apps/server apps/pc-assistant apps/
 | 모델 | `ARIA_SERVER_CHAT_MODEL`, `GPT_MODEL` | 서버/PC 대화 모델 |
 | PC→서버 | `USE_REMOTE_SERVER`, `ARIA_SERVER_URL`, `ARIA_SERVER_TIMEOUT_SEC` | 중앙 서버 위임 |
 | STT/TTS | `USE_LOCAL_STT`, `LOCAL_STT_MODEL`, `USE_LOCAL_TTS`, `LOCAL_TTS_VOICE`, `TTS_ENABLED` | 음성 엔진 선택 |
+| 웨이크 STT | `WAKE_STT_BACKEND`, `WAKE_STT_MODEL`, `WAKE_STT_BEAM_SIZE` | auto: 사용 가능한 MLX 명령 모델 공유, cpu: 기존 호출 모델 |
 | 오디오 | `INPUT_DEVICE`, `OUTPUT_DEVICE`, `SAMPLE_RATE`, `COMMAND_*` | 장치/VAD/녹음 |
 | 서버 runtime | `ARIA_SERVER_RUN_ALARM_WORKER`, `ARIA_SERVER_RUN_PROACTIVE_SCHEDULER`, `ARIA_SERVER_ENABLE_WATCHDOG`, 각 interval 변수 | background thread |
 | DB | `DB_PATH`, `DATABASE_URL` | 저장소 연결 |
@@ -351,6 +372,36 @@ POST /server/assistant/stream
 
 실제 DB를 쓰는 mutation 테스트는 운영 데이터와 분리된 test DB에서 수행한다.
 
+### 2026-09-30 로컬 실사용 경로
+
+- `requirements-local.txt`와 Python 3.12 `.venv`로 서버·오디오·Whisper·화자 인코더를 설치한다. 선택적 NLP pickle의 sklearn 버전은 1.8.0이며 미설치/로드 실패 시 룰로 처리한다.
+- `./run-local.sh`: 서버 + 음성 클라이언트 + `/web` 화면. `--lan`은 같은 Wi-Fi 휴대폰 접속, `--no-voice`는 서버/웹만 실행한다. 생성한 자식 프로세스만 종료하고 이미 실행 중인 ARIA 서버는 재사용한다.
+- `/web`은 중앙 API의 일정/할 일/메모/알람을 표시하고 8초마다 갱신한다. 등록은 `/server/assistant/respond`를 이용한다. 모바일 웹 manifest와 홈 화면 추가를 제공하며 백그라운드 휴대폰 알람 전달은 제공하지 않는다.
+- PC의 화자 `owner`는 데이터 사용자 `default`에 연결한다. `ARIA_PRIMARY_USER_ID`로 기본 데이터 사용자만 바꿀 수 있으며 가족 화자 ID는 계속 분리된다. 화자 인증에 사용하는 `owner` ID는 유지한다. 과거 `owner` 기록은 삭제/자동 이전하지 않는다.
+- 중앙 서비스가 대화 기록을 저장하므로 PC가 같은 턴을 다시 저장하지 않는다. 화자가 바뀌면 해당 사용자의 history를 다시 읽는다.
+- 숫자 발화 정규화는 `aria_core/text/domain.py`를 PC/서버/NLP가 공유한다. 단일 운동 일정은 하루 계획으로 처리하지 않는다. 시각 범위는 시작/종료를 분리하고 실제 길이를 저장한다.
+- 날짜만 있는 일정/알람은 시간을 되묻고 날짜를 보존한다. 새 음성 세션에서도 이어서 답할 수 있고, 이어 받은 일정도 충돌 검사를 거친다. 알람의 기상/소리 메타데이터도 보존한다.
+- 명시적인 `일정 잡아줘/등록해줘` 요청은 일반 알람/몸무게 규칙보다 먼저 처리한다. `아침 9시`는 체중 수치가 아니다. 일정과 시작 시각 알람을 함께 요청하면 일정과 연결된 알람을 모두 저장하고, 시간 되묻기와 충돌 확인 후에도 해당 요청을 보존한다. 다른 시각이나 `30분 전`처럼 별도 알람 시각이 명시된 복합 문장은 기존 분리 처리 경로를 따른다.
+- 일정 삭제·이동은 유료 AI 없이 `schedule_commands.py`에서 처리한다. `도서관 일정 빼줘`, 조회/등록 직후 `그거 지워줘`, `첫 번째 거`, `모레 거`, `오후 3시 거`로 대상을 고른다. 여러 일정의 일괄 삭제는 개수와 후보를 알려준 뒤 확인한다. 다른 주제로 넘어가면 이전 선택/확인 대기는 해제된다. 참조 대상은 사용자별 일정 ID로 저장하며 매번 DB에서 소유자와 존재 여부를 다시 확인한다.
+- `그거 오전 10시로 옮겨줘`, `도서관 일정 한 시간 미뤄줘`, `도서관 일정 모레로 옮겨줘`는 날짜/시각 중 지정하지 않은 부분과 원래 일정 길이를 유지한다. 다른 일정과 겹치면 변경 전에 되묻는다. 연결된 시작 알람은 일정 수정 시 함께 이동한다.
+- `방금 삭제한 거 되돌려줘`는 가장 최근 대화 삭제의 일정 메타데이터와 아직 지나지 않은 알람을 복구한다. 음성 새 세션에서도 같은 사용자라면 이어지지만, 참조/선택/삭제 복구 기록은 서버 메모리에 10분간 유지되며 재시작 시 사라진다. 모바일 API에서 직접 삭제한 내역의 복구나 모든 자유 발화에 대한 이해를 제공하는 기능은 아니다. `tests/test_schedule_conversation.py`에서 실제 중앙 응답/일정 API를 통해 해당 대화를 검증한다.
+- `/server/capture`는 즉시 처리로 데이터가 변경되지 않았으면 원문 `[캡처]` 메모를 저장한다. 성공 응답에는 `saved: true`를 추가하며 처리 오류는 HTTP 500으로 반환하여 iOS가 실패 항목을 유지하게 한다.
+- 웨이크워드 준비 완료는 모델과 실제 InputStream이 열린 뒤 표시한다. 초기화 오류를 표시하고 15초 간격으로 복구를 시도한다. 큐에 오래된 오디오가 무제한 쌓이지 않게 제한한다.
+- 화자 게이트 오류는 호출을 거절한다. 인증된 `아리아 + 명령`은 화자 ID와 명령을 전달한다. 명령 녹음 중에는 감지기 마이크를 종료하고 종료/취소/오류 후 대기를 다시 시작한다.
+- `일정이 뭔지 알려줄 수 있어`처럼 조사와 질문형 어미가 들어간 일정 조회도 규칙으로 처리한다. 처리되지 않은 요청에는 서버/PC 로그와 응답의 `parsed_intent`, `confidence`, `needs_gpt`로 분류 실패 이유를 남긴다.
+- `방금 피부약 먹었어 기록해주고 6시간뒤에알려줘`는 분리하지 않고 로컬 규칙으로 처리한다. 복용 기록 시각을 `[메모]`에 저장하고 같은 사용자/메모 ID에 연결한 `medication_reminder`를 만든다. 기본 전달은 음성이며 `조용히`/`소리 없이`를 명시하면 무음 알림이다. 알림은 기록 후 요청한 시간이 지났음을 알려주며 복용 주기나 용량을 자동 판단하지 않는다.
+- `aria_core/integrations/my_website.py`는 My website의 기존 GET `/api/dashboard`, `/api/trading/portfolio`만 읽어 현황·행사·브리핑을 제공한다. 큰 시세 이력 전체 대신 포트폴리오 조회를 사용한다. 기본 URL은 `http://127.0.0.1:3000`, 요청 제한은 3초/4MiB, 메모리 캐시는 30초다. `MY_WEBSITE_ENABLED=false`로 비활성화할 수 있다. 수집기가 offline이면 최신 데이터로 답하지 않으며 무료 참가 여부를 비용 미확인에서 추측하지 않는다. 조회만으로 행사 참석 일정이 등록되지는 않는다.
+- 모바일 `GET /api/sites`는 `apps/server/sites_api.py` → `my_website.site_snapshot()`으로 현재 연결 사이트 목록을 반환한다. My website의 대시보드에서 허용한 필드만 추려 출처 최대 100개, 앞으로 30일 행사 최대 20개, 소식 최대 8개와 전체 건수를 제공한다. 원본 데이터/내부 주소/모의계좌는 전달하지 않는다. `connected / partial / offline / disabled / unavailable`을 구분하며 조회 불가의 건수는 0 대신 null이다. 변경 작업과 AI 호출을 수행하지 않는다. 기존 웹사이트 코드를 고치지 않고 서버에서 앱용 계약을 유지한다.
+- 일반 일정 브리핑은 메모/캡처를 미완료 할 일에서 제외하고 오늘 마감 항목명·알람 제목·이번 주 외부 세미나를 함께 말한다. 금융 정보를 포함하는 `종합/생활 브리핑`은 별도 보호 경로다.
+- `finance_entries`, `finance_card_bills`는 사용자별 정수 원화 기록이다. 카드 청구액은 지출 합계에 다시 더하지 않는다. CSV는 `date,amount_krw,description` 형식이며 전체 검증 후 한 트랜잭션으로 가져온다. 동일 파일 재가져오기만 중복 방지되며 서로 다른 파일의 중복 구간은 자동 판정하지 않는다.
+- `/api/finance/{entries,card-bills,import,summary}`와 금융 발화·종합 브리핑은 직접 loopback 또는 `ARIA_FINANCE_API_TOKEN` Bearer 인증을 요구한다. proxy forwarded 헤더가 있으면 loopback 예외를 적용하지 않는다. 금융 발화는 일반 chat_history에 저장하지 않는다. 은행/카드 자동 조회, 결제 실행, 투자 실행은 추가하지 않았다.
+- `tools/check_wake.py`는 실제 마이크의 호출을 검사하며 오디오/DB를 저장하지 않는다. 모델 음성 파일 시험과 실제 사용자·마이크 시험은 구분한다.
+- 2026-10-03 음성 품질 검증: `tests/test_voice_quality_contract.py`로 모델 재사용, 클릭만 있는 입력 거절, 말이 끝난 뒤 클릭이 종료 대기를 늘리지 않는지, 원본 WAV 보존, 명령 재인식/실패 경로를 확인했다. Yuna 합성 음성 2문장에 잡음 유무를 나눈 4개 표본에서 CPU small의 `현황→형광`, `장보기→창복이` 오류가 MLX large-v3-turbo에서는 올바르게 인식됐다. 모델 준비 후 STT만의 시간은 CPU 약 1.5~2.2초, MLX 약 0.9초였다. 최초 모델 다운로드/준비 약 43초는 해당 비교에서 제외했다. 사용자 음성·실제 Anker 마이크·전체 대화 지연에 대한 검증 결과는 아니다.
+- 2026-10-05 호출 응답 보강: 호출 감지 후 확인 음성 재생까지 약 2초 걸리는 운영 로그와 Mac 출력 볼륨 0을 확인했다. 볼륨 복구 후 사용자가 안내 음성을 들었다고 확인했지만, 작은 단독 호출 누락은 추가 합성 시험에서 재현됐다. 캐시 확인 음성과 로컬 MLX 호출 인식으로 보강했다. `tools/evaluate_wake_quality.py`의 실제 VAD→전사→키워드 경로에서 합성 호출 9개와 유사한 이름/잡음 9개가 모두 통과했다. 준비 후 구간 처리 중앙값은 약 0.85초이며 전체 실제 호출 지연과 구분한다. 관련 회귀 검사 47개 통과. 상세 기록: `docs/evaluation/2026-10-05-wake-response.json`. 합성 시험은 실제 사용자·Anker 마이크 인식률의 증명이 아니다.
+- 2026-10-05 의미 처리 보강: 운영 로그에서 “응? 안 불렀어”를 그대로 받아 적고도 “누구에게 전화할 계획이 있으신가요?”라고 답한 사례를 확인했다. 대화 제어를 모델 전에 처리하고 PC 대기 전 서버 확인 상태도 해제하도록 고쳤다. 대화 제어 7개를 포함한 대화 문맥·음성 등록·자유 표현·복합 명령 검사 129개가 임시 DB에서 통과했다. 새 세션/재시작 후 취소한 명령이 살아나지 않는지, 다른 사용자·저장 기록·실행 취소 보존, 정정·명령·인용의 구분을 확인했다. 이 검증은 모든 자유 표현의 완벽한 이해를 뜻하지 않는다. 기록: `docs/evaluation/2026-10-05-conversation-controls.json`.
+
+상세 실행·휴대폰·외부 접속 방법: [LOCAL_USE_KO.md](LOCAL_USE_KO.md).
+
 ## 17. 문서 유지관리 규칙
 
 다음 변경이 있으면 이 문서를 같은 작업에서 갱신한다.
@@ -364,3 +415,15 @@ POST /server/assistant/stream
 - 위 위험 항목 해결 또는 신규 위험 발견.
 
 업데이트 시 기준일을 바꾸고 “현재 코드에서 실제 실행되는가”를 우선 확인한다. README와 코드가 충돌하면 코드를 기준으로 문서를 고친다.
+
+## 무료 로컬 언어 모델 운영 (2026-10-03)
+
+2026-10-04 추가 개선: `local_actions.py`에서 확인 중 시간 정정, 이름·구어체 번호 선택, 조회한 할일의 ID·버전 검증, 삭제·완료 되돌리기를 처리한다. 최근 일정 삭제 또는 할일 삭제·완료를 10분 안에 한 번 되돌릴 수 있으며 예정된 연결 알람도 복구한다. `assistant_service.py`의 이름·앞으로의 일정 조회, 금지 동작과 대안 동작 구분, 다른 주제의 날짜가 시간 슬롯을 채우던 문제를 수정했다. 로컬 Ollama 모델은 `keep_alive=-1`로 유지한다. STT는 음성 프레임을 원음에서 확인하고 무음·타이핑을 디코딩 전에 제외하며 반복·비음성 전사를 걸러낸다. 20개 대화, 합성 음성/잡음 평가와 운영 재시작 결과는 `docs/LOCAL_AI_EVALUATION_KO.md`에 기록했다.
+
+- 이 Mac에 Ollama 0.35.1과 qwen3.5:4b를 설치했다. 실행 파일은 `~/.local/share/aria/ollama/ollama`, 모델은 `~/.ollama/models`에 있다. `tools/run_local.py`가 로컬 daemon을 시작/감시하고 모델을 워밍업한다. cloud 기능은 `OLLAMA_NO_CLOUD=1`, daemon은 `127.0.0.1:11434`에만 바인딩한다.
+- `LOCAL_LLM_CHAT_MODEL`을 사용하는 일반 대화/자연어 해석은 native `/api/chat`, `think=false`, JSON schema, 4096 context를 사용한다. 프록시/리다이렉트, 외부 주소, cloud 모델/alias를 차단한다. 미설치/다운/시간 초과는 오류로 알리며 유료 AI로 넘어가지 않는다.
+- 규칙/NLP에서 못 처리한 변경 요청은 이해한 항목/동작을 보여 주고 확인한다. 여러 대상은 번호로 선택한다. `dialogue_state.py`와 `assistant_state.py`가 사용자별 10분 상태를 DB에 저장해 서버 재시작 뒤에도 이어간다. 확인 때 소유자와 DB 버전을 재검증한다. 직접 명확한 기본 명령은 기존 빠른 경로를 유지한다.
+- `command_plan.py`는 최대 8개의 일정·할일·알람 작업을 모두 검증한 뒤 하나의 DB 트랜잭션으로 수행한다. 부족한 시간·모호한 대상·지원하지 않는 조건은 앞 작업도 실행하지 않는다. 빈 시간/중복 조건은 실제 DB로 판단하고, 사용자별 요청 ID는 24시간 재실행을 차단한다. 알람 CRUD, 할일 기한·완료 취소, 일정 이름 변경, 복합 변경 되돌리기를 공유한다.
+- 로컬 모델이 제안한 날짜나 도구 코드를 실행하지 않는다. 대상 문자열을 원문에서 검증하고 날짜/시간은 기존 한국어 파서가 계산한다. 일정 충돌/알람 동기화/되돌리기는 기존 핸들러를 사용한다. 실제 쓰기 결과로 확인 문장을 만들며 완료 후 추가 모델 호출은 하지 않는다.
+- 로컬 토큰은 사용량 화면에 `llm_local`, 비용 0원으로 기록한다. 예전 유료 사용 기록은 보존한다. 환경변수 true, API 키, “온라인 AI로 답해줘”로 무료 전용 정책을 우회할 수 없다.
+- 실제 평가와 제한은 `docs/LOCAL_AI_EVALUATION_KO.md`를 참고한다. 모든 자유로운 표현, 실제 마이크 인식률, 영화 수준 자율 수행을 보장하지 않는다.
