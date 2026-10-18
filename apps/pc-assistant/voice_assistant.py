@@ -3,7 +3,7 @@ Aria_home_ai - ARIA 음성 비서
 마이크 → 로컬 STT → 규칙/서버 응답 → 로컬 TTS + 캘린더 연동
 
 실행: python voice_assistant.py
-OpenAI API는 ARIA_ALLOW_PAID_AI=true일 때만 자동 사용
+AI 처리는 로컬 모델과 중앙 서버에 위임하며 유료 AI 호출은 정책으로 차단한다.
 
 크로스플랫폼: Windows / Linux(라즈베리파이)
  - 설정은 config.py에서 관리 (하드웨어 경로 등)
@@ -14,6 +14,7 @@ import builtins
 import concurrent.futures
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import random
 import sys
@@ -39,8 +40,8 @@ import soundfile as sf
 from openai import OpenAI
 from time_utils import now_local
 
-from audio_input import VAD_COMPATIBLE_SAMPLE_RATES, choose_input_stream_config, resample_audio
-from audio_enhancement import audio_quality_stats, enhance_for_stt
+from audio_input import VAD_COMPATIBLE_SAMPLE_RATES, audio_device_session, choose_input_stream_config, resample_audio
+from audio_enhancement import audio_quality_stats, enhance_for_stt, is_impulsive_noise
 from stt_corrections import correct_stt_text_with_flag
 from config import (
     CHANNELS,
@@ -48,6 +49,7 @@ from config import (
     COMMAND_MAX_RECORD_SEC,
     COMMAND_MIN_SPEECH_SEC,
     GPT_MODEL,
+    FULL_DUPLEX,
     INPUT_DEVICE,
     MAX_HISTORY_PAIRS,
     RECORD_SECONDS,
@@ -74,7 +76,7 @@ from config import (
     VOICE_ACCESS_MODE,
 )
 from remote_server_client import RemoteServerClient
-from desktop_platform import get_desktop_platform_profile, play_wake_ack, poll_console_command
+from desktop_platform import get_desktop_platform_profile, play_wake_ack, poll_console_command, prepare_wake_ack
 from tts_client import speak_tts as shared_speak_tts
 try:
     from config import WAKE_ACK_MODE, WAKE_ACK_TEXT
@@ -150,11 +152,21 @@ if not logger.handlers: # 로그 핸들러가 없으면 생성
     _log_dir = logs_dir() # 로그 디렉토리
     _fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s") # 로그 포맷
     # logging 라이브러리가 약속해놓은 예약 키워드들이다.
-    fh = logging.FileHandler(_log_dir / "assistant.log", encoding="utf-8") # 일반 로그 파일
+    fh = RotatingFileHandler(
+        _log_dir / "assistant.log",
+        maxBytes=10 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    ) # 일반 로그 파일
     fh.setLevel(logging.INFO) # 일반 로그 레벨
     fh.setFormatter(_fmt)
 
-    eh = logging.FileHandler(_log_dir / "error.log", encoding="utf-8") # 에러 로그 파일
+    eh = RotatingFileHandler(
+        _log_dir / "error.log",
+        maxBytes=10 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    ) # 에러 로그 파일
     eh.setLevel(logging.ERROR) # 에러 로그 레벨
     eh.setFormatter(_fmt)
 
@@ -169,12 +181,15 @@ if not logger.handlers: # 로그 핸들러가 없으면 생성
 
 def _acknowledge_wake() -> None:
     """Give immediate feedback right after wake detection."""
+    started = time.monotonic()
     play_wake_ack(
         WAKE_ACK_MODE,
         WAKE_ACK_TEXT,
         output_device=OUTPUT_DEVICE,
         local_tts_voice=LOCAL_TTS_VOICE,
     )
+    logger.info("Wake acknowledgement complete: mode=%s elapsed_ms=%s", WAKE_ACK_MODE,
+                int((time.monotonic() - started) * 1000))
 
 
 def _prepare_audio_for_stt(audio_data: np.ndarray, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
@@ -184,145 +199,14 @@ def _prepare_audio_for_stt(audio_data: np.ndarray, sample_rate: int = SAMPLE_RAT
     return enhance_for_stt(audio_data, sample_rate)
 
 
-_NATIVE_HOUR_WORDS = {
-    "한": 1,
-    "하나": 1,
-    "두": 2,
-    "둘": 2,
-    "세": 3,
-    "셋": 3,
-    "네": 4,
-    "넷": 4,
-    "다섯": 5,
-    "여섯": 6,
-    "일곱": 7,
-    "여덟": 8,
-    "아홉": 9,
-    "열": 10,
-    "열한": 11,
-    "열한시": 11,
-    "열두": 12,
-    "열두시": 12,
-}
-
-_SINO_DIGITS = {
-    "영": 0,
-    "공": 0,
-    "일": 1,
-    "이": 2,
-    "삼": 3,
-    "사": 4,
-    "오": 5,
-    "육": 6,
-    "륙": 6,
-    "칠": 7,
-    "팔": 8,
-    "구": 9,
-}
+from aria_core.text.domain import (
+    normalize_domain_text as _normalize_domain_text,
+    _parse_korean_number_token,
+    _replace_korean_number_before_unit,
+)
 
 
-def _parse_korean_number_token(token: str) -> int | None:
-    token = (token or "").strip()
-    token = re.sub(r"\s+", "", token)
-    if not token:
-        return None
-    if token.isdigit():
-        return int(token)
-    if token in _NATIVE_HOUR_WORDS:
-        return _NATIVE_HOUR_WORDS[token]
-    if token == "반":
-        return 30
-
-    total = 0
-    current = 0
-    matched = False
-    i = 0
-    while i < len(token):
-        ch = token[i]
-        if ch in _SINO_DIGITS:
-            current = _SINO_DIGITS[ch]
-            matched = True
-            i += 1
-            continue
-        if ch == "십":
-            matched = True
-            total += (current or 1) * 10
-            current = 0
-            i += 1
-            continue
-        return None
-
-    if not matched:
-        return None
-    return total + current
-
-
-def _replace_korean_number_before_unit(text: str, unit: str) -> str:
-    pattern = rf"(?P<num>[0-9가-힣]+)\s*{unit}"
-
-    def _repl(match: re.Match[str]) -> str:
-        value = _parse_korean_number_token(match.group("num"))
-        if value is None:
-            return match.group(0)
-        return f"{value}{unit}"
-
-    return re.sub(pattern, _repl, text)
-
-
-def _normalize_domain_text(text: str) -> str:
-    normalized = (text or "").strip()
-    if not normalized:
-        return normalized
-
-    normalized, corrected = correct_stt_text_with_flag(normalized)
-    if corrected:
-        logger.info("STT correction applied: %r -> %r", text, normalized)
-
-    normalized = normalized.replace('"', "").replace("'", "")
-    normalized = re.sub(r"\s+", " ", normalized).strip()
-    normalized = re.sub(r"^(아리아|aria)[,.\s]*(야|아|야아)?\s*", "", normalized, flags=re.IGNORECASE).strip()
-
-    normalized = re.sub(
-        r"\b(새벽)\s*(\d{1,2})시",
-        lambda m: f"오전 {m.group(2)}시",
-        normalized,
-    )
-    normalized = re.sub(
-        r"\b(저녁|밤)\s*(\d{1,2})시",
-        lambda m: f"오후 {m.group(2)}시",
-        normalized,
-    )
-
-    normalized = re.sub(
-        r"(?P<num>[0-9가-힣]+)\s*시\s*반",
-        lambda m: (
-            f"{_parse_korean_number_token(m.group('num'))}시 30분"
-            if _parse_korean_number_token(m.group("num")) is not None
-            else m.group(0)
-        ),
-        normalized,
-    )
-    normalized = _replace_korean_number_before_unit(normalized, "시")
-    normalized = _replace_korean_number_before_unit(normalized, "분")
-    normalized = _replace_korean_number_before_unit(normalized, "시간")
-
-    if re.search(r"(알람|깨워|기상)", normalized):
-        normalized = re.sub(r"마쳐\s*줘", "맞춰줘", normalized)
-        normalized = re.sub(r"마처\s*줘", "맞춰줘", normalized)
-        normalized = re.sub(r"마춰\s*줘", "맞춰줘", normalized)
-        normalized = re.sub(r"맞처\s*줘", "맞춰줘", normalized)
-        normalized = re.sub(r"맛춰\s*줘", "맞춰줘", normalized)
-        normalized = re.sub(r"알람\s*좀", "알람", normalized)
-
-    if re.search(r"(일정|할\s*일|메모|기록|브리핑)", normalized):
-        normalized = re.sub(r"해 조", "해줘", normalized)
-        normalized = re.sub(r"알려 조", "알려줘", normalized)
-        normalized = re.sub(r"정리 해", "정리해", normalized)
-
-    normalized = re.sub(r"\s+", " ", normalized).strip()
-    return normalized
-
-
+@audio_device_session()
 def record_audio(duration_sec: int = RECORD_SECONDS) -> Path:
     """마이크로부터 오디오를 녹음하고 WAV 파일로 저장 (고정 길이)"""
     print(f"\n🎤 {duration_sec}초 동안 말씀해 주세요... (녹음 중)")
@@ -342,10 +226,8 @@ def record_audio(duration_sec: int = RECORD_SECONDS) -> Path:
     sd.wait()
     print("   ✓ 녹음 완료. 처리 중...")
 
-    before_stats = audio_quality_stats(audio_data, int(stream_config.samplerate))
-    audio_data = _prepare_audio_for_stt(audio_data, int(stream_config.samplerate))
-    after_stats = audio_quality_stats(audio_data, int(stream_config.samplerate))
-    logger.info("Audio quality fixed-record before=%r after=%r", before_stats, after_stats)
+    # Preserve the raw recording for speaker verification. STT cleans it once.
+    logger.info("Audio quality fixed-record raw=%r", audio_quality_stats(audio_data, int(stream_config.samplerate)))
     tmp_file = Path(tempfile.gettempdir()) / TEMP_FILENAME
     sf.write(tmp_file, audio_data, stream_config.samplerate)
     return tmp_file
@@ -376,6 +258,7 @@ def _utterance_looks_complete(text: str) -> bool:
     return t.endswith(_COMPLETE_ENDINGS)
 
 
+@audio_device_session()
 def record_audio_vad(
     max_duration: int = 20,
     silence_duration: float = 2.0,
@@ -406,6 +289,7 @@ def record_audio_vad(
     min_speech_frames = 5
     speech_frame_count = 0
     noise_floor = 0.003
+    pre_roll: deque[bytes] = deque(maxlen=10)
 
     # lead-in이 있으면 이미 발화가 시작된 상태로 간주 —
     # 사용자가 lead-in 안에서 말을 끝냈어도 max_duration까지 기다리지 않게 한다.
@@ -440,13 +324,22 @@ def record_audio_vad(
         speech_gate = max(0.005, noise_floor * 1.6)
         pcm16 = (np.clip(frame, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
         # webrtcvad는 정확히 10/20/30ms 프레임을 기대하므로, 잘 맞는 blocksize 사용
-        is_speech = vad.is_speech(pcm16, actual_sample_rate) and rms >= speech_gate
-        audio_frames.append(pcm16)
+        is_speech = (
+            vad.is_speech(pcm16, actual_sample_rate)
+            and rms >= speech_gate
+            and not is_impulsive_noise(frame)
+        )
+        if speech_seen:
+            audio_frames.append(pcm16)
+        else:
+            pre_roll.append(pcm16)
         now = time.time()
         if is_speech:
             consecutive_speech += 1
             speech_frame_count += 1
             if consecutive_speech >= min_speech_frames:
+                if not speech_seen:
+                    audio_frames.extend(pre_roll)
                 speech_seen = True
                 last_speech_at = now
             silence_start = None
@@ -556,9 +449,9 @@ def record_audio_vad(
         print(f"   ⚠ VAD 녹음 중 오류: {e} (고정 {RECORD_SECONDS}초 녹음으로 대체)")
         return record_audio(RECORD_SECONDS)
 
-    if not audio_frames:
-        print("   ⚠ 녹음된 내용이 없습니다. (고정 녹음으로 재시도)")
-        return record_audio(RECORD_SECONDS)
+    if not speech_seen or not audio_frames:
+        logger.info("Command capture ended without sustained speech")
+        return None
 
     # webrtcvad에 맞춰 쌓은 PCM16 바이트들을 하나의 스트림으로 합치고,
     # 다시 float32 numpy 배열로 변환해 Whisper에 넘긴다.
@@ -568,10 +461,7 @@ def record_audio_vad(
         audio_data = resample_audio(audio_data, actual_sample_rate, SAMPLE_RATE)
     if lead_in_audio is not None and getattr(lead_in_audio, "size", 0):
         audio_data = np.concatenate([np.asarray(lead_in_audio, dtype=np.float32), audio_data])
-    before_stats = audio_quality_stats(audio_data, SAMPLE_RATE)
-    audio_data = _prepare_audio_for_stt(audio_data, SAMPLE_RATE)
-    after_stats = audio_quality_stats(audio_data, SAMPLE_RATE)
-    logger.info("Audio quality vad-record before=%r after=%r", before_stats, after_stats)
+    logger.info("Audio quality vad-record raw=%r", audio_quality_stats(audio_data, SAMPLE_RATE))
     print("   ✓ 녹음 종료. 처리 중...")
 
     tmp_file = Path(tempfile.gettempdir()) / TEMP_FILENAME
@@ -583,9 +473,8 @@ def transcribe_with_whisper(client: OpenAI | None, audio_path: Path, session_id:
     """
     음성 파일을 텍스트로 변환.
 
-    USE_LOCAL_STT=True  → faster-whisper (로컬, 무료)
-    USE_LOCAL_STT=False → OpenAI Whisper API (유료)
-    로컬 실패 시 자동으로 API 폴백.
+    로컬 MLX/faster-whisper만 사용한다. 무료 전용 정책은 환경변수보다
+    우선하며 로컬 실패 시 유료 Whisper API로 넘어가지 않는다.
     """
     # 오디오 길이 (로컬/API 공통으로 미리 측정)
     try:
@@ -594,18 +483,25 @@ def transcribe_with_whisper(client: OpenAI | None, audio_path: Path, session_id:
     except Exception:
         _audio_seconds = float(RECORD_SECONDS)
 
-    if USE_LOCAL_STT:
+    from aria_core.ai_policy import paid_ai_allowed
+    if USE_LOCAL_STT or not paid_ai_allowed():
         import local_stt
         local_stt.set_model_size(LOCAL_STT_MODEL)
+        started = time.monotonic()
         text = local_stt.transcribe(audio_path)
+        elapsed_ms = int((time.monotonic()-started)*1000)
+        logger.info("STT completed: latency_ms=%s audio_seconds=%.2f text=%r", elapsed_ms, _audio_seconds, (text or "")[:120])
         if text is not None:  # None이면 모델 로드 실패 → API 폴백, 빈 문자열은 무음으로 정상
             try:
                 from db.usage_log import log_stt
-                log_stt(session_id, _audio_seconds, is_local=True, user_text=(text or "")[:100])
+                log_stt(session_id, _audio_seconds, is_local=True, user_text=(text or "")[:100], latency_ms=elapsed_ms)
             except Exception:
                 pass
             return text
-        logger.warning("로컬 STT 실패 → OpenAI Whisper API 폴백")
+        logger.warning("로컬 STT 실패. 무료 전용 정책으로 유료 폴백은 차단합니다.")
+
+    if not paid_ai_allowed():
+        raise RuntimeError("로컬 음성 인식에 실패했어요. 유료 API 호출은 차단되어 있어요.")
 
     # OpenAI Whisper API
     minutes = _audio_seconds / 60.0
@@ -623,7 +519,12 @@ def transcribe_with_whisper(client: OpenAI | None, audio_path: Path, session_id:
     if client is None:
         raise RuntimeError("OpenAI STT client is not available. Enable local STT or configure OPENAI_API_KEY.")
 
-    with open(audio_path, "rb") as f:
+    # Local STT owns preprocessing; the optional API path also applies it once.
+    api_audio, api_rate = sf.read(str(audio_path), dtype="float32")
+    with io.BytesIO() as f:
+        sf.write(f, _prepare_audio_for_stt(api_audio, int(api_rate)), int(api_rate), format="WAV")
+        f.name = audio_path.name
+        f.seek(0)
         transcript = client.audio.transcriptions.create(
             model=WHISPER_MODEL,
             file=f,
@@ -1072,6 +973,27 @@ def _should_use_wake_carry_over(text: str, match_score: float = 0.0) -> bool:
     return match_score >= 0.94 and len(normalized.replace(" ", "")) >= 5
 
 
+def _refine_wake_command(client: OpenAI | None, wake_payload: dict, session_id: str | None = None) -> str | None:
+    """Recognize the captured command with the normal STT model before acting."""
+    audio = wake_payload.get("command_audio")
+    if audio is None or not getattr(audio, "size", 0):
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="aria-wake-command-") as temp_dir:
+            path = Path(temp_dir) / "command.wav"
+            sf.write(path, audio, SAMPLE_RATE)
+            refined = transcribe_with_whisper(client, path, session_id=session_id)
+    except Exception:
+        logger.exception("Captured wake command recognition failed; requesting live capture")
+        return None
+    from wake_word_listener import WakeWordListener
+    listener = WakeWordListener(lambda *_: None)
+    alias, command = listener._extract_command_after_keyword(refined)
+    if alias:
+        return command
+    return refined.strip() or None
+
+
 def _analyze_audio_signal(audio: np.ndarray, sample_rate: int = SAMPLE_RATE) -> dict[str, float]:
     arr = np.asarray(audio, dtype=np.float32)
     if arr.size == 0:
@@ -1296,145 +1218,83 @@ def _run_tool(name: str, args: dict, user_text: str = "") -> str:
     return "알 수 없는 도구입니다."
 
 
+def _data_user_id_for_speaker(speaker_id: str, owner_id: str | None = "owner") -> str:
+    """Keep speaker authentication IDs separate from the primary app account."""
+    primary = os.getenv("ARIA_PRIMARY_USER_ID", "default").strip() or "default"
+    return primary if speaker_id in {"default", owner_id} else speaker_id
+
+
+def _assistant_answer(user_text: str, history: list[dict], user_id: str,
+                      session_id: str | None) -> str:
+    """All registrations use the central service; a failure never changes routes."""
+    started = time.monotonic()
+    try:
+        if USE_REMOTE_SERVER:
+            payload = RemoteServerClient().assistant_respond(
+                user_text, user_id=user_id, history=history, session_id=session_id,
+            )
+        else:
+            from apps.server.assistant_service import respond_to_user_text
+            payload = respond_to_user_text(
+                user_text, user_id=user_id, history=history, session_id=session_id,
+            )
+    except Exception:
+        logger.exception("Assistant request failed")
+        return "서버 응답을 확인하지 못했어요. 저장 여부를 화면에서 확인한 뒤 다시 말씀해 주세요."
+
+    logger.info(
+        "Assistant response: handled=%s intent=%s reason=%s mutated=%s latency_ms=%s",
+        payload.get("handled"), payload.get("intent") or payload.get("parsed_intent"),
+        payload.get("reason"), payload.get("mutated"),
+        int((time.monotonic()-started)*1000),
+    )
+    if payload.get("handled") and str(payload.get("answer") or "").strip():
+        _handle_remote_client_action(payload.get("client_action"))
+        return str(payload["answer"]).strip()
+    if payload.get("reason") == "server_fast_error":
+        logger.error("Assistant processing failed: %s", payload.get("error"))
+        return "요청 처리 중 오류가 생겼어요. 저장 여부를 화면에서 확인해 주세요."
+    logger.warning(
+        "Assistant request not handled: text=%r reason=%s parsed_intent=%s confidence=%s",
+        user_text, payload.get("reason"), payload.get("parsed_intent"), payload.get("confidence"),
+    )
+    return "요청을 처리하지 못했어요. '내일 오후 3시에 병원 일정 등록해줘' 또는 '우유 사기 할 일 추가해줘'처럼 말씀해 주세요."
+
+
+def _wait_for_tts_playback(tts_thread, watch_for_barge_in) -> tuple[bool, np.ndarray | None]:
+    """Give ordinary TTS exclusive audio ownership until playback finishes."""
+    if not FULL_DUPLEX:
+        tts_thread.join()
+        return False, None
+    return watch_for_barge_in(tts_thread)
+
+
 def get_gpt_response(
     client: OpenAI | None,
     history: list[dict],
     user_text: str,
     session_id: str | None = None,
+    user_id: str = "default",
 ) -> tuple[str, list[dict]]:
-    """GPT-4o-mini로 응답 생성 (캘린더 연동, function calling, day planner)"""
-    trimmed_history = history[-(MAX_HISTORY_PAIRS * 2):] if len(history) > (MAX_HISTORY_PAIRS * 2) else history
+    """Use the same server-owned data and paid-AI policy as mobile and web."""
+    trimmed = history[-(MAX_HISTORY_PAIRS * 2):]
+    answer = _assistant_answer(user_text, trimmed, user_id, session_id)
+    return answer, trimmed + [
+        {"role": "user", "content": user_text},
+        {"role": "assistant", "content": answer},
+    ]
 
-    if USE_REMOTE_SERVER:
-        try:
-            remote_payload = RemoteServerClient().assistant_respond(
-                user_text,
-                user_id="default",
-                history=trimmed_history,
-                session_id=session_id,
-            )
-            if remote_payload.get("handled"):
-                remote_answer = str(remote_payload.get("answer") or "").strip()
-                if remote_answer:
-                    _handle_remote_client_action(remote_payload.get("client_action"))
-                    remote_answer = _enrich_response(remote_answer, user_text)
-                    new_history = trimmed_history + [
-                        {"role": "user", "content": user_text},
-                        {"role": "assistant", "content": remote_answer},
-                    ]
-                    logger.info(
-                        "Remote assistant response selected. user_text=%r intent=%r answer=%r",
-                        user_text,
-                        remote_payload.get("intent"),
-                        remote_answer,
-                    )
-                    return remote_answer, new_history
-        except Exception:
-            logger.debug("Remote assistant response unavailable", exc_info=True)
 
-    # 1) 하루 계획 인텐트면 전용 플로우 (GPT 1회 + 로컬 스케줄러)
-    if is_day_plan(user_text):
-        base_date = now_local()
-        if "모레" in user_text:
-            base_date = base_date + timedelta(days=2)
-        elif "내일" in user_text:
-            base_date = base_date + timedelta(days=1)
-        if client is None:
-            answer = "지금은 서버 응답이 없고 이 클라이언트에는 OpenAI API 키도 없어서 하루 계획까지는 바로 생성하지 못했어요. 서버 연결이나 클라이언트 API 키를 먼저 확인해 주세요."
-        else:
-            answer = plan_from_text(client, user_text, base_date=base_date)
-        new_history = trimmed_history + [
-            {"role": "user", "content": user_text},
-            {"role": "assistant", "content": answer},
-        ]
-        logger.info("Day plan handled via day_planner. user_text=%r answer=%r", user_text, answer)
-        return answer, new_history
-
-    # 2) 로컬 룰로 처리 가능한 경우
-    local_answer = _local_fast_response(user_text)
-    if local_answer is not None:
-        local_answer = _enrich_response(local_answer, user_text)
-        new_history = trimmed_history + [
-            {"role": "user", "content": user_text},
-            {"role": "assistant", "content": local_answer},
-        ]
-        logger.info("Local response selected. user_text=%r answer=%r", user_text, local_answer)
-        return local_answer, new_history
-
-    if client is None:
-        answer = "지금은 서버 응답이 닿지 않았고 이 클라이언트에는 OpenAI API 키가 없어서 일반 대화를 이어가기 어려워요. 서버 상태나 클라이언트 API 키를 확인해 주세요."
-        new_history = trimmed_history + [
-            {"role": "user", "content": user_text},
-            {"role": "assistant", "content": answer},
-        ]
-        logger.info("No OpenAI client available for fallback chat. user_text=%r", user_text)
-        return answer, new_history
-
-    profile_prompt = build_profile_prompt()
-    # 음성 모드: 컨디션/무드 컨텍스트 제외 (토큰 절약)
-    base_prompt = VOICE_SYSTEM_PROMPT + profile_prompt
-    system_content = base_prompt
-    if _needs_calendar_context(user_text):
-        calendar_ctx = _get_calendar_context()
-        system_content = f"{base_prompt}\n\n{calendar_ctx}"
-
-    messages = [{"role": "system", "content": system_content}]
-    max_items = MAX_HISTORY_PAIRS * 2
-    trimmed = history[-max_items:] if len(history) > max_items else history
-    messages.extend(trimmed)
-    messages.append({"role": "user", "content": user_text})
-
-    tools = _select_tools(user_text)
-    while True:
-        response = client.chat.completions.create(
-            model=GPT_MODEL,
-            messages=messages,
-            tools=tools if tools else None,
-            tool_choice="auto" if tools else None,
-            max_tokens=150,
-        )
-        usage = getattr(response, "usage", None)
-        if usage:
-            input_tokens = getattr(usage, "prompt_tokens", None) or getattr(usage, "input_tokens", None) or 0
-            output_tokens = getattr(usage, "completion_tokens", None) or getattr(usage, "output_tokens", None) or 0
-            logger.info(
-                "GPT call usage: input=%s output=%s total=%s",
-                input_tokens,
-                output_tokens,
-                getattr(usage, "total_tokens", None),
-            )
-            try:
-                from db.usage_log import log_gpt
-                log_gpt(session_id, int(input_tokens), int(output_tokens), user_text=user_text)
-            except Exception:
-                pass
-
-        msg = response.choices[0].message
-
-        if not msg.tool_calls:
-            answer = msg.content or ""
-            answer = _enrich_response(answer, user_text)
-            new_history = trimmed + [
-                {"role": "user", "content": user_text},
-                {"role": "assistant", "content": answer},
-            ]
-            logger.info("GPT response used. user_text=%r answer=%r", user_text, answer)
-            return answer, new_history
-
-        tool_names = [tc.function.name for tc in msg.tool_calls]
-        logger.info("GPT requested tools: %s", tool_names)
-
-        messages.append(msg)
-        for tc in msg.tool_calls:
-            name = tc.function.name
-            args = json.loads(tc.function.arguments)
-            result = _run_tool(name, args, user_text=user_text)
-            logger.info("Tool executed: %s args=%r result=%r", name, args, result)
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tc.id,
-                "content": result,
-            })
+def _conversation_control_turn(client, history: list[dict], text: str, user_id: str,
+                               session_id: str | None = None):
+    from aria_core.text.conversation import conversation_control
+    control = conversation_control(text)
+    if control is None:
+        return None
+    # Send dismissals to the central service too, so a previous confirmation
+    # cannot remain live after the voice client has returned to standby.
+    answer, updated = get_gpt_response(client, history, text, user_id=user_id, session_id=session_id)
+    return answer, updated, control != "standby"
 
 
 
@@ -1500,171 +1360,12 @@ def get_gpt_response_streaming(
     on_sentence=None,
     user_id: str = "default",
 ) -> tuple[str, list[dict]]:
-    """
-    GPT 응답을 스트리밍으로 받아 문장 단위로 on_sentence(sentence) 콜백 호출.
-    on_sentence가 False를 반환하면 즉시 중단.
-    remote/local/dayplan fast path는 on_sentence를 전체 답변으로 한 번 호출.
-    """
-    def _emit(text: str) -> bool:
-        if not on_sentence or not text.strip():
-            return True
-        result = on_sentence(text.strip())
-        return result is not False
-
-    trimmed_history = history[-(MAX_HISTORY_PAIRS * 2):]
-
-    if USE_REMOTE_SERVER:
-        try:
-            remote_payload = RemoteServerClient().assistant_respond(
-                user_text, user_id=user_id,
-                history=trimmed_history, session_id=session_id,
-            )
-            if remote_payload.get('handled'):
-                answer = str(remote_payload.get('answer') or '').strip()
-                if answer:
-                    _handle_remote_client_action(remote_payload.get('client_action'))
-                    answer = _enrich_response(answer, user_text)
-                    _emit(answer)
-                    new_history = trimmed_history + [
-                        {'role': 'user', 'content': user_text},
-                        {'role': 'assistant', 'content': answer},
-                    ]
-                    logger.info('Remote response (stream). user_text=%r', user_text)
-                    return answer, new_history
-        except Exception:
-            logger.debug('Remote assistant unavailable', exc_info=True)
-
-    if is_day_plan(user_text):
-        base_date = now_local()
-        if '모레' in user_text:
-            base_date += timedelta(days=2)
-        elif '내일' in user_text:
-            base_date += timedelta(days=1)
-        answer = (
-            plan_from_text(client, user_text, base_date=base_date) if client
-            else '서버 응답이 없고 API 키도 없어요.'
-        )
-        _emit(answer)
-        new_history = trimmed_history + [
-            {'role': 'user', 'content': user_text},
-            {'role': 'assistant', 'content': answer},
-        ]
-        return answer, new_history
-
-    local_answer = _local_fast_response(user_text)
-    if local_answer is not None:
-        local_answer = _enrich_response(local_answer, user_text)
-        _emit(local_answer)
-        new_history = trimmed_history + [
-            {'role': 'user', 'content': user_text},
-            {'role': 'assistant', 'content': local_answer},
-        ]
-        logger.info('Local response (stream). user_text=%r', user_text)
-        return local_answer, new_history
-
-    if client is None:
-        answer = '서버 응답이 닿지 않았고 API 키가 없어요.'
-        _emit(answer)
-        new_history = trimmed_history + [
-            {'role': 'user', 'content': user_text},
-            {'role': 'assistant', 'content': answer},
-        ]
-        return answer, new_history
-
-    profile_prompt = build_profile_prompt()
-    base_prompt = VOICE_SYSTEM_PROMPT + profile_prompt
-    system_content = base_prompt
-    if _needs_calendar_context(user_text):
-        system_content = f'{base_prompt}\n\n{_get_calendar_context()}'
-
-    messages = [{'role': 'system', 'content': system_content}]
-    messages.extend(trimmed_history)
-    messages.append({'role': 'user', 'content': user_text})
-
-    tools = _select_tools(user_text)
-    full_answer = ''
-
-    while True:
-        buf = _SentenceBuf()
-        tool_calls_acc: list[dict] = []
-        stopped_early = False
-
-        with client.chat.completions.create(
-            model=GPT_MODEL,
-            messages=messages,
-            tools=tools if tools else None,
-            tool_choice='auto' if tools else None,
-            max_tokens=150,
-            stream=True,
-        ) as stream:
-            for chunk in stream:
-                choice = chunk.choices[0] if chunk.choices else None
-                if not choice:
-                    continue
-                delta = choice.delta
-
-                if delta.content:
-                    for sentence in buf.feed(delta.content):
-                        full_answer += sentence + ' '
-                        if not _emit(sentence):
-                            stopped_early = True
-                            break
-                    if stopped_early:
-                        break
-
-                if delta.tool_calls:
-                    for tc_delta in delta.tool_calls:
-                        idx = tc_delta.index
-                        while len(tool_calls_acc) <= idx:
-                            tool_calls_acc.append(
-                                {'id': '', 'type': 'function',
-                                 'function': {'name': '', 'arguments': ''}}
-                            )
-                        if tc_delta.id:
-                            tool_calls_acc[idx]['id'] = tc_delta.id
-                        if tc_delta.function:
-                            if tc_delta.function.name:
-                                tool_calls_acc[idx]['function']['name'] += tc_delta.function.name
-                            if tc_delta.function.arguments:
-                                tool_calls_acc[idx]['function']['arguments'] += tc_delta.function.arguments
-
-        if not stopped_early:
-            for sentence in buf.flush():
-                full_answer += sentence + ' '
-                if not _emit(sentence):
-                    stopped_early = True
-                    break
-
-        if stopped_early or not tool_calls_acc:
-            break
-
-        tool_msg = {
-            'role': 'assistant', 'content': None,
-            'tool_calls': [
-                {'id': tc['id'], 'type': 'function',
-                 'function': {'name': tc['function']['name'],
-                              'arguments': tc['function']['arguments']}}
-                for tc in tool_calls_acc
-            ],
-        }
-        messages.append(tool_msg)
-        for tc in tool_calls_acc:
-            name = tc['function']['name']
-            try:
-                args = json.loads(tc['function']['arguments'])
-            except Exception:
-                args = {}
-            result = _run_tool(name, args, user_text=user_text)
-            logger.info('Tool (stream): %s args=%r result=%r', name, args, result)
-            messages.append({'role': 'tool', 'tool_call_id': tc['id'], 'content': result})
-
-    answer = full_answer.strip() or '(응답 없음)'
-    answer = _enrich_response(answer, user_text)
-    new_history = trimmed_history + [
-        {'role': 'user', 'content': user_text},
-        {'role': 'assistant', 'content': answer},
-    ]
-    logger.info('GPT streaming done. user_text=%r answer=%r', user_text, answer)
+    """Deliver the central answer to the interruptible speech callback."""
+    answer, new_history = get_gpt_response(
+        client, history, user_text, session_id=session_id, user_id=user_id,
+    )
+    if on_sentence and answer.strip():
+        on_sentence(answer)
     return answer, new_history
 
 
@@ -1698,8 +1399,6 @@ def _client_needs_openai_api() -> tuple[bool, list[str]]:
     if not ARIA_ALLOW_PAID_AI:
         return False, []
     reasons: list[str] = []
-    if not USE_REMOTE_SERVER:
-        reasons.append("로컬 GPT 응답")
     if not USE_LOCAL_STT:
         reasons.append("OpenAI STT")
     if TTS_ENABLED and not USE_LOCAL_TTS:
@@ -1724,9 +1423,10 @@ def _print_startup_banner(remote_server: RemoteServerClient | None) -> None:
         else:
             print(f"  Remote server: {ARIA_SERVER_URL} unavailable")
     else:
-        print("  Local mode: rules run on this desktop client")
+        print("  Local mode: central assistant service runs in this process")
 
     print(f"  Paid AI fallback: {'enabled' if ARIA_ALLOW_PAID_AI else 'disabled'}")
+    print(f"  Primary app user: {_data_user_id_for_speaker('default')}")
 
     needs_api, reasons = _client_needs_openai_api()
     if needs_api:
@@ -1758,6 +1458,12 @@ def main():
         pass
 
     _print_startup_banner(remote_server)
+
+    if USE_LOCAL_STT:
+        import local_stt
+        local_stt.set_model_size(LOCAL_STT_MODEL)
+        logger.info("Preparing local command speech recognition...")
+        local_stt.preload()
 
     # ── 선제적 알림 스레드 시작 ──────────────────────────────────────────
     if ENABLE_PROACTIVE_ALERTS:
@@ -1813,7 +1519,7 @@ def main():
             _wake_payload = payload if isinstance(payload, dict) else None
             _wake_event.set()
 
-        def _wake_speaker_gate(audio, sample_rate: int) -> bool:
+        def _wake_speaker_gate(audio, sample_rate: int) -> bool | dict:
             """웨이크 세그먼트가 등록된 목소리인지 검사. 프로필 없으면 통과."""
             if not _voice_profiles.has_profiles or _voice_access_mode == "off":
                 return True
@@ -1827,7 +1533,7 @@ def main():
                     min_window_ratio=0.34,
                 )
                 if match.accepted:
-                    return True
+                    return {"accepted": True, "user_id": match.user_id}
                 print(
                     "  🔒 웨이크 무시 — 대상 화자 불일치 "
                     f"(유사도 {match.similarity:.0%}, 구간 일치 {match.window_ratio:.0%})",
@@ -1839,6 +1545,7 @@ def main():
                 return False
 
         from config import WAKE_SPEAKER_GATE
+        prepare_wake_ack(WAKE_ACK_MODE, WAKE_ACK_TEXT, local_tts_voice=LOCAL_TTS_VOICE)
         _wake_listener = WakeWordListener(
             on_wake=_on_wake,
             verify_speaker=_wake_speaker_gate if WAKE_SPEAKER_GATE else None,
@@ -1850,7 +1557,7 @@ def main():
             if WAKE_SPEAKER_GATE and _voice_profiles.has_profiles and _voice_access_mode != "off"
             else ""
         )
-        print(f"  🎙  웨이크워드 활성: \"아리아\"/\"아리야\" 라고 부르면 시작해요{gate_label}")
+        print(f"  🎙  웨이크워드 준비 중: 모델과 마이크가 준비되면 안내합니다{gate_label}")
     except Exception as _we:
         print(f"  ⚠  웨이크워드 비활성 ({_we})")
         print("     설치: pip install faster-whisper")
@@ -1860,12 +1567,13 @@ def main():
 
     # ── 대화 기록 DB 로드 (오늘 세션 이어받기) ──────────────────────────────
     try:
-        history: list[dict] = load_history(max_pairs=MAX_HISTORY_PAIRS)
+        history: list[dict] = load_history(user_id=_data_user_id_for_speaker('default'), max_pairs=MAX_HISTORY_PAIRS)
         if history:
             turns = len(history) // 2
             print(f"  💬 오늘 대화 기록 {turns}턴 이어받음")
     except Exception:
         history = []
+    history_user_id = _data_user_id_for_speaker('default')
 
     # 연속 노이즈 카운터 — 첫 번째는 조용히 무시, 두 번째부터 짧은 안내
     _noise_count = 0
@@ -1884,6 +1592,7 @@ def main():
         except Exception:
             pass
 
+    @audio_device_session()
     def _watch_for_barge_in(tts_thread) -> tuple[bool, np.ndarray | None]:
         """
         TTS 재생 중 끼어들기 감시.
@@ -1976,7 +1685,9 @@ def main():
                 return None
             import local_tts
             from full_duplex import DuplexSpeaker
+            started = time.monotonic()
             synth = local_tts.synth_pcm(text)
+            logger.info("TTS synthesized: latency_ms=%s text_chars=%s", int((time.monotonic()-started)*1000), len(text))
             if synth is None:
                 return None
             pcm, sr = synth
@@ -1990,7 +1701,9 @@ def main():
             return None
 
     def _speak_tts_interruptible(text: str, session_id: str | None = None) -> bool:
-        restart_wake_listener = bool(_wake_listener and _wake_mode)
+        from aria_core.home_audio import home_audio_allowed
+        if not home_audio_allowed():return False
+        restart_wake_listener = bool(_wake_listener and _wake_listener.is_running)
         if restart_wake_listener:
             try:
                 _wake_listener.stop()
@@ -2016,7 +1729,7 @@ def main():
         )
         tts_thread.start()
 
-        interrupted, barge_audio = _watch_for_barge_in(tts_thread)
+        interrupted, barge_audio = _wait_for_tts_playback(tts_thread, _watch_for_barge_in)
         if interrupted:
             _last_barge_in_audio[0] = barge_audio
             _stop_tts_playback()
@@ -2047,26 +1760,30 @@ def main():
 
     def _handle_transcribed_text(transcribed: str, session_id: str | None = None) -> bool:
         """인식된 텍스트 처리. 반환값: 연속 대화를 이어갈지 여부."""
-        nonlocal history
+        nonlocal history, history_user_id
 
         if not transcribed or not transcribed.strip():
             print("   음성이 감지되지 않았습니다.")
             return False
 
         normalized_text = _normalize_domain_text(transcribed)
+        data_user_id = _data_user_id_for_speaker(_current_user_id[0], _voice_profiles.owner_user_id)
+        if history_user_id != data_user_id:
+            history = load_history(user_id=data_user_id, max_pairs=MAX_HISTORY_PAIRS)
+            history_user_id = data_user_id
         print(f"\n   📝 인식된 말: {normalized_text}")
         logger.info("STT recognized text: raw=%r normalized=%r", transcribed, normalized_text)
 
-        _CANCEL_PHRASES = {
-            "아니야", "아니", "아냐", "됐어", "됐다", "취소", "취소해", "취소해줘",
-            "그냥", "그냥 됐어", "대기", "대기모드", "대기 모드", "잠깐", "잠깐만",
-            "괜찮아", "괜찮아요", "아무것도 아니야", "아무것도아니야",
-        }
-        compact_text = re.sub(r"\s+", "", normalized_text.strip().rstrip(".!?"))
-        if compact_text in {re.sub(r"\s+", "", phrase) for phrase in _CANCEL_PHRASES}:
-            logger.info("Cancel phrase detected, returning to standby: %r", normalized_text)
-            print("   ↩ 대기 모드로 돌아갑니다.")
-            return False
+        controlled = _conversation_control_turn(client, history, normalized_text, data_user_id, session_id)
+        if controlled is not None:
+            answer, history, keep_listening = controlled
+            print(f"\n   🤖 AI 답변:\n   {answer}\n")
+            if TTS_ENABLED:
+                try:
+                    _speak_tts_interruptible(answer, session_id=session_id)
+                except Exception:
+                    error_logger.exception("TTS error (conversation control)")
+            return keep_listening
 
         # 프로필이 없어도 음성만으로 최초 주인 등록을 시작할 수 있다.
         if _OWNER_ENROLL_TRIGGER.search(normalized_text):
@@ -2137,7 +1854,7 @@ def main():
                     {'role': 'assistant', 'content': pc_msg},
                 ]
                 try:
-                    save_turn(normalized_text, pc_msg)
+                    save_turn(normalized_text, pc_msg, user_id=data_user_id)
                 except Exception:
                     pass
                 return True
@@ -2148,14 +1865,9 @@ def main():
             client, history, normalized_text,
             session_id=session_id,
             on_sentence=_on_sentence,
-            user_id=_current_user_id[0],
+            user_id=data_user_id,
         )
         print(f'\n   🤖 AI 답변:\n   {answer}\n')
-
-        try:
-            save_turn(normalized_text, answer)
-        except Exception:
-            pass
 
         if _interrupted[0]:
             print('   목소리를 끊으셨군요. 계속 듣고 있어요.')
@@ -2171,8 +1883,37 @@ def main():
         wake_payload: dict | None = None,
         lead_in_audio: np.ndarray | None = None,
     ):
+        # Give command recording exclusive ownership of the microphone.
+        # Always resume standby, including cancellations and exceptions.
+        if _wake_listener:
+            _wake_listener.stop()
+        try:
+            if wake_payload is not None:
+                if prefilled_text:
+                    play_wake_ack("beep", None, output_device=OUTPUT_DEVICE)
+                else:
+                    _acknowledge_wake()
+            return _process_command_impl(prefilled_text, wake_payload, lead_in_audio)
+        finally:
+            _wake_event.clear()
+            if _wake_listener:
+                try:
+                    _wake_listener.resume(cooldown=0.4)
+                    _wake_listener.start()
+                except Exception:
+                    logger.exception("Failed to resume wake listener after command")
+
+    def _process_command_impl(
+        prefilled_text: str | None = None,
+        wake_payload: dict | None = None,
+        lead_in_audio: np.ndarray | None = None,
+    ):
         """녹음 → 화자 인증 → Whisper → GPT → TTS 공통 처리"""
         nonlocal history
+        from aria_core.home_audio import home_audio_allowed
+        if not home_audio_allowed():
+            logger.info("Ignoring home wake command while away mode is active")
+            return
 
         # 웨이크워드 리스너가 같은 마이크를 쓰므로, 명령 녹음 중 일시 중단
         if _wake_listener:
@@ -2187,16 +1928,25 @@ def main():
         if prefilled_text and prefilled_text.strip():
             carry_over_text = prefilled_text.strip()
             carry_over_score = float((wake_payload or {}).get("match_score") or 0.0)
-            if _voice_profiles.has_profiles and _voice_access_mode != "off":
+            verified_speaker = (wake_payload or {}).get("speaker_user_id")
+            if _voice_profiles.has_profiles and _voice_access_mode != "off" and not verified_speaker:
                 logger.info(
                     "Wake carry-over ignored because speaker identification is active. text=%r",
                     carry_over_text,
                 )
             elif _should_use_wake_carry_over(carry_over_text, match_score=carry_over_score):
-                logger.info("Using wake carry-over command text: %r", carry_over_text)
-                _handle_transcribed_text(carry_over_text, session_id=session_id)
-                if _enrolling[0] is None:
-                    return
+                if verified_speaker:
+                    _current_user_id[0] = str(verified_speaker)
+                # A keyword match is not confidence in the rest of the sentence.
+                # Never execute the small wake model's command transcript directly.
+                refined_text = _refine_wake_command(client, wake_payload or {}, session_id)
+                if refined_text and _should_use_wake_carry_over(refined_text, match_score=carry_over_score):
+                    logger.info("Using refined wake command: %r (wake model: %r)", refined_text, carry_over_text)
+                    _handle_transcribed_text(refined_text, session_id=session_id)
+                    if _enrolling[0] is None:
+                        return
+                else:
+                    logger.info("Wake command could not be verified; requesting live capture")
             else:
                 logger.info(
                     "Wake carry-over rejected. Falling back to live capture. text=%r score=%.3f",
@@ -2222,6 +1972,9 @@ def main():
                     vad_aggressiveness=2,
                     lead_in_audio=lead_in_audio,
                 )
+                if audio_path is None:
+                    print("   ↩ 말소리를 확인하지 못해 대기 모드로 돌아갑니다.")
+                    break
             else:
                 # ── 연속 대화 창: 응답 직후엔 웨이크워드 없이 이어 말하기 ────
                 if _wake_listener:
@@ -2367,12 +2120,28 @@ def main():
     try:
         if _wake_mode:
             # ── 웨이크워드 모드 ─────────────────────────────────────────
-            print("\n  대기 중... \"아리아\" 라고 부르거나 Enter를 눌러 시작")
+            print("\n  마이크 준비를 기다립니다. Enter로도 녹음을 시작할 수 있어요.")
             print("  (q + Enter: 종료  |  h + Enter: 대화 초기화)\n")
 
+            wake_state = "loading"
+            next_wake_retry = 0.0
             while True:
                 # 웨이크워드 또는 키 입력 대기 (0.2초 폴링)
                 _wake_event.wait(timeout=0.05)
+                if _wake_listener.is_ready and wake_state != "ready":
+                    wake_state = "ready"
+                    print('  ✅ 웨이크워드 준비 완료 — "아리아"라고 부르세요.', flush=True)
+                elif _wake_listener.error and wake_state != "failed":
+                    wake_state = "failed"
+                    next_wake_retry = time.monotonic() + 15
+                    print(f"  ❌ 웨이크워드 비활성: {_wake_listener.error}", flush=True)
+                    print("     Enter로 녹음을 시작하거나 마이크 설정을 확인해 주세요.", flush=True)
+                if _wake_listener.error and not _wake_listener.is_running and time.monotonic() >= next_wake_retry:
+                    next_wake_retry = time.monotonic() + 15
+                    try:
+                        _wake_listener.start()
+                    except Exception:
+                        logger.debug("Wake listener retry failed", exc_info=True)
 
                 # 키보드 입력 확인 (논블로킹)
                 kb_input = poll_console_command() or ""
@@ -2383,7 +2152,7 @@ def main():
                 if kb_input == "h":
                     history = []
                     try:
-                        clear_chat_history()
+                        clear_chat_history(user_id=history_user_id)
                     except Exception:
                         pass
                     print("   🧹 대화 기록 초기화\n")
@@ -2397,8 +2166,6 @@ def main():
                         wake_payload = _wake_payload
                         prefilled_text = ((_wake_payload or {}).get("command_text") or "").strip() or None
                         print("\n  [아리아 감지] 명령을 말씀하세요!")
-                        if not prefilled_text:
-                            _acknowledge_wake()
                     _wake_event.clear()
                     _wake_payload = None
                     try:
@@ -2418,7 +2185,7 @@ def main():
                 if user_input == "h":
                     history = []
                     try:
-                        clear_chat_history()
+                        clear_chat_history(user_id=history_user_id)
                     except Exception:
                         pass
                     print("   🧹 대화 기록 초기화")

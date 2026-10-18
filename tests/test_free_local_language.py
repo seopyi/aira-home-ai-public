@@ -230,6 +230,12 @@ class FreeLocalLanguageTests(unittest.TestCase):
             row = usage_service.get_usage_dashboard_data()["recent"][0]
             self.assertEqual(row["call_type"], "llm_local"); self.assertEqual(row["krw"], 0)
 
+    def test_failed_local_speech_never_uses_supplied_cloud_client(self):
+        import tts_client
+        with patch.object(tts_client, "USE_LOCAL_TTS", False), patch("local_tts.speak", return_value=False), patch("aria_core.home_audio.home_audio_allowed",return_value=True):
+            cloud = MagicMock()
+            with self.assertRaises(RuntimeError): tts_client.speak_tts(cloud, "테스트")
+            cloud.audio.speech.create.assert_not_called()
 
 
 if __name__ == "__main__":

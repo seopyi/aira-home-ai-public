@@ -86,6 +86,17 @@ class ConversationControlTests(unittest.TestCase):
         self.assertFalse(self.ask("오후 4시").get("mutated", False))
         self.assertEqual(len(list_events()), 1)
 
+    def test_voice_dismissal_is_sent_to_central_server_before_standby(self):
+        payload = {"handled": True, "intent": "conversation_standby", "answer": "알겠어요. 대기할게요.", "mutated": False}
+        with patch.object(voice, "USE_REMOTE_SERVER", True), patch.object(voice, "RemoteServerClient") as server:
+            server.return_value.assistant_respond.return_value = payload
+            answer, history, keep_listening = voice._conversation_control_turn(
+                None, [], "응? 안 불렀어", "guest", "voice-session")
+        self.assertEqual(answer, payload["answer"])
+        self.assertFalse(keep_listening)
+        self.assertEqual(history[-1]["content"], answer)
+        server.return_value.assistant_respond.assert_called_once_with(
+            "응? 안 불렀어", user_id="guest", history=[], session_id="voice-session")
 
 
 if __name__ == "__main__":

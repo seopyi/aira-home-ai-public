@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import sys
+import logging
 from dataclasses import dataclass
+from functools import lru_cache
+
+
+logger = logging.getLogger("assistant.desktop_platform")
 
 
 @dataclass(frozen=True)
@@ -46,7 +51,9 @@ def _terminal_bell() -> None:
     print("\a", end="", flush=True)
 
 
-def play_beep() -> None:
+def play_beep(*, output_device=None) -> None:
+    from aria_core.home_audio import home_audio_allowed
+    if not home_audio_allowed():return
     profile = get_desktop_platform_profile()
     if profile.os_id == "windows":
         try:
@@ -56,7 +63,36 @@ def play_beep() -> None:
             return
         except Exception:
             pass
+    try:
+        import numpy as np
+        import local_tts
+
+        rate = 16000
+        duration = 0.16
+        samples = np.arange(int(rate * duration), dtype=np.float32) / rate
+        tone = (0.18 * np.sin(2 * np.pi * 880 * samples)).astype(np.float32)
+        fade = int(rate * 0.01)
+        tone[:fade] *= np.linspace(0, 1, fade)
+        tone[-fade:] *= np.linspace(1, 0, fade)
+        if local_tts._play_pcm(tone, rate, output_device):
+            return
+    except Exception:
+        logger.warning("Wake confirmation tone failed", exc_info=True)
     _terminal_bell()
+
+
+@lru_cache(maxsize=4)
+def _wake_ack_pcm(text: str, voice: str | None):
+    import local_tts
+
+    return local_tts.synth_pcm(text, voice=voice or local_tts.DEFAULT_VOICE, timeout=3.0)
+
+
+def prepare_wake_ack(mode: str | None, text: str | None, *, local_tts_voice: str | None = None) -> None:
+    """Prepare a short acknowledgement before opening the wake microphone."""
+    if (mode or "beep").strip().lower() == "tts":
+        if _wake_ack_pcm(text or "네", local_tts_voice) is None:
+            logger.warning("Wake confirmation speech unavailable; using speaker tone")
 
 
 def play_wake_ack(
@@ -66,33 +102,34 @@ def play_wake_ack(
     output_device=None,
     local_tts_voice: str | None = None,
 ) -> None:
+    from aria_core.home_audio import home_audio_allowed
+    if not home_audio_allowed():return
     normalized_mode = (mode or "beep").strip().lower()
     if normalized_mode == "none":
         return
 
     if normalized_mode == "beep":
-        play_beep()
+        play_beep(output_device=output_device)
         return
 
     if normalized_mode != "tts":
-        play_beep()
+        play_beep(output_device=output_device)
         return
 
     def _speak_ack() -> None:
         try:
             import local_tts
 
-            local_tts.speak(
-                text or "네",
-                voice=local_tts_voice,
-                output_device=output_device,
-            )
+            prepared = _wake_ack_pcm(text or "네", local_tts_voice)
+            success = prepared is not None and local_tts._play_pcm(*prepared, output_device)
+            if not success:
+                play_beep(output_device=output_device)
         except Exception:
-            play_beep()
+            play_beep(output_device=output_device)
 
-    import threading
-
-    threading.Thread(target=_speak_ack, daemon=True).start()
+    # Finish the acknowledgement before command recording starts, so the
+    # assistant does not transcribe its own reply as the user's command.
+    _speak_ack()
 
 
 def poll_console_command() -> str | None:
@@ -117,5 +154,8 @@ def poll_console_command() -> str | None:
     rlist, _, _ = select.select([sys.stdin], [], [], 0)
     if not rlist:
         return None
-    raw = sys.stdin.readline().strip().lower()
+    line = sys.stdin.readline()
+    if line == "":
+        return None
+    raw = line.strip().lower()
     return raw if raw else "enter"

@@ -124,7 +124,8 @@ def speak(text: str, client=None, use_tts: bool = True) -> None:
                     logger.warning("로컬 TTS 실패 → OpenAI 폴백: %s", e)
 
             # 2) OpenAI TTS 폴백
-            if client is None:
+            from aria_core.ai_policy import paid_ai_allowed
+            if client is None or not paid_ai_allowed():
                 return
             try:
                 import sounddevice as sd

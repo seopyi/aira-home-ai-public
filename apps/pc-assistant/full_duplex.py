@@ -27,7 +27,7 @@ import numpy as np
 import sounddevice as sd
 import webrtcvad
 
-from audio_input import resample_audio
+from audio_input import audio_device_session, resample_audio
 
 logger = logging.getLogger("full_duplex")
 
@@ -61,6 +61,7 @@ class DuplexSpeaker:
         self._input_device = input_device
         self._output_device = output_device
 
+    @audio_device_session()
     def play_and_listen(
         self,
         pcm: np.ndarray,
@@ -76,6 +77,8 @@ class DuplexSpeaker:
             captured   : 끼어든 발화 (16kHz float32) — 다음 녹음의 lead-in용
         """
         # 출력 PCM을 16k로 통일 (AEC near/far 같은 레이트 필요)
+        from aria_core.home_audio import home_audio_allowed
+        if not home_audio_allowed():return False,None
         far = np.asarray(pcm, dtype=np.float32)
         if far.ndim > 1:
             far = far.mean(axis=1)
@@ -108,6 +111,8 @@ class DuplexSpeaker:
                 device=(self._input_device, self._output_device),
             ) as stream:
                 for i in range(total_frames):
+                    if i % 20 == 0 and not home_audio_allowed():
+                        return False,None
                     out_frame = padded[i * frame_size : (i + 1) * frame_size]
                     stream.write(out_frame.reshape(-1, 1))
                     in_frame, _overflow = stream.read(frame_size)
@@ -167,6 +172,7 @@ class DuplexSpeaker:
         return False, None
 
 
+@audio_device_session()
 def is_supported() -> bool:
     """duplex 스트림 열 수 있는 환경인지 가볍게 확인."""
     try:

@@ -1,21 +1,58 @@
 from __future__ import annotations
 
 import unittest
+import threading
 from unittest.mock import patch
 
 import numpy as np
+import sounddevice as sd
 
 from tests.test_support import ensure_test_import_paths
 
 
 ensure_test_import_paths()
 
-from voice_assistant import _OWNER_ENROLL_TRIGGER  # noqa: E402
+from voice_assistant import _OWNER_ENROLL_TRIGGER, _assistant_answer, _wait_for_tts_playback  # noqa: E402
 from wake_word_listener import WakeWordListener  # noqa: E402
 from voice_profiles import VoiceProfileManager  # noqa: E402
 
 
 class VoiceFlowContractTests(unittest.TestCase):
+    def test_half_duplex_waits_for_playback_without_opening_a_monitor(self) -> None:
+        finished = threading.Event()
+        def play():
+            threading.Event().wait(0.02)
+            finished.set()
+        thread = threading.Thread(target=play)
+        with patch("voice_assistant.FULL_DUPLEX", False), patch("voice_assistant.sd.InputStream", side_effect=AssertionError("microphone opened during half-duplex playback")):
+            thread.start()
+            interrupted, audio = _wait_for_tts_playback(thread, lambda _thread: sd.InputStream())
+        self.assertTrue(finished.is_set())
+        self.assertFalse(interrupted)
+        self.assertIsNone(audio)
+
+    def test_unhandled_server_reason_is_in_client_log(self) -> None:
+        payload = {"handled": False, "reason": "no_server_fast_rule", "parsed_intent": "query", "confidence": 1.0}
+        with (
+            patch("voice_assistant.USE_REMOTE_SERVER", True),
+            patch("voice_assistant.RemoteServerClient") as server,
+            self.assertLogs("assistant", level="WARNING") as logs,
+        ):
+            server.return_value.assistant_respond.return_value = payload
+            _assistant_answer("일정이 뭔지 알려줄 수 있어", [], "default", None)
+        self.assertIn("no_server_fast_rule", " ".join(logs.output))
+        self.assertIn("parsed_intent=query", " ".join(logs.output))
+
+    def test_full_duplex_keeps_explicit_barge_in_monitor(self) -> None:
+        audio = np.ones(3200, dtype=np.float32)
+        thread = object()
+        with patch("voice_assistant.FULL_DUPLEX", True), patch("voice_assistant.sd.InputStream") as stream:
+            stream.return_value = (True, audio)
+            result = _wait_for_tts_playback(thread, lambda _thread: sd.InputStream())
+        self.assertTrue(result[0])
+        self.assertIs(result[1], audio)
+        stream.assert_called_once()
+
     def test_owner_enrollment_phrases_are_recognized(self) -> None:
         phrases = [
             "내 목소리 등록해줘",

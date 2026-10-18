@@ -175,6 +175,13 @@ class HomeModeGoalCheckinTests(unittest.TestCase):
         self.assertEqual(get_alarm(alarm["id"])["is_triggered"],0)
         self.assertIsNone(goals.get_goal(identity)["last_reminded_at"])
 
+    def test_away_suppresses_shared_tts_and_duplex(self):
+        import tts_client,full_duplex
+        home_mode.set_home_mode("default","away")
+        with patch("local_tts.speak") as local,patch.object(full_duplex.sd,"Stream") as stream:
+            tts_client.speak_tts(None,"말하면 안 돼요")
+            full_duplex.DuplexSpeaker().play_and_listen([],16000)
+            local.assert_not_called();stream.assert_not_called()
 
     def test_playback_guard_stops_speech_after_mobile_switch(self):
         stopped=threading.Event()

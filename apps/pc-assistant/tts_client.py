@@ -3,8 +3,10 @@ from __future__ import annotations
 import io
 import logging
 import re
+import time
 
 from openai import OpenAI
+from audio_input import audio_device_session
 
 from config import (
     LOCAL_TTS_VOICE,
@@ -33,21 +35,32 @@ def _strip_for_voice(text: str) -> str:
 def speak_tts(client: OpenAI | None, text: str, session_id: str | None = None) -> None:
     if not text:
         return
+    from aria_core.home_audio import home_audio_allowed
+    if not home_audio_allowed():
+        logger.info("Home speech suppressed by away mode")
+        return
     text = _strip_for_voice(text)
 
-    if USE_LOCAL_TTS:
+    from aria_core.ai_policy import paid_ai_allowed
+    if USE_LOCAL_TTS or not paid_ai_allowed():
         import local_tts
 
+        started = time.monotonic()
         success = local_tts.speak(text, voice=LOCAL_TTS_VOICE, output_device=OUTPUT_DEVICE)
+        elapsed_ms = int((time.monotonic()-started)*1000)
+        logger.info("TTS completed: success=%s total_ms=%s text_chars=%s", success, elapsed_ms, len(text))
         if success:
             try:
                 from db.usage_log import log_tts
 
-                log_tts(session_id, len(text), is_local=True)
+                log_tts(session_id, len(text), is_local=True, latency_ms=elapsed_ms)
             except Exception:
                 pass
             return
-        logger.warning("Local TTS failed; falling back to OpenAI TTS.")
+        logger.warning("Local TTS failed. Paid fallback is disabled.")
+
+    if not paid_ai_allowed():
+        raise RuntimeError("로컬 음성 출력에 실패했어요. 유료 API 호출은 차단되어 있어요.")
 
     if client is None:
         raise RuntimeError("OpenAI TTS client is not available.")
@@ -74,8 +87,9 @@ def speak_tts(client: OpenAI | None, text: str, session_id: str | None = None) -
     )
     audio_bytes = audio_resp.read()
     data, samplerate = sf.read(io.BytesIO(audio_bytes), dtype="float32")
-    sd.play(data, samplerate, device=OUTPUT_DEVICE)
-    sd.wait()
+    with audio_device_session():
+        sd.play(data, samplerate, device=OUTPUT_DEVICE)
+        sd.wait()
 
 
 def deliver_alert(text: str, client=None, fcm_title: str = "ARIA") -> None:

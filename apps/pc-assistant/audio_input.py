@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import logging
+import threading
 from typing import Iterable
 
 import numpy as np
@@ -8,6 +11,48 @@ import sounddevice as sd
 
 
 VAD_COMPATIBLE_SAMPLE_RATES = (16000, 32000, 48000, 8000)
+logger = logging.getLogger("assistant.audio_input")
+_device_lock = threading.RLock()
+_active_audio_sessions = 0
+
+
+@contextmanager
+def audio_device_session():
+    """Keep device indices/stream handles valid until recording or playback ends."""
+    global _active_audio_sessions
+    with _device_lock:
+        _active_audio_sessions += 1
+    try:
+        yield
+    finally:
+        with _device_lock:
+            _active_audio_sessions -= 1
+
+
+def refresh_audio_devices() -> bool:
+    """Re-enumerate hot-plugged devices only when this process owns no streams.
+
+    sounddevice has no public device-refresh API. Keep its PortAudio lifecycle
+    calls here: termination invalidates all device indices and stream handles.
+    Callers must resolve the configured device name again after this succeeds.
+    """
+    with _device_lock:
+        if _active_audio_sessions:
+            return False
+        if sd._initialized > 1:
+            logger.warning("Audio device refresh deferred: PortAudio has multiple initialization owners")
+            return False
+        try:
+            # Convenience play()/rec() retain a stopped stream until stop().
+            if sd._initialized:
+                sd.stop()
+                sd._terminate()
+            sd._initialize()
+            logger.info("Audio device list refreshed after microphone failure")
+            return True
+        except Exception:
+            logger.exception("Audio device list refresh failed")
+            return False
 
 
 @dataclass(frozen=True)

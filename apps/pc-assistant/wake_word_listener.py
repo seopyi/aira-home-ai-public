@@ -17,6 +17,7 @@ import time
 from collections import deque
 from difflib import SequenceMatcher
 from typing import Any, Callable, Optional
+from types import SimpleNamespace
 
 import numpy as np
 import sounddevice as sd
@@ -24,19 +25,23 @@ import webrtcvad
 
 from audio_input import (
     VAD_COMPATIBLE_SAMPLE_RATES,
+    audio_device_session,
     choose_input_stream_config,
+    refresh_audio_devices,
     resample_audio,
 )
+from audio_enhancement import is_impulsive_noise
 from config import (
     CHANNELS,
     INPUT_DEVICE,
     SAMPLE_RATE,
     WAKE_DEBUG_TRANSCRIPTS,
     WAKE_STT_BEAM_SIZE,
+    WAKE_STT_BACKEND,
     WAKE_STT_MODEL,
 )
 
-logger = logging.getLogger("wake_word")
+logger = logging.getLogger("assistant.wake_word")
 
 DEFAULT_KEYWORDS = [
     "아리아",
@@ -74,11 +79,9 @@ _MAX_CAPTURE_FRAMES = 180
 _OVERLAP_FRAMES = 32
 _RMS_THRESHOLD = 0.0024
 _LEAD_IN_FRAMES = 10
+_AUDIO_STALL_TIMEOUT = 5.0
 _MIN_SPEECH_SECONDS = 0.16
 _FUZZY_MATCH_THRESHOLD = 0.82
-# "아리야"가 정식 별칭이 된 뒤로는 wake-only 우회 경로를 엄격하게 —
-# 이 경로가 낮으면 아무 3~7자 소리(음악, TV, 혼잣말)에 오탐한다.
-_WAKE_ONLY_MATCH_THRESHOLD = 0.86
 _SHORT_COMMANDS = {
     "네",
     "응",
@@ -107,6 +110,19 @@ _COMMAND_HINT_RE = re.compile(
 )
 
 
+class _SharedLocalWakeModel:
+    """Reuse the command model already warmed on Apple Silicon, with CPU recovery."""
+
+    def transcribe(self, audio, **kwargs):
+        import local_stt
+
+        text = local_stt._transcribe_mlx(audio, kwargs.get("language", "ko"))
+        if text is not None:
+            return [SimpleNamespace(text=text)], None
+        logger.warning("Wake MLX transcription failed; using local CPU speech model")
+        return local_stt._get_model().transcribe(audio, **kwargs)
+
+
 class WakeWordListener:
     """Background wake-word detector."""
 
@@ -116,7 +132,7 @@ class WakeWordListener:
         keywords: list[str] | None = None,
         vad_aggressiveness: int = 2,
         cooldown: float = COOLDOWN_SECONDS,
-        verify_speaker: Callable[[np.ndarray, int], bool] | None = None,
+        verify_speaker: Callable[[np.ndarray, int], bool | dict[str, Any]] | None = None,
     ):
         self._on_wake = on_wake
         self._keywords = [self._normalize_text(k) for k in (keywords or DEFAULT_KEYWORDS)]
@@ -132,21 +148,51 @@ class WakeWordListener:
         self._model = None
         self._model_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
-        self._audio_queue: queue.Queue[bytes] = queue.Queue()
+        self._audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=250)
+        self._ready = threading.Event()
+        self.error: str | None = None
+        self._last_reported_error: str | None = None
+        self._needs_audio_refresh = False
+
+    @property
+    def is_ready(self) -> bool:
+        return self._ready.is_set() and self._running
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
 
     def start(self) -> None:
         if self._running:
             return
+        if self._thread and self._thread.is_alive():
+            raise RuntimeError("웨이크워드 스레드가 아직 종료 중이에요.")
+        if self._needs_audio_refresh and not refresh_audio_devices():
+            return
+        self._drain_audio_queue()
+        self._ready.clear()
+        self.error = None
         self._running = True
-        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread = threading.Thread(target=self._run_guarded, daemon=True)
         self._thread.start()
         logger.info("WakeWordListener start: keywords=%s", self._keywords)
 
     def stop(self) -> None:
         self._running = False
+        self._ready.clear()
         if self._thread:
-            self._thread.join(timeout=3.0)
+            self._thread.join(timeout=10.0)
         logger.info("WakeWordListener stop")
+
+    def _run_guarded(self) -> None:
+        try:
+            self._run()
+        except Exception as exc:
+            self.error = str(exc)
+            logger.exception("Wake listener failed")
+        finally:
+            self._running = False
+            self._ready.clear()
 
     def pause(self, duration: float) -> None:
         until = time.time() + max(0.0, duration)
@@ -199,11 +245,9 @@ class WakeWordListener:
                 command = normalized[len(norm_alias):].strip(" ,.!?") or None
                 return alias, command
 
-            idx = compact.find(alias_compact)
-            if idx == -1:
+            if not compact.startswith(alias_compact):
                 continue
-
-            tail = self._tail_after_compact_index(normalized, idx + len(alias_compact))
+            tail = self._tail_after_compact_index(normalized, len(alias_compact))
             if tail:
                 return alias, tail
 
@@ -237,9 +281,9 @@ class WakeWordListener:
         return (
             normalized.startswith(self._normalize_text(keyword))
             or compact_text.startswith(compact_keyword)
-            or compact_keyword in compact_text
         )
 
+    @audio_device_session()
     def _play_activation_sound(self) -> None:
         try:
             sr = 44100
@@ -257,7 +301,6 @@ class WakeWordListener:
             pass
 
     def _dispatch_wake(self, payload: dict[str, Any]) -> None:
-        self._play_activation_sound()
         try:
             self._on_wake(payload)
         except TypeError:
@@ -304,7 +347,9 @@ class WakeWordListener:
         if best_score >= _FUZZY_MATCH_THRESHOLD:
             if best_keyword and self._has_direct_keyword_hit(normalized, best_keyword):
                 return best_keyword, best_score
-            if self._looks_like_wake_only_phrase(normalized):
+            if self._looks_like_wake_only_phrase(normalized) and self._compact_text(normalized).startswith(
+                ("아리", "야아리", "헤이아리", "하이아리", "aria", "heyaria", "hiaria")
+            ):
                 return best_keyword, best_score
             logger.info(
                 "Wake fuzzy match rejected without direct alias hit: text=%r keyword=%r score=%.3f",
@@ -330,6 +375,12 @@ class WakeWordListener:
         with self._model_lock:
             if self._model is None:
                 try:
+                    if WAKE_STT_BACKEND in {"auto", "mlx"}:
+                        import local_stt
+                        if local_stt._use_mlx():
+                            self._model = _SharedLocalWakeModel()
+                            logger.info("Wake-word model ready: shared local MLX command model")
+                            return self._model
                     from faster_whisper import WhisperModel
 
                     logger.info("Loading faster-whisper %s for wake word...", WAKE_STT_MODEL)
@@ -359,7 +410,7 @@ class WakeWordListener:
 
         peak = float(np.max(np.abs(arr)))
         if peak > 1e-6:
-            arr = arr * min(3.0, 0.9 / peak)
+            arr = arr * min(8.0, 0.9 / peak)
 
         return np.clip(arr, -1.0, 1.0)
 
@@ -410,10 +461,14 @@ class WakeWordListener:
             return False
         return True
 
+    @audio_device_session()
     def _run(self) -> None:
         model = self._get_model()
         if model is None:
+            self.error = "웨이크워드 모델을 불러오지 못했어요. 인터넷 연결과 faster-whisper 설치를 확인해 주세요."
             logger.error("WakeWordListener stopped because model did not load")
+            return
+        if not self._running:
             return
 
         try:
@@ -423,8 +478,12 @@ class WakeWordListener:
                 channels=CHANNELS,
                 candidate_samplerates=VAD_COMPATIBLE_SAMPLE_RATES,
             )
-        except Exception:
-            logger.exception("WakeWordListener stopped because input stream config did not resolve")
+        except Exception as exc:
+            self._needs_audio_refresh = True
+            self.error = f"마이크 설정 실패: {exc}"
+            if self.error != self._last_reported_error:
+                logger.warning(self.error)
+                self._last_reported_error = self.error
             return
 
         actual_sample_rate = int(stream_config.samplerate)
@@ -438,12 +497,26 @@ class WakeWordListener:
         consecutive_silence = 0
         in_speech = False
         noise_floor = _RMS_THRESHOLD
+        last_audio_at = time.monotonic()
 
         def audio_callback(indata, frames, time_info, status):
+            nonlocal last_audio_at
             if not self._running:
                 return
-            pcm16 = (indata * 32767).astype(np.int16).tobytes()
-            self._audio_queue.put(pcm16)
+            last_audio_at = time.monotonic()
+            mono = np.asarray(indata, dtype=np.float32)
+            if mono.ndim > 1:
+                mono = mono.mean(axis=1)
+            pcm16 = (np.clip(mono, -1, 1) * 32767).astype(np.int16).tobytes()
+            if self._audio_queue.full():
+                try:
+                    self._audio_queue.get_nowait()
+                except queue.Empty:
+                    pass
+            try:
+                self._audio_queue.put_nowait(pcm16)
+            except queue.Full:
+                pass
 
         try:
             with sd.InputStream(
@@ -453,7 +526,10 @@ class WakeWordListener:
                 device=stream_config.device,
                 blocksize=frame_size,
                 callback=audio_callback,
-            ):
+            ) as stream:
+                self._ready.set()
+                self._needs_audio_refresh = False
+                self._last_reported_error = None
                 logger.info(
                     "Wake-word microphone stream started. device=%s samplerate=%s channels=%s",
                     stream_config.device_name,
@@ -461,6 +537,10 @@ class WakeWordListener:
                     stream_config.channels,
                 )
                 while self._running:
+                    if not stream.active:
+                        raise RuntimeError("마이크 연결이 끊겨 입력 스트림이 멈췄어요.")
+                    if time.monotonic() - last_audio_at >= _AUDIO_STALL_TIMEOUT:
+                        raise RuntimeError("마이크 입력이 5초 동안 도착하지 않았어요. 장치를 다시 연결합니다.")
                     try:
                         pcm16 = self._audio_queue.get(timeout=0.1)
                     except queue.Empty:
@@ -486,8 +566,10 @@ class WakeWordListener:
                     speech_gate = max(_RMS_THRESHOLD, noise_floor * 1.35)
                     keepalive_gate = max(_RMS_THRESHOLD * 0.7, noise_floor * 1.1)
                     vad_speech = vad.is_speech(pcm16, actual_sample_rate)
-                    is_speech = (vad_speech and frame_rms >= speech_gate) or (
-                        in_speech and frame_rms >= keepalive_gate
+                    is_speech = (
+                        vad_speech
+                        and frame_rms >= (keepalive_gate if in_speech else speech_gate)
+                        and not is_impulsive_noise(frame)
                     )
 
                     if is_speech:
@@ -516,7 +598,9 @@ class WakeWordListener:
                         in_speech = False
                         consecutive_speech = 0
                         consecutive_silence = 0
-        except Exception:
+        except Exception as exc:
+            self._needs_audio_refresh = True
+            self.error = f"마이크 스트림 실패: {exc}"
             logger.exception("Wake-word microphone stream error")
 
     def _process_speech(self, model, frames: list[bytes], *, sample_rate: int) -> None:
@@ -534,11 +618,13 @@ class WakeWordListener:
             audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32767.0
             if sample_rate != SAMPLE_RATE:
                 audio = resample_audio(audio, sample_rate, SAMPLE_RATE)
+            raw_audio = audio.copy()
             audio = self._prepare_audio(audio)
             if not self._looks_like_speech(audio, SAMPLE_RATE):
                 logger.debug("Wake segment rejected as non-speech")
                 return
 
+            transcription_started = time.monotonic()
             segments, _ = model.transcribe(
                 audio,
                 language="ko",
@@ -557,36 +643,33 @@ class WakeWordListener:
             logger.debug("Wake-word candidate: %r", normalized)
 
             matched_kw, match_score = self._match_keyword(normalized)
+            logger.info(
+                "Wake segment: matched=%s score=%.3f duration=%.2f raw_rms=%.4f stt_ms=%s",
+                bool(matched_kw), match_score, raw_audio.size / SAMPLE_RATE,
+                float(np.sqrt(np.mean(raw_audio ** 2))),
+                int((time.monotonic() - transcription_started) * 1000),
+            )
             alias, command_text = self._extract_command_after_keyword(normalized)
-            if matched_kw is None:
-                matched_kw = alias
-
-            if matched_kw is None and self._looks_like_wake_only_phrase(normalized):
-                best_alias = None
-                best_alias_score = 0.0
-                for alias_candidate in WAKE_ALIASES:
-                    alias_score = self._keyword_score(normalized, alias_candidate)
-                    if alias_score > best_alias_score:
-                        best_alias = alias_candidate
-                        best_alias_score = alias_score
-                if best_alias_score >= _WAKE_ONLY_MATCH_THRESHOLD:
-                    matched_kw = self._normalize_text(best_alias)
-                    match_score = best_alias_score
-
             if matched_kw is None:
                 return
 
             # ── 화자 게이트: 키워드가 맞아도 등록된 목소리가 아니면 무시 ──────
+            speaker_user_id = None
             if self._verify_speaker is not None:
                 try:
-                    if not self._verify_speaker(audio, SAMPLE_RATE):
+                    speaker_result = self._verify_speaker(audio, SAMPLE_RATE)
+                    accepted = speaker_result.get("accepted", False) if isinstance(speaker_result, dict) else bool(speaker_result)
+                    if not accepted:
                         logger.info(
                             "Wake rejected by speaker gate: text=%r score=%.3f",
                             normalized, match_score,
                         )
                         return
+                    if isinstance(speaker_result, dict):
+                        speaker_user_id = speaker_result.get("user_id")
                 except Exception:
-                    logger.debug("Speaker gate error; allowing wake", exc_info=True)
+                    logger.exception("Speaker gate error; rejecting wake")
+                    return
 
             carry_over_text = command_text if self._looks_like_command_text(command_text, match_score) else None
             if command_text and not carry_over_text:
@@ -602,9 +685,14 @@ class WakeWordListener:
                 "matched_keyword": matched_kw,
                 "command_text": carry_over_text,
                 "match_score": round(match_score, 3),
+                "speaker_user_id": speaker_user_id,
             }
+            if carry_over_text:
+                # The small wake model only detects the call. The command model
+                # gets the original clip, with cleanup applied exactly once.
+                payload["command_audio"] = raw_audio
             print(f"  [wake heard] {normalized!r}", flush=True)
-            logger.info("Wake word detected: %s | payload=%r", matched_kw, payload)
+            logger.info("Wake word detected: %s | text=%r command=%r score=%.3f speaker=%s", matched_kw, normalized, carry_over_text, match_score, speaker_user_id)
             threading.Thread(
                 target=self._dispatch_wake,
                 args=(payload,),

@@ -1476,6 +1476,10 @@ def speak_tts(client: OpenAI, text: str) -> None:
 
 
 def main():
+    from aria_core.ai_policy import paid_ai_allowed
+    if not paid_ai_allowed():
+        print("이 레거시 클라우드 실행기는 무료 전용 정책으로 차단됐어요. run-local.sh를 사용해 주세요.")
+        return
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
         print("❌ OPENAI_API_KEY 환경변수를 설정해 주세요.")
@@ -1560,4 +1564,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

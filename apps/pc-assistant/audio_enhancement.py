@@ -40,6 +40,30 @@ def to_mono_float(audio_data: np.ndarray) -> np.ndarray:
     return np.clip(arr, -1.0, 1.0).astype(np.float32, copy=False)
 
 
+def is_impulsive_noise(audio_data: np.ndarray) -> bool:
+    """Conservatively reject sparse clicks in a short, unamplified VAD frame."""
+    arr = np.asarray(audio_data, dtype=np.float32)
+    if arr.size < 2:
+        return False
+    peak = float(np.max(np.abs(arr)))
+    if peak < 0.006:
+        return False
+    rms = float(np.sqrt(np.mean(arr ** 2)))
+    return peak / max(rms, 1e-6) >= 6.0 and float(np.mean(np.abs(arr) >= peak * 0.25)) <= 0.12
+
+
+def _suppress_clicks(arr: np.ndarray, sample_rate: int) -> np.ndarray:
+    cleaned = arr.copy()
+    frame_size = max(1, int(sample_rate * 0.02))
+    for start in range(0, arr.size, frame_size):
+        frame = arr[start : start + frame_size]
+        if is_impulsive_noise(frame):
+            rms = float(np.sqrt(np.mean(frame ** 2)))
+            mask = np.abs(frame) >= max(0.006, rms * 3.0)
+            cleaned[start : start + frame.size][mask] *= 0.25
+    return cleaned
+
+
 def audio_quality_stats(audio_data: np.ndarray, sample_rate: int) -> dict[str, float]:
     arr = to_mono_float(audio_data)
     if arr.size == 0:
@@ -135,6 +159,9 @@ def enhance_for_stt(audio_data: np.ndarray, sample_rate: int) -> np.ndarray:
     arr = to_mono_float(audio_data)
     if arr.size == 0:
         return arr
+
+    if _ENABLE_NOISE_SUPPRESSION:
+        arr = _suppress_clicks(arr, sample_rate)
 
     arr = arr - float(np.mean(arr))
 

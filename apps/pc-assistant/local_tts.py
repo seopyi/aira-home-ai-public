@@ -1,5 +1,8 @@
 """
-로컬 TTS - edge-tts 기반 (무료, Microsoft Azure 음성)
+로컬 TTS - macOS 기본 음성 또는 edge-tts (무료)
+
+macOS에서는 LOCAL_TTS_ENGINE=macos/auto일 때 say로 합성하고,
+선택된 스피커의 샘플레이트에 맞춰 재생한다.
 
 OpenAI TTS API 대신 사용 → TTS 비용 $0
 인터넷 연결 필요 (Microsoft 서버 사용, 단 API 키 불필요)
@@ -20,13 +23,78 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 
-logger = logging.getLogger("local_tts")
+from config import LOCAL_TTS_ENGINE, MACOS_TTS_RATE, MACOS_TTS_VOICE
+from audio_input import audio_device_session, refresh_audio_devices
+
+logger = logging.getLogger("assistant.local_tts")
 
 DEFAULT_VOICE = "ko-KR-SunHiNeural"
 _PLAYBACK_ACTIVE = threading.Event()
+
+
+def _uses_macos_tts() -> bool:
+    return LOCAL_TTS_ENGINE == "macos" or (
+        LOCAL_TTS_ENGINE == "auto" and sys.platform == "darwin"
+    )
+
+
+def _synth_macos_pcm(text: str, *, timeout: float = 30):
+    import soundfile as sf
+
+    with tempfile.TemporaryDirectory(prefix="aria-tts-") as temp_dir:
+        path = os.path.join(temp_dir, "speech.aiff")
+        subprocess.run(
+            ["/usr/bin/say", "-v", MACOS_TTS_VOICE, "-r", str(MACOS_TTS_RATE), "-o", path],
+            input=text,
+            text=True,
+            check=True,
+            timeout=timeout,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        pcm, samplerate = sf.read(path, dtype="float32")
+        return pcm, int(samplerate)
+
+
+def _play_pcm(pcm, samplerate: int, output_device=None) -> bool:
+    if _play_pcm_once(pcm, samplerate, output_device):
+        return True
+    # Close the failed playback session before refreshing PortAudio. In a
+    # server TTS process there may be no wake listener to trigger recovery.
+    if refresh_audio_devices():
+        return _play_pcm_once(pcm, samplerate, output_device)
+    return False
+
+
+@audio_device_session()
+def _play_pcm_once(pcm, samplerate: int, output_device=None) -> bool:
+    import sounddevice as sd
+    from audio_input import resample_audio
+
+    try:
+        from aria_core.home_audio import guard_playback, home_audio_allowed
+        if not home_audio_allowed():
+            return True
+        info = sd.query_devices(output_device, "output")
+        output_rate = int(info["default_samplerate"])
+        sd.check_output_settings(device=output_device, samplerate=output_rate, channels=1)
+        audio = resample_audio(pcm, samplerate, output_rate)
+        _PLAYBACK_ACTIVE.set()
+        with guard_playback(stop) as allowed:
+            if not allowed:return True
+            sd.play(audio, output_rate, device=output_device, blocking=True)
+        logger.info("TTS playback complete: device=%s samplerate=%s", info["name"], output_rate)
+        return True
+    except Exception:
+        logger.exception("TTS 스피커 재생 실패")
+        return False
+    finally:
+        _PLAYBACK_ACTIVE.clear()
 
 
 async def _edge_tts_bytes(text: str, voice: str) -> bytes:
@@ -46,13 +114,25 @@ def speak(
     output_device=None,
 ) -> bool:
     """
-    edge-tts로 텍스트를 합성 후 sounddevice로 재생.
-
-    실패 시 pyttsx3로 폴백.
-    모두 실패하면 False 반환 → 호출자가 OpenAI TTS 폴백 처리 가능.
+    선택한 로컬 엔진으로 합성하고 지정 스피커로 재생한다.
+    macos/auto(macOS)는 오프라인 say, 그 외 기본 경로는 edge-tts다.
+    합성이나 재생이 실패하면 False를 반환한다.
     """
     if not text or not text.strip():
         return True
+    from aria_core.home_audio import home_audio_allowed
+    if not home_audio_allowed():return True
+
+    if _uses_macos_tts():
+        try:
+            pcm, samplerate = _synth_macos_pcm(text)
+            return _play_pcm(pcm, samplerate, output_device)
+        except Exception:
+            logger.exception("macOS 음성 합성 실패")
+            return False
+
+    if LOCAL_TTS_ENGINE == "pyttsx3":
+        return _speak_pyttsx3(text)
 
     # ── edge-tts 시도 ─────────────────────────────────────────────────────
     try:
@@ -80,17 +160,19 @@ def speak(
         return _speak_pyttsx3(text)
 
 
-def synth_pcm(text: str, voice: str = DEFAULT_VOICE):
+def synth_pcm(text: str, voice: str = DEFAULT_VOICE, *, timeout: float = 30):
     """
-    edge-tts 합성 결과를 재생하지 않고 (float32 numpy, samplerate)로 반환.
+    로컬 엔진 합성 결과를 재생하지 않고 (float32 numpy, samplerate)로 반환.
     풀듀플렉스 경로에서 AEC 참조 신호로 쓰기 위함. 실패 시 None.
     """
     if not text or not text.strip():
         return None
     try:
+        if _uses_macos_tts():
+            return _synth_macos_pcm(text, timeout=timeout)
         loop = asyncio.new_event_loop()
         try:
-            mp3_bytes = loop.run_until_complete(_edge_tts_bytes(text, voice))
+            mp3_bytes = loop.run_until_complete(asyncio.wait_for(_edge_tts_bytes(text, voice), timeout=timeout))
         finally:
             loop.close()
         if not mp3_bytes:
@@ -130,7 +212,6 @@ def stop() -> None:
 
 def _play_mp3_bytes(mp3_bytes: bytes, output_device=None) -> bool:
     """MP3 바이트를 sounddevice로 재생."""
-    import sounddevice as sd
     import soundfile as sf
 
     tmp_path: str | None = None
@@ -140,15 +221,11 @@ def _play_mp3_bytes(mp3_bytes: bytes, output_device=None) -> bool:
             tmp.write(mp3_bytes)
 
         data, samplerate = sf.read(tmp_path, dtype="float32")
-        _PLAYBACK_ACTIVE.set()
-        sd.play(data, samplerate, device=output_device)
-        sd.wait()
-        _PLAYBACK_ACTIVE.clear()
-        return True
+        return _play_pcm(data, int(samplerate), output_device)
 
     except Exception:
         _PLAYBACK_ACTIVE.clear()
-        logger.exception("MP3 재생 실패 → pyttsx3 폴백")
+        logger.exception("MP3 디코딩 실패")
         return False
 
     finally:

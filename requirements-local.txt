@@ -1,0 +1,15 @@
+# Server + microphone, local Korean STT and speaker verification.
+-r apps/server/requirements.txt
+# Resemblyzer's webrtcvad dependency still imports pkg_resources.
+setuptools<81
+python-multipart>=0.0.9
+sounddevice>=0.4.6
+soundfile>=0.12.1
+webrtcvad-wheels>=2.0.14
+faster-whisper>=1.1.0,<2.0.0
+# Apple Silicon command recognition uses the existing local MLX backend.
+mlx-whisper==0.4.3; sys_platform == "darwin" and platform_machine == "arm64"
+resemblyzer>=0.1.4,<0.2.0
+# Match the optional bundled intent classifier pickle.
+scikit-learn==1.8.0
+edge-tts>=6.1.0
