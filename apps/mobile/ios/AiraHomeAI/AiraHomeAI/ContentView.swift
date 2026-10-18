@@ -2,39 +2,30 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var ariaVm = AriaViewModel()
+    @ObservedObject private var settings = AppSettings.shared
     @State private var selectedTab = 0
     @State private var showCapture = false
     @State private var showBriefing = false
+    @State private var showSettings = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            Group {
-                switch selectedTab {
-                case 0:
+            ZStack {
+                RetainedTabPanel(isActive: selectedTab == 0) {
                     HomeView(
-                        vm: ariaVm,
-                        onOpenSchedule: { selectedTab = 1 },
-                        onOpenInsight: { selectedTab = 3 },
-                        onCapture: { showCapture = true }
-                    )
-                case 1:
-                    ScheduleView(ariaVm: ariaVm)
-                case 2:
-                    DayView()
-                case 3:
-                    InsightView()
-                case 4:
-                    GoalsView()
-                default:
-                    HomeView(
-                        vm: ariaVm,
+                        vm: ariaVm, isActive: selectedTab == 0,
                         onOpenSchedule: { selectedTab = 1 },
                         onOpenInsight: { selectedTab = 3 },
                         onCapture: { showCapture = true }
                     )
                 }
+                RetainedTabPanel(isActive: selectedTab == 1) { ScheduleView(ariaVm: ariaVm, isActive: selectedTab == 1) }
+                RetainedTabPanel(isActive: selectedTab == 2) { DayView(isActive: selectedTab == 2) }
+                RetainedTabPanel(isActive: selectedTab == 3) { InsightView(isActive: selectedTab == 3) }
+                RetainedTabPanel(isActive: selectedTab == 4) { GoalsView(isActive: selectedTab == 4) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .id(settings.connectionScope)
 
             AriaTabBar(selected: $selectedTab)
         }
@@ -45,6 +36,7 @@ struct ContentView: View {
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showBriefing) { BriefingView() }
+        .sheet(isPresented: $showSettings) { SettingsView() }
         .onReceive(NotificationCenter.default.publisher(for: .ariaOpenDestination)) { notification in
             guard let action = notification.object as? String else { return }
             switch action {
@@ -52,10 +44,30 @@ struct ContentView: View {
             case "open_schedule": selectedTab = 1
             case "open_today": selectedTab = 2
             case "open_insight": selectedTab = 3
-            case "open_memory", "open_settings": selectedTab = 4
+            case "open_memory", "open_settings": showSettings = true
             default: selectedTab = 0
             }
         }
+    }
+}
+
+// Keep opened screens alive without UIKit's five-tab limit and More navigation.
+private struct RetainedTabPanel<Content: View>: View {
+    let isActive: Bool
+    @ViewBuilder let content: () -> Content
+    @State private var hasOpened = false
+
+    var body: some View {
+        ZStack {
+            if isActive || hasOpened {
+                content()
+                    .opacity(isActive ? 1 : 0)
+                    .allowsHitTesting(isActive)
+                    .accessibilityHidden(!isActive)
+            }
+        }
+        .onAppear { if isActive { hasOpened = true } }
+        .onChange(of: isActive) { _, active in if active { hasOpened = true } }
     }
 }
 
@@ -67,7 +79,7 @@ private struct AriaTabBar: View {
         ("square.grid.3x3", "캘린더", 1),
         ("waveform.path.ecg", "타임라인", 2),
         ("chart.xyaxis.line", "인사이트", 3),
-        ("scope", "목표", 4)
+        ("scope", "목표", 4),
     ]
 
     var body: some View {

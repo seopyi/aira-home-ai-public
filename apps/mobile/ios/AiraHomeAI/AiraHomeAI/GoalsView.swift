@@ -12,6 +12,9 @@ struct GoalItem: Identifiable, Equatable {
     let reminderEnabled: Bool
     let reminderIntervalDays: Int
     let preferredTime: String
+    let reminderDeliveryMode: String
+    let nextReminderAt: String?
+    let pendingCheckinAt: String?
 
     var isPaused: Bool { status == "paused" }
     var isCompleted: Bool { status == "completed" }
@@ -50,6 +53,9 @@ struct GoalItem: Identifiable, Equatable {
         reminderEnabled = Self.intValue(row["reminder_enabled"]) == 1
         reminderIntervalDays = max(1, Self.intValue(row["reminder_interval_days"], fallback: 3))
         preferredTime = row["preferred_time"] as? String ?? "19:00"
+        reminderDeliveryMode = row["reminder_delivery_mode"] as? String ?? "notification"
+        nextReminderAt = row["next_reminder_at"] as? String
+        pendingCheckinAt = row["pending_checkin_at"] as? String
     }
 
     private static func intValue(_ value: Any?, fallback: Int = 0) -> Int {
@@ -72,18 +78,27 @@ final class GoalsViewModel: ObservableObject {
     var currentGoals: [GoalItem] { goals.filter { !$0.isCompleted } }
     var completedGoals: [GoalItem] { goals.filter(\.isCompleted) }
 
-    private var api: AriaAPI { AriaAPI(baseUrl: AppSettings.shared.serverUrl) }
+    private let api: AriaAPI
 
-    func load() {
-        loadState = .loading
+    init() { api = AriaAPI(baseUrl: AppSettings.shared.serverUrl) }
+    private var isLoading = false
+    private var revision = 0
+
+    func load(quiet: Bool = false) {
+        guard !isLoading, mutatingIds.isEmpty else { return }
+        isLoading = true
+        if !quiet { loadState = .loading }
+        let startingRevision = revision
         Task {
+            defer { isLoading = false }
             do {
                 let rows = try await api.listGoals()
+                guard startingRevision == revision else { return }
                 goals = rows.compactMap(GoalItem.init(row:))
                 loadState = .ready
-                mutationError = nil
+                if !quiet { mutationError = nil }
             } catch {
-                loadState = .error(error.localizedDescription)
+                if !quiet { loadState = .error(error.localizedDescription) }
             }
         }
     }
@@ -94,15 +109,18 @@ final class GoalsViewModel: ObservableObject {
         reminderEnabled: Bool,
         intervalDays: Int,
         preferredTime: String,
+        deliveryMode: String = "home_voice",
         onDone: @escaping (Bool) -> Void
     ) {
+        revision += 1
         var body: [String: Any] = [
             "title": title,
             "source": "ios",
-            "user_id": AppSettings.shared.userId,
+            "user_id": api.userId,
             "reminder_enabled": reminderEnabled,
             "reminder_interval_days": intervalDays,
             "preferred_time": preferredTime,
+            "reminder_delivery_mode": deliveryMode,
         ]
         if let targetAt { body["target_at"] = targetAt }
 
@@ -122,6 +140,36 @@ final class GoalsViewModel: ObservableObject {
         mutate(goal) {
             try await self.api.updateGoal(goal.id, body: ["progress_percent": progress])
         }
+    }
+
+    func saveReminder(_ goal: GoalItem, enabled: Bool, days: Int, time: String, mode: String) async -> Bool {
+        guard !mutatingIds.contains(goal.id) else { return false }
+        mutatingIds.insert(goal.id)
+        revision += 1
+        defer { mutatingIds.remove(goal.id) }
+        do {
+            let row = try await api.updateGoal(goal.id, body: ["reminder_enabled": enabled, "reminder_interval_days": days, "preferred_time": time, "reminder_delivery_mode": mode])
+            if let item = GoalItem(row: row), let index = goals.firstIndex(where: { $0.id == item.id }) { goals[index] = item }
+            mutationError = nil
+            return true
+        } catch { mutationError = error.localizedDescription; return false }
+    }
+
+    func recordCheckin(_ goal: GoalItem, note: String, rest: Bool) async -> Bool {
+        guard !mutatingIds.contains(goal.id) else { return false }
+        mutatingIds.insert(goal.id)
+        revision += 1
+        defer { mutatingIds.remove(goal.id) }
+        do {
+            let row = try await api.goalCheckin(goal.id, note: rest ? "오늘은 쉬었어요." : note, eventType: rest ? "rest" : "checkin")
+            if let item = GoalItem(row: row), let index = goals.firstIndex(where: { $0.id == item.id }) { goals[index] = item }
+            mutationError = nil
+            return true
+        } catch { mutationError = error.localizedDescription; return false }
+    }
+
+    func checkinHistory(_ goal: GoalItem) async throws -> [[String: Any]] {
+        try await api.goalCheckins(goal.id)
     }
 
     func toggleReminder(_ goal: GoalItem) {
@@ -151,6 +199,7 @@ final class GoalsViewModel: ObservableObject {
         guard !mutatingIds.contains(goal.id) else { return }
         mutatingIds.insert(goal.id)
         Task {
+            revision += 1
             defer { mutatingIds.remove(goal.id) }
             do {
                 _ = try await operation()
@@ -174,8 +223,11 @@ final class GoalsViewModel: ObservableObject {
 }
 
 struct GoalsView: View {
+    var isActive = true
     @StateObject private var vm = GoalsViewModel()
     @State private var showingCreate = false
+    @Environment(\.scenePhase) private var scenePhase
+    private let refreshTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
 
     var body: some View {
         ZStack {
@@ -208,6 +260,9 @@ struct GoalsView: View {
             .refreshable { vm.load() }
         }
         .onAppear { vm.load() }
+        .onChange(of: isActive) { _, active in if active { vm.load(quiet: true) } }
+        .onReceive(refreshTimer) { _ in if scenePhase == .active && isActive { vm.load(quiet: true) } }
+        .onChange(of: scenePhase) { _, phase in if phase == .active && isActive { vm.load(quiet: true) } }
         .sheet(isPresented: $showingCreate) {
             GoalCreateSheet(vm: vm, isPresented: $showingCreate)
                 .presentationDetents([.large])
@@ -324,6 +379,7 @@ private struct GoalCard: View {
     let isMutating: Bool
     @ObservedObject var vm: GoalsViewModel
     @State private var showArchive = false
+    @State private var showDetails = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
@@ -347,6 +403,7 @@ private struct GoalCard: View {
                         Text(description)
                             .font(.system(size: 12))
                             .foregroundColor(AriaTheme.textSecondary)
+                            .lineLimit(3)
                     }
                 }
                 Spacer()
@@ -394,7 +451,7 @@ private struct GoalCard: View {
                     icon: goal.reminderEnabled ? "bell.fill" : "bell.slash",
                     label: goal.reminderLabel,
                     active: goal.reminderEnabled && !goal.isPaused
-                ) { vm.toggleReminder(goal) }
+                ) { showDetails = true }
 
                 GoalActionPill(
                     icon: goal.isPaused ? "play.fill" : "pause.fill",
@@ -403,6 +460,12 @@ private struct GoalCard: View {
                 ) { vm.togglePause(goal) }
             }
             .disabled(isMutating)
+
+            Button(goal.pendingCheckinAt == nil ? "진행 기록 · 확인 설정" : "오늘 진행은 어땠나요? 기록하기") { showDetails = true }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(AriaTheme.mint)
+                .disabled(isMutating)
+                .accessibilityIdentifier("goal-details-\(goal.id)")
         }
         .padding(18)
         .background(
@@ -417,6 +480,7 @@ private struct GoalCard: View {
             Button("삭제", role: .destructive) { vm.archive(goal) }
             Button("취소", role: .cancel) {}
         }
+        .sheet(isPresented: $showDetails) { GoalDetailSheet(goal: goal, vm: vm) }
     }
 }
 
@@ -477,8 +541,9 @@ private struct GoalCreateSheet: View {
     @State private var targetDate = Date()
     @State private var reminderEnabled = false
     @State private var intervalDays = 3
-    @State private var reminderTime = Calendar.current.date(from: DateComponents(hour: 19)) ?? Date()
+    @State private var reminderTime = GoalReminderClock.date("19:00")
     @State private var isSaving = false
+    @State private var deliveryMode = "home_voice"
 
     var body: some View {
         NavigationStack {
@@ -509,7 +574,7 @@ private struct GoalCreateSheet: View {
                         }
 
                         settingCard {
-                            Toggle("ARIA가 가끔 상기하기", isOn: $reminderEnabled)
+                            Toggle("ARIA가 진행 상황 확인하기", isOn: $reminderEnabled)
                                 .tint(AriaTheme.mint)
                             Text("꺼두면 목표만 기록하고 먼저 알리지 않아요.")
                                 .font(.system(size: 11))
@@ -518,6 +583,8 @@ private struct GoalCreateSheet: View {
                                 Stepper("\(intervalDays)일 간격", value: $intervalDays, in: 1...30)
                                 DatePicker("알릴 시각", selection: $reminderTime, displayedComponents: .hourAndMinute)
                                     .tint(AriaTheme.mint)
+                                    .environment(\.timeZone, TimeZone(identifier: "Asia/Seoul")!)
+                                GoalDeliveryPicker(selection: $deliveryMode)
                             }
                         }
 
@@ -574,7 +641,8 @@ private struct GoalCreateSheet: View {
             targetAt: targetAt,
             reminderEnabled: reminderEnabled,
             intervalDays: intervalDays,
-            preferredTime: time
+            preferredTime: time,
+            deliveryMode: deliveryMode
         ) { succeeded in
             isSaving = false
             if succeeded { isPresented = false }
@@ -593,8 +661,6 @@ private struct GoalCreateSheet: View {
     }
 
     private static func timeString(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        GoalReminderClock.string(date)
     }
 }

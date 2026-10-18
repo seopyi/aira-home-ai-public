@@ -180,6 +180,16 @@ struct AriaAPI {
         try await request(method: "POST", path: "api/goals", body: body)
     }
 
+    func homeMode(userId: String? = nil) async throws -> HomeModeState {
+        let data = try await fetch("api/home-mode", params: ["user_id": userId ?? self.userId])
+        return try JSONDecoder().decode(HomeModeState.self, from: data)
+    }
+
+    func setHomeMode(_ mode: String, userId: String? = nil) async throws -> HomeModeState {
+        let row = try await request(method: "PATCH", path: "api/home-mode", params: ["user_id": userId ?? self.userId], body: ["mode": mode])
+        return try JSONDecoder().decode(HomeModeState.self, from: JSONSerialization.data(withJSONObject: row))
+    }
+
     func goalCheckin(_ goalId: String, note: String, eventType: String, userId: String? = nil) async throws -> [String: Any] {
         try await request(method: "POST", path: "api/goals/\(goalId)/checkins", body: ["user_id": userId ?? self.userId, "note": note, "event_type": eventType])
     }

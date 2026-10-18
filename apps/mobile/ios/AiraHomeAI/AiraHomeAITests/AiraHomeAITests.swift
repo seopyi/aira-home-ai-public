@@ -12,6 +12,27 @@ import Testing
 @MainActor
 struct AiraHomeAITests {
 
+    @Test func homeModeDecodesServerAuthority() throws {
+        let state = try JSONDecoder().decode(HomeModeState.self, from: Data(#"{"mode":"away","home_audio_enabled":false}"#.utf8))
+        #expect(state.mode == "away")
+        #expect(!state.homeAudioEnabled)
+    }
+
+    @Test func goalSettingsPreserveVoiceDeliveryAndPendingCheck() throws {
+        let row: [String: Any] = ["id":"goal-1", "title":"8주 집중", "reminder_enabled":1, "reminder_interval_days":7, "preferred_time":"20:30", "reminder_delivery_mode":"home_voice", "pending_checkin_at":"2026-10-04T20:30:00"]
+        let item = try #require(GoalItem(row: row))
+        #expect(item.reminderEnabled)
+        #expect(item.reminderIntervalDays == 7)
+        #expect(item.reminderDeliveryMode == "home_voice")
+        #expect(item.pendingCheckinAt != nil)
+    }
+
+    @Test func goalReminderClockUsesKoreanTime() throws {
+        #expect(GoalReminderClock.string(GoalReminderClock.date("20:30")) == "20:30")
+        let utc = try #require(ScheduleClock.parse("2026-10-04T11:30:00Z"))
+        #expect(GoalReminderClock.string(utc) == "20:30")
+    }
+
     @Test func serverURLNormalization() {
         #expect(AppSettings.normalize("192.168.0.10:8000") == "http://192.168.0.10:8000/")
         #expect(AppSettings.normalize("https://aria.example.com") == "https://aria.example.com/")

@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct InsightView: View {
+    var isActive = true
     @StateObject private var vm = InsightViewModel()
     @StateObject private var statusVm = PersonalStatusViewModel()
     @State private var showWeightEntry = false
@@ -62,6 +63,9 @@ struct InsightView: View {
         .onAppear {
             vm.refresh()
             statusVm.refresh()
+        }
+        .onChange(of: isActive) { _, active in
+            if active { vm.refresh(); statusVm.refresh() }
         }
     }
 }

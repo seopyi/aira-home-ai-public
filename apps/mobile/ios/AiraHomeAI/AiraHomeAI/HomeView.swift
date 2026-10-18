@@ -108,6 +108,10 @@ struct HomeView: View {
                     .padding(.horizontal, 20)
                     .padding(.top, 14)
 
+                    HomeModeCard(isActive: isActive)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 14)
+
                     HomeKeptSection(items: keptItems, onOpenSchedule: onOpenSchedule)
                         .padding(.horizontal, 22)
                         .padding(.top, 18)

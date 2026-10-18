@@ -2,9 +2,11 @@ import SwiftUI
 import Combine
 
 struct DayView: View {
+    var isActive = true
     @StateObject private var vm = DayViewModel()
     @State private var scrollProxy: ScrollViewProxy? = nil
-    private let refreshTimer = Timer.publish(every: 8, on: .main, in: .common).autoconnect()
+    @Environment(\.scenePhase) private var scenePhase
+    private let refreshTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     private var stops: [LineStop] {
         switch vm.dayState {
@@ -16,7 +18,7 @@ struct DayView: View {
     }
 
     private var nowY: CGFloat { DayDataTools.nowY(for: vm.selectedDate) }
-    private var isToday: Bool { Calendar.current.isDateInToday(vm.selectedDate) }
+    private var isToday: Bool { ScheduleClock.calendar.isDateInToday(vm.selectedDate) }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -70,12 +72,11 @@ struct DayView: View {
                 count: stops.count,
                 isToday: isToday,
                 onPrev: {
-                    let prev = Calendar.current.date(byAdding: .day, value: -1, to: vm.selectedDate) ?? vm.selectedDate
+                    let prev = ScheduleClock.calendar.date(byAdding: .day, value: -1, to: vm.selectedDate) ?? vm.selectedDate
                     vm.loadDay(prev)
                 },
                 onNext: {
-                    let next = Calendar.current.date(byAdding: .day, value: 1, to: vm.selectedDate) ?? vm.selectedDate
-                    guard next <= Date() else { return }
+                    let next = ScheduleClock.calendar.date(byAdding: .day, value: 1, to: vm.selectedDate) ?? vm.selectedDate
                     vm.loadDay(next)
                 },
                 onToday: {
@@ -89,8 +90,13 @@ struct DayView: View {
         .onAppear {
             vm.loadDay(vm.selectedDate)
         }
+        .onChange(of: isActive) { _, active in if active { vm.loadDay(vm.selectedDate) } }
         .onReceive(refreshTimer) { _ in
+            guard scenePhase == .active, isActive else { return }
             vm.loadDay(vm.selectedDate, showLoading: false)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active && isActive { vm.loadDay(vm.selectedDate) }
         }
     }
 
@@ -116,7 +122,7 @@ private struct DayHeader: View {
     let onToday: () -> Void
 
     private var isFuture: Bool {
-        Calendar.current.startOfDay(for: date) > Calendar.current.startOfDay(for: Date())
+        ScheduleClock.calendar.startOfDay(for: date) > ScheduleClock.calendar.startOfDay(for: Date())
     }
 
     var body: some View {
@@ -149,10 +155,9 @@ private struct DayHeader: View {
                     Button(action: onNext) {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(isFuture ? AriaTheme.hairline : AriaTheme.textSecondary)
+                            .foregroundColor(AriaTheme.textSecondary)
                             .frame(width: 32, height: 28)
                     }
-                    .disabled(isFuture)
                 }
                 .buttonStyle(.plain)
             }
@@ -357,7 +362,7 @@ private enum DayDataTools {
             )
         }
 
-        if Calendar.current.isDateInToday(selectedDate) {
+        if ScheduleClock.calendar.isDateInToday(selectedDate) {
             result += list(summary?["alarms"]).prefix(4).enumerated().map { index, alarm in
                 let time = shortTime(alarm["trigger_at"] as? String) ?? "알림"
                 return LineStop(
@@ -388,8 +393,8 @@ private enum DayDataTools {
     }
 
     static func nowY(for date: Date) -> CGFloat {
-        guard Calendar.current.isDateInToday(date) else { return 839 } // 18:00 기본값
-        let comps = Calendar.current.dateComponents([.hour, .minute], from: Date())
+        guard ScheduleClock.calendar.isDateInToday(date) else { return 839 } // 18:00 기본값
+        let comps = ScheduleClock.calendar.dateComponents([.hour, .minute], from: Date())
         return y(forMinutes: Double((comps.hour ?? 12) * 60 + (comps.minute ?? 0)))
     }
 
@@ -407,12 +412,12 @@ private enum DayDataTools {
     }
 
     static func dateTitle(_ date: Date) -> String {
-        let f = DateFormatter(); f.locale = Locale(identifier: "ko_KR"); f.dateFormat = "M월 d일"
+        let f = DateFormatter(); f.timeZone = ScheduleClock.timeZone; f.locale = Locale(identifier: "ko_KR"); f.dateFormat = "M월 d일"
         return f.string(from: date)
     }
 
     static func weekday(_ date: Date) -> String {
-        let f = DateFormatter(); f.locale = Locale(identifier: "ko_KR"); f.dateFormat = "E"
+        let f = DateFormatter(); f.timeZone = ScheduleClock.timeZone; f.locale = Locale(identifier: "ko_KR"); f.dateFormat = "E"
         return f.string(from: date)
     }
 
