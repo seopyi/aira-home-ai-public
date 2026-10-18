@@ -128,7 +128,20 @@ CREATE TABLE IF NOT EXISTS alarms (
     FOREIGN KEY (task_id) REFERENCES tasks(id)
 );
 
+CREATE TABLE IF NOT EXISTS assistant_dialogue (
+    user_id TEXT PRIMARY KEY,
+    state_json TEXT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
 
+CREATE TABLE IF NOT EXISTS assistant_requests (
+    user_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    result_json TEXT,
+    expires_at BIGINT NOT NULL,
+    PRIMARY KEY (user_id, request_id)
+);
 
 CREATE INDEX IF NOT EXISTS idx_alarms_trigger ON alarms(trigger_at, is_triggered);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_alarms_user_dedupe

@@ -59,6 +59,9 @@ def temporary_sqlite_database():
                 patch.object(connection, "_DATABASE_URL", ""),
             ):
                 init_db.init_db()
+                context_module = sys.modules.get("apps.server.dialogue_state")
+                if context_module:
+                    context_module.clear_memory()
                 yield Path(db_path)
         finally:
             user_memory._TABLE_READY = previous_table_ready

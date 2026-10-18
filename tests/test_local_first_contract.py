@@ -35,7 +35,7 @@ class LocalFirstContractTests(unittest.TestCase):
         self.assertFalse(is_local)
         openai.assert_not_called()
 
-    def test_explicit_paid_backend_override_is_opt_in_for_one_request(self) -> None:
+    def test_explicit_paid_backend_override_is_blocked(self) -> None:
         fake_client = object()
         with (
             patch.dict(
@@ -53,10 +53,10 @@ class LocalFirstContractTests(unittest.TestCase):
                 force_paid=True,
             )
 
-        self.assertIs(client, fake_client)
-        self.assertTrue(model)
+        self.assertIsNone(client)
+        self.assertEqual(model, "")
         self.assertFalse(is_local)
-        openai.assert_called_once_with(api_key="test-key")
+        openai.assert_not_called()
 
     def test_explicit_paid_phrase_routes_only_the_remaining_prompt(self) -> None:
         with temporary_sqlite_database(), patch.object(
@@ -70,11 +70,10 @@ class LocalFirstContractTests(unittest.TestCase):
             )
 
         self.assertTrue(result["handled"])
-        self.assertEqual(result["intent"], "explicit_paid_ai")
-        self.assertEqual(result["answer"], "온라인 답변")
-        self.assertEqual(chat.call_args.args[0], "아주 짧게 설명해줘")
-        self.assertTrue(chat.call_args.kwargs["allow_paid_override"])
-        self.assertTrue(chat.call_args.kwargs["force_paid"])
+        self.assertEqual(result["intent"], "paid_ai_blocked")
+        self.assertFalse(result["mutated"])
+        self.assertIn("무료 전용", result["answer"])
+        chat.assert_not_called()
 
     def test_daily_lifelog_commands_are_local_and_persisted(self) -> None:
         user_id = "local-first-user"

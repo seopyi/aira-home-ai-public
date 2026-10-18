@@ -1,0 +1,222 @@
+[
+  {
+    "text": "내일 아홉 시쯤 도서관 가야 돼. 기억해 둘래?",
+    "intent": "event_add",
+    "subject": "도서관"
+  },
+  {
+    "text": "모레 오후 두 시엔 치과에 가야 하니까 잊지 않게 해 줘",
+    "intent": "event_add",
+    "subject": "치과"
+  },
+  {
+    "text": "다음 주 월요일 오전 10시 친구 만날 건데 캘린더에 넣자",
+    "intent": "event_add",
+    "subject": "친구"
+  },
+  {
+    "text": "금요일 오후 6시에 회식이야. 일정에 남겨 놓으면 좋겠어",
+    "intent": "event_add",
+    "subject": "회식"
+  },
+  {
+    "text": "내일 병원 가는 거 잊어버릴까 봐 그러는데 챙겨 둬",
+    "intent": "event_add",
+    "subject": "병원"
+  },
+  {
+    "text": "토요일 오전 11시 미용실 예약해 놨어. 기록 좀 부탁해",
+    "intent": "event_add",
+    "subject": "미용실"
+  },
+  {
+    "text": "월요일 나 뭐 있지?",
+    "intent": "event_query",
+    "subject": ""
+  },
+  {
+    "text": "내일 시간 비어 있는지 좀 볼래?",
+    "intent": "event_query",
+    "subject": ""
+  },
+  {
+    "text": "이번 주에 잡힌 약속 좀 훑어 줘",
+    "intent": "event_query",
+    "subject": ""
+  },
+  {
+    "text": "모레 어디 가기로 했더라",
+    "intent": "event_query",
+    "subject": ""
+  },
+  {
+    "text": "금요일 스케줄 어떻게 돼",
+    "intent": "event_query",
+    "subject": ""
+  },
+  {
+    "text": "오늘 잡아 둔 거 한 번 읊어 봐",
+    "intent": "event_query",
+    "subject": ""
+  },
+  {
+    "text": "치과 가는 건 없던 걸로 해",
+    "intent": "event_delete",
+    "subject": "치과"
+  },
+  {
+    "text": "도서관 쪽은 안 가기로 마음 바꿨어. 일정에서 빼도 돼",
+    "intent": "event_delete",
+    "subject": "도서관"
+  },
+  {
+    "text": "금요일 회식은 취소됐으니까 달력에서 없애 줘",
+    "intent": "event_delete",
+    "subject": "회식"
+  },
+  {
+    "text": "병원 약속은 이제 필요 없으니까 지워도 돼",
+    "intent": "event_delete",
+    "subject": "병원"
+  },
+  {
+    "text": "도서관은 오후 3시가 낫겠어. 그 시간으로 변경 부탁해",
+    "intent": "event_update",
+    "subject": "도서관"
+  },
+  {
+    "text": "치과 예약 시간 모레 오전 11시로 조정해 줘",
+    "intent": "event_update",
+    "subject": "치과"
+  },
+  {
+    "text": "병원 가는 거 한 시간 늦추자",
+    "intent": "event_update",
+    "subject": "병원"
+  },
+  {
+    "text": "회식은 금요일 말고 토요일로 잡자",
+    "intent": "event_update",
+    "subject": "회식"
+  },
+  {
+    "text": "우유 사는 것도 할일에 넣어 줘",
+    "intent": "task_add",
+    "subject": "우유"
+  },
+  {
+    "text": "세탁 좀 해야 하는데 할 일로 기억해 둬",
+    "intent": "task_add",
+    "subject": "세탁"
+  },
+  {
+    "text": "보고서 제출 잊지 않게 할일로 적어 줄래",
+    "intent": "task_add",
+    "subject": "보고서 제출"
+  },
+  {
+    "text": "택배 보내야 되는 것도 할일 목록에 같이 올려 둬",
+    "intent": "task_add",
+    "subject": "택배"
+  },
+  {
+    "text": "아직 안 끝낸 일 뭐뭐 남았어",
+    "intent": "task_query",
+    "subject": ""
+  },
+  {
+    "text": "남은 할 일 좀 쭉 불러 봐",
+    "intent": "task_query",
+    "subject": ""
+  },
+  {
+    "text": "내 할일 목록 보여 줄래",
+    "intent": "task_query",
+    "subject": ""
+  },
+  {
+    "text": "세탁은 끝냈으니까 체크해 둬",
+    "intent": "task_done",
+    "subject": "세탁"
+  },
+  {
+    "text": "우유 사 오는 건 다 했으니 할일 완료로 표시해",
+    "intent": "task_done",
+    "subject": "우유"
+  },
+  {
+    "text": "보고서 제출했으니 할일 체크 풀어도 돼",
+    "intent": "task_done",
+    "subject": "보고서"
+  },
+  {
+    "text": "택배 보냈으니까 완료로 바꿔 둬",
+    "intent": "task_done",
+    "subject": "택배"
+  },
+  {
+    "text": "우유 사는 할일은 이제 필요 없네. 없애 줘",
+    "intent": "task_delete",
+    "subject": "우유"
+  },
+  {
+    "text": "세탁 할일은 목록에서 내려 줘",
+    "intent": "task_delete",
+    "subject": "세탁"
+  },
+  {
+    "text": "내일 오전 7시에 깨워 줬으면 좋겠어",
+    "intent": "reminder_set",
+    "subject": ""
+  },
+  {
+    "text": "30분 뒤 물 마시라고 알려 줄래",
+    "intent": "reminder_set",
+    "subject": "물"
+  },
+  {
+    "text": "모레 아침 8시에 일어나야 해 알람 좀 부탁해",
+    "intent": "reminder_set",
+    "subject": ""
+  },
+  {
+    "text": "방금 지운 거 다시 살려 줘",
+    "intent": "undo",
+    "subject": ""
+  },
+  {
+    "text": "취소한 일정 원상태로 돌려 줘",
+    "intent": "undo",
+    "subject": ""
+  },
+  {
+    "text": "내일 갈까 말까 고민돼",
+    "intent": "chat",
+    "subject": ""
+  },
+  {
+    "text": "내일 도서관 가는 일정 추가하지 마",
+    "intent": "chat",
+    "subject": ""
+  },
+  {
+    "text": "치과 일정 삭제하면 알람도 없어져? 설명만 해 줘",
+    "intent": "chat",
+    "subject": ""
+  },
+  {
+    "text": "도서관 약속 없애는 게 좋을까 고민 중이야",
+    "intent": "chat",
+    "subject": ""
+  },
+  {
+    "text": "아리아 넌 무슨 일을 도와줄 수 있어?",
+    "intent": "chat",
+    "subject": ""
+  },
+  {
+    "text": "오늘 기분이 조금 안 좋네",
+    "intent": "chat",
+    "subject": ""
+  }
+]

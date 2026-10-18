@@ -71,8 +71,9 @@ class SharedRuntimeContractTests(unittest.TestCase):
         with patch.object(alarm_worker, "ARIA_TTS_BRIDGE_URL", ""):
             self.assertFalse(alarm_worker._deliver_via_tts_bridge(message))
 
-        self.assertFalse(alarm_worker._should_deliver_alarm_audio({"delivery_mode": "notification"}))
-        self.assertTrue(alarm_worker._should_deliver_alarm_audio({"delivery_mode": "alarm"}))
+        with temporary_sqlite_database(), patch("aria_core.home_audio.home_audio_allowed",return_value=True):
+            self.assertFalse(alarm_worker._should_deliver_alarm_audio({"delivery_mode": "notification"}))
+            self.assertTrue(alarm_worker._should_deliver_alarm_audio({"delivery_mode": "alarm"}))
 
     def test_event_reminders_are_deduplicated_updated_and_deleted_with_event(self) -> None:
         with temporary_sqlite_database():

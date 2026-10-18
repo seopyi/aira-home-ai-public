@@ -12,12 +12,15 @@
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
+from aria_core.text.domain import normalize_domain_text
+
 from .tokenizer import tokenize
-from .date_parser import parse_datetime
+from .date_parser import parse_datetime, parse_time_range, has_time_expression
 from .intent_classifier import classify, Intent
 from .entity_extractor import extract_title, extract_location, extract_duration_minutes, extract_person
 
@@ -95,7 +98,7 @@ def parse(text: str, now: Optional[datetime] = None) -> ParseResult:
 
     confidence < 0.55 이면 result.needs_gpt = True.
     """
-    text = text.strip()
+    text = normalize_domain_text(text)
     if not text:
         return ParseResult(
             raw_text=text,
@@ -116,9 +119,12 @@ def parse(text: str, now: Optional[datetime] = None) -> ParseResult:
 
     # 2. 의도 분류
     intent, confidence = classify(text)
+    intent_confidence = confidence
 
     # 3. 날짜/시간 추출
     dt = parse_datetime(text, now=now)
+    if intent in (Intent.EVENT_ADD, Intent.REMINDER_SET) and not has_time_expression(text):
+        dt = None
 
     # 4. 제목 추출
     title = extract_title(text)
@@ -126,6 +132,9 @@ def parse(text: str, now: Optional[datetime] = None) -> ParseResult:
     # 5. 부가 엔티티
     location = extract_location(text)
     duration = extract_duration_minutes(text)
+    time_range = parse_time_range(text, now=now)
+    if time_range:
+        duration = int((time_range[1] - time_range[0]).total_seconds() // 60)
     person = extract_person(text)
 
     # 6. 신뢰도 보정
@@ -140,10 +149,15 @@ def parse(text: str, now: Optional[datetime] = None) -> ParseResult:
     threshold = _GPT_THRESHOLD_BY_INTENT.get(intent, _GPT_THRESHOLD)
     needs_gpt = confidence < threshold or intent == Intent.UNKNOWN
 
-    # 제목이 지저분하면 GPT로 — 문장 부호, 긴 어미, 10자 초과 등
+    # A known action with a missing time should ask for the time locally.
+    # It must not depend on an LLM or silently invent a date.
+    if intent in (Intent.EVENT_ADD, Intent.REMINDER_SET) and dt is None and intent_confidence >= 0.45:
+        needs_gpt = False
+
+    # Long but otherwise clean titles are legitimate registration requests.
     if not needs_gpt and intent in (Intent.EVENT_ADD, Intent.TASK_ADD):
         _DIRTY_TITLE_RE = re.compile(r"[?!,。.]\s*$|거든|이야|이잖|이에요|있어|해야|줘$|\s{2,}")
-        if title and (len(title) > 16 or _DIRTY_TITLE_RE.search(title)):
+        if title and _DIRTY_TITLE_RE.search(title):
             needs_gpt = True
 
     return ParseResult(

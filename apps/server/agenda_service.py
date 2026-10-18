@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 
@@ -87,7 +87,8 @@ def build_today_schedule_snapshot(user_id: str = "default") -> dict[str, Any]:
     today_end = now.strftime("%Y-%m-%dT23:59:59")
 
     events = _sort_by_start(list_events(user_id=user_id, start_date=today_start, end_date=today_end))
-    tasks = list_tasks(user_id=user_id, include_completed=False)
+    tasks = [task for task in list_tasks(user_id=user_id, include_completed=False)
+             if not str(task.get("title") or "").startswith(("[메모]", "[캡처]"))]
     # Briefing needs future alarms. list_pending_alarms() is for the alarm
     # worker and intentionally returns alarms whose trigger time has passed.
     alarms = list_alarms(
@@ -212,12 +213,15 @@ def format_today_briefing(snapshot: dict[str, Any]) -> str:
         task_count = int(snapshot.get("task_count") or 0) if isinstance(snapshot, dict) else 0
         if task_count > 0:
             parts.append(f"마감일 없는 할 일은 {task_count}개 남아 있어요")
+    due_titles = [str(task.get("title") or "할 일") for task in (snapshot.get("due_today_tasks") or [])[:2]]
+    if due_titles:
+        parts.append("오늘 챙길 마감은 " + ", ".join(due_titles) + "예요")
 
     next_alarm = snapshot.get("next_alarm") if isinstance(snapshot, dict) else None
     if isinstance(next_alarm, dict) and next_alarm.get("trigger_at"):
         alarm_dt = _safe_parse_iso(next_alarm.get("trigger_at"))
         if alarm_dt:
-            parts.append(f"가장 가까운 알람은 {_format_alarm_datetime(alarm_dt, now)}에 예정돼 있어요")
+            parts.append(f"가장 가까운 알람은 {_format_alarm_datetime(alarm_dt, now)}에 '{next_alarm.get('title') or '알림'}'으로 예정돼 있어요")
 
     return " ".join(part.strip() for part in parts if part).strip()
 
@@ -225,3 +229,21 @@ def format_today_briefing(snapshot: dict[str, Any]) -> str:
 def build_today_briefing_text(user_id: str = "default") -> str:
     snapshot = build_today_schedule_snapshot(user_id=user_id)
     return format_today_briefing(snapshot)
+
+
+def build_date_briefing_text(target: date, user_id: str = "default") -> str:
+    """Read the live shared DB for a requested day, including mobile edits."""
+    offset = (target - now_local().date()).days
+    label = {0: "오늘", 1: "내일", 2: "모레"}.get(offset, f"{target.month}월 {target.day}일")
+    day = target.isoformat()
+    events = list_events(user_id=user_id, start_date=f"{day}T00:00:00", end_date=f"{day}T23:59:59")
+    parts = [f"{label} 일정은 {len(events)}개예요." if events else f"{label} 등록된 일정은 없어요."]
+    for event in events:
+        start = _safe_parse_iso(event.get("start_at"))
+        time = "종일" if event.get("is_all_day") else _format_korean_time(start) if start else "시간 미정"
+        location = f", 장소는 {event['location']}" if event.get("location") else ""
+        parts.append(f"{time} {event['title']}{location}.")
+    tasks = [task for task in list_tasks(user_id=user_id) if str(task.get("due_at") or "").startswith(day)]
+    if tasks:
+        parts.append(f"{label} 마감인 할 일은 " + ", ".join(task["title"] for task in tasks) + "예요.")
+    return " ".join(parts)

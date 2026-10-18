@@ -179,6 +179,14 @@ def _build_sleep_briefing_message(alarm: dict) -> str:
 
 def _build_alarm_message(alarm: dict) -> str:
     atype = (alarm.get("alarm_type") or "").strip()
+    if atype == "medication_reminder":
+        try:
+            payload = json.loads(alarm.get("payload_json") or "{}")
+            medicine = str(payload.get("medicine") or "약").strip()
+            delay_label = str(payload.get("delay_label") or "설정한 시간").strip()
+            return f"{medicine} 복용을 기록한 뒤 {delay_label}이 지났어요."
+        except (TypeError, ValueError, AttributeError):
+            return f"{alarm.get('title') or '복용 기록'} 알림 시간이 되었어요."
     if atype == "wake_up":
         return build_morning_wakeup_script(user_id="default")
     if atype == "wake_up_follow":

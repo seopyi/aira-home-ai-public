@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import Body, FastAPI, Query
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from .agenda_service import build_today_briefing_text, build_today_schedule_snapshot
 from .assistant_service import respond_to_user_text, stream_assistant_response
@@ -44,7 +44,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+
 app.include_router(api_router)
+
+
 
 
 @app.get("/")
@@ -60,11 +64,15 @@ def root() -> dict[str, object]:
 
 @app.get("/health")
 def health() -> dict[str, object]:
+    from aria_core.ai_policy import policy_status
+    from aria_core.local_ai import status as local_ai_status
     return {
         "ok": True,
         "service": "aria-server",
         "checked_at": now_iso(),
         "runtime": runtime_snapshot(),
+        "ai_policy": policy_status(),
+        "local_ai": local_ai_status(),
     }
 
 
@@ -99,7 +107,6 @@ def capabilities() -> dict[str, object]:
             "microphone-capture",
             "local-audio-playback",
             "device-specific-automation",
-            "general-chat-fallback",
         ],
         "generated_at": now_iso(),
     }
@@ -199,8 +206,16 @@ def server_admin_usage_json(period: str = Query(default="today")) -> dict[str, o
     return get_usage_dashboard_data(period=period)
 
 
+def _request_id(payload: dict) -> str | None:
+    value=payload.get("request_id")
+    if value is None:return None
+    if not isinstance(value,str) or not value.strip() or len(value)>160:
+        raise HTTPException(422,"요청 번호는 1~160자의 문자열이어야 해요.")
+    return value
+
+
 @app.post("/server/assistant/respond")
-def server_assistant_respond(payload: dict[str, object] = Body(...)) -> dict[str, object]:
+def server_assistant_respond(request: Request, payload: dict[str, object] = Body(...)) -> dict[str, object]:
     user_text = str(payload.get("user_text") or "").strip()
     user_id = str(payload.get("user_id") or "default")
     session_id = payload.get("session_id")
@@ -220,11 +235,12 @@ def server_assistant_respond(payload: dict[str, object] = Body(...)) -> dict[str
         user_id=user_id,
         history=history,
         session_id=safe_session,
+        request_id=_request_id(payload),
     )
 
 
 @app.post("/server/assistant/stream")
-def server_assistant_stream(payload: dict[str, object] = Body(...)):
+def server_assistant_stream(request: Request, payload: dict[str, object] = Body(...)):
     """
     스트리밍 SSE 엔드포인트. GPT 토큰을 실시간으로 클라이언트에 흘려보냄.
     이벤트 형식: data: <chunk>\\n\\n  /  data: [DONE]\\n\\n
@@ -243,7 +259,8 @@ def server_assistant_stream(payload: dict[str, object] = Body(...)):
             history = None
 
     return StreamingResponse(
-        stream_assistant_response(user_text, user_id=user_id, history=history, session_id=safe_session),
+        stream_assistant_response(user_text, user_id=user_id, history=history, session_id=safe_session,
+                                  request_id=_request_id(payload)),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -356,12 +373,12 @@ def server_chat_history(user_id: str = "default", days: int = 3) -> list[dict[st
 
 
 @app.post("/server/capture")
-def server_capture(payload: dict[str, object] = Body(...)) -> dict[str, object]:
+def server_capture(request: Request, payload: dict[str, object] = Body(...)) -> dict[str, object]:
     """
     모바일/외부에서 던진 텍스트를 받아 즉시 처리한다.
     - NLP로 의도 파악 → 높은 신뢰도면 직접 저장
-    - 낮은 신뢰도면 [메모]로 저장하고 ARIA가 나중에 처리
-    - 항상 뭔가 저장되고, 저장된 내용을 응답으로 반환
+    - 처리하지 못한 내용이나 추가 확인이 필요한 내용은 원문 메모로 보존
+    - DB/처리 오류는 실패 응답으로 반환하여 클라이언트의 재시도 목록 유지
     """
     text = str(payload.get("text") or "").strip()
     user_id = str(payload.get("user_id") or "default")
@@ -370,10 +387,32 @@ def server_capture(payload: dict[str, object] = Body(...)) -> dict[str, object]:
     if not text:
         return {"ok": False, "reason": "empty_text"}
 
+    from .request_receipts import mobile_write
+    return mobile_write("capture", user_id, _request_id(payload),
+                        {"text": text, "source": source},
+                        lambda: _capture_once(text, user_id, source))
+
+
+def _capture_once(text: str, user_id: str, source: str) -> dict:
+
     nlp = nlp_parse(text)
     result = respond_to_user_text(text, user_id=user_id)
+    if result.get("reason") == "server_fast_error":
+        raise HTTPException(status_code=500, detail="캡처를 저장하지 못했어요. 다시 시도해 주세요.")
+    if not result.get("mutated"):
+        from aria_core.db.calendar import add_task
+
+        memo_id = add_task(user_id=user_id, title=f"[캡처] {text}")
+        answer = str(result.get("answer") or "").strip()
+        result.update({
+            "intent": "capture_memo",
+            "answer": (answer + "\n" if answer else "") + "원문을 캡처 메모로 저장했어요. 할 일 목록에서 확인할 수 있어요.",
+            "mutated": True,
+            "memo_id": memo_id,
+        })
     return {
         "ok": True,
+        "saved": True,
         "source": source,
         "text": text,
         "intent": result.get("intent"),

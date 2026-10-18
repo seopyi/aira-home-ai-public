@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -20,6 +21,7 @@ class RemoteServerClient:
         params: dict[str, Any] | None = None,
         method: str = "GET",
         body: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         if params:
@@ -32,7 +34,7 @@ class RemoteServerClient:
             data = json.dumps(body).encode("utf-8")
 
         req = Request(url, headers=headers, method=method, data=data)
-        with urlopen(req, timeout=self.timeout) as resp:
+        with urlopen(req, timeout=self.timeout if timeout is None else timeout) as resp:
             raw = resp.read().decode("utf-8")
         return json.loads(raw) if raw else {}
 
@@ -55,16 +57,21 @@ class RemoteServerClient:
         user_id: str = "default",
         history: list[dict[str, Any]] | None = None,
         session_id: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "user_text": user_text,
             "user_id": user_id,
+            "request_id": request_id or str(uuid.uuid4()),
         }
         if history is not None:
             body["history"] = history
         if session_id is not None:
             body["session_id"] = session_id
-        return self._request("/server/assistant/respond", method="POST", body=body)
+        # Local model generation can exceed the old five-second health timeout.
+        # Keep one request in flight: retrying a mutation could execute it twice.
+        return self._request("/server/assistant/respond", method="POST", body=body,
+                             timeout=max(self.timeout, 30.0))
 
     def today(self, user_id: str = "default") -> dict[str, Any]:
         return self._request("/api/today", params={"user_id": user_id})

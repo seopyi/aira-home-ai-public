@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import logging
 import pickle
 import re
 from pathlib import Path
@@ -223,12 +224,29 @@ _ACTION_OVERRIDES: dict[str, list[str]] = {
         "스케줄알려줘", "스케줄보여줘",
         "일정뭐야", "스케줄뭐야",
     ],
+    Intent.EVENT_ADD: [
+        "일정추가", "일정등록", "일정넣어", "일정잡아",
+        "약속잡아", "회의잡아", "예약해줘", "예약해주세요",
+    ],
 }
 
 
 # ─────────────────────────────────────────────────────────
 # Rule 분류기
 # ─────────────────────────────────────────────────────────
+
+# Spoken queries often insert particles or use "알려줄 수 있어" rather than
+# the imperative "알려줘". Keep these reads independent of an LLM.
+_SCHEDULE_QUERY_RE = re.compile(
+    r"(?:일정|스케줄|약속|회의|미팅|예약)(?:이|가|은|는|을|를|에)?(?:좀|다시|한번)?"
+    r"(?:뭐|뭔|언제|몇시|어떻게|어떤|알려(?:줘|주|줄)|보여|확인|조회|목록|있는지|있나요|있니|있을까)"
+    r"|(?:무슨|어떤)(?:일정|스케줄|약속|회의|미팅|예약)"
+)
+_SCHEDULE_ACTION_RE = re.compile(
+    r"추가(?:해|하|할)|등록(?:해|하|할)|넣어|저장(?:해|하|할)|취소|삭제|지워|빼줘|"
+    r"바꿔|수정(?:해|하|할)|변경(?:해|하|할)|옮겨|미뤄|예약해|잡아|알람|알림|타이머"
+)
+
 
 def classify_rule(text: str) -> tuple[str, float]:
     text_clean = re.sub(r"\s+", "", text)
@@ -244,6 +262,9 @@ def classify_rule(text: str) -> tuple[str, float]:
                 if intent == Intent.EVENT_ADD and has_negation:
                     continue
                 return intent, 0.90
+
+    if not has_negation and not _SCHEDULE_ACTION_RE.search(text_clean) and _SCHEDULE_QUERY_RE.search(text_clean):
+        return Intent.EVENT_QUERY, 0.90
 
     # 3. 일반 키워드 점수 합산
     scores: dict[str, int] = {k: 0 for k in _RULES}
@@ -290,15 +311,22 @@ def _keyword_weight(kw: str) -> int:
 
 _MODEL_PATH = Path(__file__).parent / "model.pkl"
 _ml_model = None
+_ml_load_attempted = False
 
 
 def _load_ml_model():
-    global _ml_model
+    global _ml_model, _ml_load_attempted
     if _ml_model is not None:
         return _ml_model
+    if _ml_load_attempted:
+        return None
+    _ml_load_attempted = True
     if _MODEL_PATH.exists():
-        with open(_MODEL_PATH, "rb") as f:
-            _ml_model = pickle.load(f)
+        try:
+            with open(_MODEL_PATH, "rb") as f:
+                _ml_model = pickle.load(f)
+        except (ImportError, OSError, EOFError, pickle.UnpicklingError, AttributeError, ValueError) as exc:
+            logging.getLogger(__name__).warning("NLP model unavailable; using rule classifier: %s", exc)
     return _ml_model
 
 
@@ -326,6 +354,8 @@ def classify(text: str) -> tuple[str, float]:
     부정 신호 우선 처리 → Rule 우선 → ML 보정.
     """
     rule_intent, rule_conf = classify_rule(text)
+    if rule_conf >= 0.90:
+        return rule_intent, rule_conf
     ml_intent, ml_conf = classify_ml(text)
 
     if ml_intent == Intent.UNKNOWN:

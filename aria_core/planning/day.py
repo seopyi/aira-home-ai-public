@@ -35,7 +35,10 @@ def is_day_plan(text: str) -> bool:
     has_time = any(k in t for k in ("시", "시간", "분 뒤", "분후", "분 후"))
     has_chain = any(k in t for k in ("하고", "그 다음", "그다음", "이후에", "끝나고"))
     has_activity = any(k in t for k in ("운동", "공부", "알바", "과제", "회의", "일할", "집에 복귀", "쉬고"))
-    return (has_time or has_chain) and has_activity
+    # A single timed activity belongs to ordinary calendar registration.
+    # Planning requires either an explicit planning request or a sequence.
+    has_plan_request = any(k in t for k in ("하루 계획", "하루계획", "계획 짜", "계획짜", "계획 세", "계획세", "시간표", "하루 일정 짜", "루틴 짜"))
+    return has_plan_request or (has_chain and has_activity and has_time)
 
 
 def _parse_blocks_with_gpt(

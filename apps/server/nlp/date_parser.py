@@ -4,6 +4,8 @@ import re
 from datetime import datetime, date, timedelta
 from typing import Optional
 
+from aria_core.time_utils import now_local
+
 
 # 한국어 숫자 → 정수 변환
 _KR_NUM: dict[str, int] = {
@@ -34,7 +36,7 @@ def parse_date_range(text: str, now: Optional[datetime] = None) -> Optional[tupl
     단일 날짜 표현이면 None 반환 → parse_datetime 으로 폴백.
     """
     if now is None:
-        now = datetime.now()
+        now = now_local()
     today = now.date()
 
     # ── 월 범위 ──────────────────────────────────
@@ -68,15 +70,11 @@ def parse_date_range(text: str, now: Optional[datetime] = None) -> Optional[tupl
 
     # ── 주말 범위 ─────────────────────────────────
     if "다음주말" in text or "다음 주말" in text:
-        days_to_sat = (5 - today.weekday()) % 7 or 7
-        sat = today + timedelta(days=days_to_sat + 7)
+        sat = today - timedelta(days=today.weekday()) + timedelta(days=12)
         return sat, sat + timedelta(days=1)
 
     if "이번주말" in text or "이번 주말" in text or "주말" in text:
-        days_to_sat = (5 - today.weekday()) % 7
-        if days_to_sat == 0 and today.weekday() != 5:
-            days_to_sat = 7
-        sat = today + timedelta(days=days_to_sat)
+        sat = today - timedelta(days=today.weekday()) + timedelta(days=5)
         return sat, sat + timedelta(days=1)
 
     # ── 주 범위 ──────────────────────────────────
@@ -112,15 +110,79 @@ def parse_datetime(text: str, now: Optional[datetime] = None) -> Optional[dateti
       이번 주말, 다음 주말
     """
     if now is None:
-        now = datetime.now()
+        now = now_local()
+
+    time_range = parse_time_range(text, now=now)
+    if time_range:
+        return time_range[0]
 
     parsed = _extract_all(text, now)
     return _build_datetime(parsed, now)
 
 
+_CLOCK = r"(?:(?:오전|오후|아침|저녁|밤|새벽)\s*)?(?:\d{1,2}\s*시(?!간)(?:\s*(?:\d{1,2}\s*분|반))?|\d{1,2}:\d{2})"
+TIME_RANGE_PATTERN = rf"(?P<start>{_CLOCK})\s*(?:부터|[~～])\s*(?P<end>{_CLOCK})(?:\s*까지)?"
+
+
+def parse_time_range(text: str, now: Optional[datetime] = None) -> Optional[tuple[datetime, datetime]]:
+    """Keep a clock range's start and end separate; inherit an omitted AM/PM."""
+    now = now or now_local()
+    match = re.search(TIME_RANGE_PATTERN, text)
+    if not match:
+        return None
+    start_parts = _extract_all(text[:match.start()] + match.group("start"), now)
+    start = _build_datetime(start_parts, now)
+    if start is None:
+        return None
+    end_text = match.group("end")
+    explicit_period = bool(re.search(r"오전|오후|아침|저녁|밤|새벽", end_text))
+    if not explicit_period:
+        end_text = str(start_parts.get("time_of_day_label", "")) + end_text
+    end_parts = _extract_all(end_text, start)
+    end = _build_datetime(end_parts, start)
+    if end is None:
+        return None
+    if end <= start:
+        # 11시부터 1시: cross noon. Explicit 밤→오전: cross midnight.
+        end += timedelta(hours=24 if explicit_period else 12)
+        if end <= start:
+            end += timedelta(hours=12)
+    return start, end
+
+
 def parse_date_only(text: str, now: Optional[datetime] = None) -> Optional[date]:
     dt = parse_datetime(text, now)
     return dt.date() if dt else None
+
+
+def parse_change_datetime(text: str, now: Optional[datetime] = None) -> Optional[datetime]:
+    """Choose the destination clock in '9시 대신 10시로 바꿔줘'."""
+    now=now or now_local()
+    parsed=parse_datetime(text,now=now)
+    if not parsed:return None
+    clocks=list(re.finditer(_CLOCK,text))
+    if len(clocks)<2:return parsed
+    destination=None
+    for clock in clocks:
+        tail=text[clock.end():]
+        if re.match(r"\s*(?:으로|로)\s*(?:바꿔|옮겨|변경|수정|미뤄|늦춰|당겨|맞춰)",tail):destination=clock
+    if destination is None and re.search(r"대신|말고|인데|이었다가|였는데",text):destination=clocks[-1]
+    if destination is None:
+        return None  # Multiple clocks without a destination need clarification.
+    expression=destination[0]
+    if not re.search(r"오전|오후|아침|저녁|밤|새벽",expression):
+        labels=re.findall(r"오전|오후|아침|저녁|밤|새벽",text[:destination.start()])
+        if labels:expression=labels[-1]+" "+expression
+    clock=parse_datetime(expression,now=parsed)
+    return parsed.replace(hour=clock.hour,minute=clock.minute) if clock else None
+
+
+def has_time_expression(text: str) -> bool:
+    return bool(re.search(r"\d{1,2}:\d{2}|\d+\s*(?:시|분\s*[뒤후])|(?:한|두|세|네|다섯)\s*시간\s*[뒤후반]|오전|오후|아침|점심|낮|저녁|밤|새벽|자정", text))
+
+
+def has_date_expression(text: str) -> bool:
+    return bool(re.search(r"\d{4}-\d{2}-\d{2}|오늘|내일|모레|글피|이틀|사흘|나흘|닷새|엿새|주말|요일|이번\s*주|다음\s*주|지난\s*주|\d+\s*(?:월|일)", text))
 
 
 # ─────────────────────────────────────────────
@@ -144,6 +206,12 @@ _TIME_OF_DAY = {
 
 def _extract_all(text: str, now: datetime) -> dict:
     result: dict = {}
+    iso = re.search(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)",text)
+    year = re.search(r"(\d{4})\s*년",text)
+    if iso:
+        result.update(year=int(iso[1]),month=int(iso[2]),day=int(iso[3]))
+    elif year:
+        result["year"]=int(year[1])
 
     # ── 한국어 날 단위 오프셋 (이틀, 사흘 등) ──────
     for word, offset in _KR_DAY_OFFSET.items():
@@ -228,7 +296,9 @@ def _extract_all(text: str, now: datetime) -> dict:
     if m_h:
         hour = int(m_h.group(1))
         label = result.get("time_of_day_label", "")
-        if label in ("오후", "저녁", "밤") and hour < 12:
+        if label in ("오전", "아침", "새벽") and hour == 12:
+            hour = 0
+        elif label in ("오후", "저녁", "밤") and hour < 12:
             hour += 12
         result["hour"] = hour
 
@@ -238,9 +308,15 @@ def _extract_all(text: str, now: datetime) -> dict:
         result["minute"] = 30
 
     # ── N분 ────────────────────────────────────
-    m_min = re.search(r"(\d{1,2})\s*분(?!\s*[뒤후])", text)
+    m_min = re.search(r"\d{1,2}\s*시\s*(\d{1,2})\s*분", text)
     if m_min:
         result["minute"] = int(m_min.group(1))
+    colon = re.search(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)",text)
+    if colon:
+        hour=int(colon[1]);label=result.get("time_of_day_label","")
+        if label in ("오전","아침","새벽") and hour==12:hour=0
+        elif label in ("오후","저녁","밤") and hour<12:hour+=12
+        result.update(hour=hour,minute=int(colon[2]))
 
     return result
 
@@ -260,8 +336,8 @@ def _build_datetime(p: dict, now: datetime) -> Optional[datetime]:
 
     elif "month" in p and "day" in p:
         try:
-            candidate = date(now.year, p["month"], p["day"])
-            if candidate < now.date():
+            candidate = date(p.get("year",now.year), p["month"], p["day"])
+            if candidate < now.date() and "year" not in p:
                 candidate = date(now.year + 1, p["month"], p["day"])
             target_date = candidate
         except ValueError:
@@ -289,21 +365,14 @@ def _build_datetime(p: dict, now: datetime) -> Optional[datetime]:
             days_ahead = (target_weekday - current_weekday) % 7
             if days_ahead == 0:
                 days_ahead = 7
-        elif week_offset == 0:
-            days_ahead = (target_weekday - current_weekday) % 7
-        elif week_offset < 0:
-            # 지난주
-            days_ahead = (target_weekday - current_weekday) % 7 - 7
         else:
-            days_ahead = (target_weekday - current_weekday) % 7 + 7 * week_offset
+            days_ahead = target_weekday - current_weekday + 7 * week_offset
 
         target_date = (now + timedelta(days=days_ahead)).date()
 
     elif "weekend" in p:
         week_offset = p.get("week_offset", 0)
-        days_to_sat = (5 - now.weekday()) % 7
-        if days_to_sat == 0 and week_offset == 0:
-            days_to_sat = 7
+        days_to_sat = 5 - now.weekday()
         target_date = (now + timedelta(days=days_to_sat + week_offset * 7)).date()
 
     elif "week_offset" in p:

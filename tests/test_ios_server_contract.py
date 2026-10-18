@@ -63,7 +63,7 @@ class IOSServerContractTests(unittest.TestCase):
         with (
             patch.object(assistant_service, "respond_to_user_text", return_value={"handled": False}),
             patch.object(qa_cache, "find_cached", return_value=None),
-            patch.object(assistant_service, "OpenAI", FakeOpenAI),
+            patch.object(assistant_service, "_chat_backend", return_value=(FakeOpenAI("ollama"), "local-test-model", True)),
             patch.object(assistant_service, "_build_server_general_prompt", return_value="prompt"),
             patch.object(chat_history, "save_turn"),
             patch.object(qa_cache, "save_qa"),

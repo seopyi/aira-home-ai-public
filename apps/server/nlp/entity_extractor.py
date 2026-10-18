@@ -2,13 +2,20 @@ from __future__ import annotations
 
 import re
 
+from .date_parser import TIME_RANGE_PATTERN
+
 
 # 날짜/시간 제거 패턴 (제목 추출 시)
 _DATE_TIME_PATTERNS = [
+    TIME_RANGE_PATTERN,
+    r"\d{4}-\d{2}-\d{2}(?:T)?",
+    r"\d{4}\s*년",
+    r"\d{1,2}:\d{2}",
     r"\d{1,2}\s*월\s*\d{1,2}\s*일",
     r"(?<!\d)\d{1,2}\s*일(?!\s*[뒤후])",   # N일 (N일뒤 제외)
     r"\d{1,2}\s*시\s*\d{1,2}\s*분\s*(에|쯤|경)?",
-    r"\d{1,2}\s*시\s*(에|쯤|경)?(?!\s*간)",
+    r"\d{1,2}\s*시(?!\s*간)\s*반\s*(에|쯤|경)?",
+    r"\d{1,2}\s*시(?!\s*간)\s*(에|쯤|경)?",
     r"\d{1,2}\s*분\s*[뒤후]",
     r"\d{1,2}\s*시간\s*[뒤후]",
     r"(한|두|세|네|다섯)\s*시간\s*(반|뒤|후)?",
@@ -22,20 +29,20 @@ _DATE_TIME_PATTERNS = [
 
 # 의도 동사 제거 패턴 (제목 추출 시) — 명사는 보존
 _INTENT_VERB_PATTERNS = [
-    r"추가해줘|추가해|추가할게",
+    r"메모\s*해\s*줘|메모\s*해\s*주세요|메모\s*해|적어\s*줘|기록\s*해\s*줘|남겨\s*줘|저장\s*해\s*줘",
+    r"추가\s*해\s*줘|추가\s*해|추가할게",
     r"취소해줘|취소해|취소할게|취소됐어",
     r"삭제해줘|삭제해",
     r"지워줘|지워주세요",
     r"완료했어|끝냈어|처리했어|다했어|다 했어|했어|했음|끝남|완성|됐어",
     r"알려줘|알려주세요|알려줄래",
     r"잊지\s*마|기억해줘|기억해",
-    r"등록해줘|등록해",
-    r"예약해줘|예약해",
+    r"등록\s*해\s*줘|등록\s*해",
+    r"예약\s*해\s*줘|예약\s*해",
     r"잡아줘|잡아|넣어줘|넣어",
     r"해줘요|해줄래요|해주세요|해주실래요|해주시겠어요",
     r"해줘|해줄래|해줄게",
-    r"해야해|해야됨|해야함|해야겠어|해야하는데",
-    r"메모해줘|메모해|적어줘|기록해줘|남겨줘",
+    r"해야\s*해(?:요)?|해야됨|해야함|해야겠어|해야하는데|사야\s*해(?:요)?",
     r"완료|완료처리|체크해줘",
     r"맞춰줘|맞춰줄래|맞춰",
     r"할\s*일\s*(목록)?\s*(로|에)?",
@@ -70,15 +77,15 @@ def extract_title(text: str) -> str:
         result = re.sub(pattern, " ", result)
 
     # 앞뒤 고립 조사 제거
+    result = re.sub(r"\s+", " ", result).strip()
     result = re.sub(r"^[에을를이가은는도만로의,]\s+", "", result)
     result = re.sub(r"\s+[에을를이가은는도만로의]\s*$", "", result)
     result = re.sub(r"\s+", " ", result).strip()
 
-    # 너무 짧으면 원본에서 마지막 명사 추출 시도
-    if len(result) <= 1:
-        result = _fallback_extract(text)
+    # One-character nouns such as 빵, 책 and 물 are valid titles. When all
+    # content was removed, leave the title empty so the caller can ask for it.
 
-    return result.strip()
+    return result.strip(" ,.!?。")
 
 
 def extract_location(text: str) -> str | None:
@@ -101,8 +108,6 @@ def extract_location(text: str) -> str | None:
             if not re.search(r"오늘|내일|모레|오전|오후|저녁|\d", candidate):
                 return candidate
     return None
-
-
 def extract_duration_minutes(text: str) -> int | None:
     """
     소요 시간을 분 단위로 추출한다.
@@ -126,8 +131,10 @@ def extract_duration_minutes(text: str) -> int | None:
         minutes = int(m.group(2)) if m.group(2) else 0
         return hours * 60 + minutes
 
+    # Clock minutes are not an event's duration.
+    duration_text = re.sub(r"\d{1,2}\s*시\s*\d{1,2}\s*분", "", text)
     # N분
-    m = re.search(r"(\d+)\s*분", text)
+    m = re.search(r"(\d+)\s*분", duration_text)
     if m:
         return int(m.group(1))
 
@@ -158,21 +165,3 @@ def extract_person(text: str) -> str | None:
         if m:
             return m.group(1)
     return None
-
-
-# ─────────────────────────────────────────────
-# Private helpers
-# ─────────────────────────────────────────────
-
-_SKIP_WORDS = frozenset([
-    "오늘", "내일", "오후", "오전", "저녁", "아침", "추가", "취소",
-    "삭제", "예약", "알림", "알려", "잊지", "메모", "일정", "스케줄",
-    "약속", "회의", "확인", "완료", "처리", "기록", "저장",
-])
-
-
-def _fallback_extract(text: str) -> str:
-    words = text.split()
-    korean_words = [w for w in words if re.search(r"[가-힣]", w) and len(w) >= 2]
-    candidates = [w for w in korean_words if not any(skip in w for skip in _SKIP_WORDS)]
-    return max(candidates, key=len) if candidates else (max(korean_words, key=len) if korean_words else text)

@@ -1,5 +1,5 @@
 """
-React Native 앱 전용 REST API 라우터 (/api/*)
+iOS/Android 및 웹 클라이언트 공용 REST API 라우터 (/api/*)
 
 포함 엔드포인트:
   GET/POST   /api/events              일정 목록 조회 / 추가
@@ -36,11 +36,12 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from aria_core.time_utils import now_local, now_iso
+from aria_core.time_utils import APP_TIMEZONE
 from typing import Optional, Literal
 
 from fastapi import APIRouter, HTTPException
-from .home_mode_api import router as home_mode_router
 from pydantic import BaseModel, Field
+from .home_mode_api import router as home_mode_router
 
 from aria_core.db.calendar import (
     add_alarm,
@@ -50,6 +51,7 @@ from aria_core.db.calendar import (
     add_weight_log,
     complete_task,
     delete_event,
+    get_event,
     delete_task,
     list_alarms,
     list_events,
@@ -57,6 +59,10 @@ from aria_core.db.calendar import (
     list_tasks,
     mark_alarm_triggered,
     update_event,
+    update_task,
+    update_alarm,
+    get_alarm,
+    delete_alarm,
     get_today_water_count,
     get_today_weight_logs,
 )
@@ -113,6 +119,7 @@ class EventIn(BaseModel):
     priority: int = 1
     is_all_day: int = 0
     user_id: str = DEFAULT_USER
+    request_id: Optional[str] = Field(default=None, min_length=1, max_length=160)
 
 
 class EventPatch(BaseModel):
@@ -124,6 +131,7 @@ class EventPatch(BaseModel):
     category: Optional[str] = None
     priority: Optional[int] = None
     is_completed: Optional[int] = None
+    is_all_day: Optional[int] = None
 
 
 class TaskIn(BaseModel):
@@ -132,6 +140,19 @@ class TaskIn(BaseModel):
     description: Optional[str] = None
     priority: int = 1
     user_id: str = DEFAULT_USER
+
+
+class TaskPatch(BaseModel):
+    title: Optional[str] = None
+    due_at: Optional[str] = None
+    description: Optional[str] = None
+    priority: Optional[int] = None
+
+
+class AlarmPatch(BaseModel):
+    title: Optional[str] = None
+    trigger_at: Optional[str] = None
+    delivery_mode: Optional[str] = None
 
 
 class AlarmIn(BaseModel):
@@ -204,7 +225,6 @@ class GoalIn(BaseModel):
     user_id: str = DEFAULT_USER
 
 
-
 class GoalPatch(BaseModel):
     title: Optional[str] = None
     description: Optional[str] = None
@@ -220,7 +240,6 @@ class GoalPatch(BaseModel):
     paused_until: Optional[str] = None
 
 
-
 class GoalCheckinIn(BaseModel):
     note: Optional[str] = None
     progress_percent: Optional[int] = None
@@ -231,6 +250,31 @@ class GoalCheckinIn(BaseModel):
 # ─────────────────────────────────────────────────────────────────────────────
 # 일정 (Events)
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _validated_event_values(values: dict) -> dict:
+    """Keep mobile edits and voice queries on the same KST storage format."""
+    title = str(values.get("title") or "").strip()
+    if not title:
+        raise HTTPException(422, "일정 제목을 입력해 주세요.")
+    dates = {}
+    for key in ("start_at", "end_at"):
+        try:
+            value = datetime.fromisoformat(str(values[key]).replace("Z", "+00:00"))
+            if value.tzinfo is not None:
+                value = value.astimezone(APP_TIMEZONE).replace(tzinfo=None)
+            dates[key] = value
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(422, "일정 날짜와 시간을 확인해 주세요.")
+    if dates["end_at"] <= dates["start_at"]:
+        raise HTTPException(422, "종료 시각은 시작 시각보다 늦어야 해요.")
+    return {"title": title, **{key: value.isoformat(timespec="seconds") for key, value in dates.items()}}
+
+
+def _owned_event(event_id: str, user_id: str) -> dict:
+    event = get_event(event_id)
+    if not event or event["user_id"] != user_id:
+        raise HTTPException(404, "일정을 찾을 수 없어요. 목록을 새로고침해 주세요.")
+    return event
 
 @api_router.get("/events")
 def api_list_events(
@@ -254,11 +298,19 @@ def api_list_events(
 @api_router.post("/events", status_code=201)
 def api_create_event(body: EventIn):
     """일정 추가"""
+    values = _validated_event_values(body.model_dump())
+    from .request_receipts import mobile_write
+    return mobile_write("event", body.user_id, body.request_id,
+                        body.model_dump(exclude={"request_id"}),
+                        lambda: _create_event_once(body, values))
+
+
+def _create_event_once(body: EventIn, values: dict) -> dict:
     eid = add_event(
         user_id=body.user_id,
-        title=body.title,
-        start_at=body.start_at,
-        end_at=body.end_at,
+        title=values["title"],
+        start_at=values["start_at"],
+        end_at=values["end_at"],
         description=body.description,
         location=body.location,
         category=body.category,
@@ -269,15 +321,19 @@ def api_create_event(body: EventIn):
 
 
 @api_router.patch("/events/{event_id}")
-def api_update_event(event_id: str, body: EventPatch):
+def api_update_event(event_id: str, body: EventPatch, user_id: str = DEFAULT_USER):
     """일정 수정"""
-    update_event(event_id, **body.model_dump(exclude_none=True))
+    existing = _owned_event(event_id, user_id)
+    changes = body.model_dump(exclude_none=True)
+    changes.update(_validated_event_values({**existing, **changes}))
+    update_event(event_id, **changes)
     return {"ok": True}
 
 
 @api_router.delete("/events/{event_id}")
-def api_delete_event(event_id: str):
+def api_delete_event(event_id: str, user_id: str = DEFAULT_USER):
     """일정 삭제"""
+    _owned_event(event_id, user_id)
     delete_event(event_id)
     return {"ok": True}
 
@@ -309,17 +365,47 @@ def api_create_task(body: TaskIn):
 
 
 @api_router.patch("/tasks/{task_id}/done")
-def api_complete_task(task_id: str):
+def api_complete_task(task_id: str, user_id: str = DEFAULT_USER):
     """할일 완료 처리"""
+    _owned_task(task_id,user_id)
     complete_task(task_id)
     return {"ok": True}
 
 
 @api_router.delete("/tasks/{task_id}")
-def api_delete_task(task_id: str):
+def api_delete_task(task_id: str, user_id: str = DEFAULT_USER):
     """할일 삭제"""
+    _owned_task(task_id,user_id)
     delete_task(task_id)
     return {"ok": True}
+
+
+def _owned_task(task_id: str,user_id: str):
+    task = next((r for r in list_tasks(user_id=user_id,include_completed=True) if r["id"]==task_id),None)
+    if not task:raise HTTPException(404,"할일을 찾을 수 없어요.")
+    return task
+
+
+def _local_datetime(value: str) -> str:
+    try:
+        dt=datetime.fromisoformat(value.replace("Z","+00:00"))
+        if dt.tzinfo is not None:dt=dt.astimezone(APP_TIMEZONE).replace(tzinfo=None)
+        return dt.isoformat(timespec="seconds")
+    except (TypeError,ValueError):raise HTTPException(422,"날짜와 시간을 확인해 주세요.")
+
+
+@api_router.patch("/tasks/{task_id}")
+def api_update_task(task_id: str,body: TaskPatch,user_id: str = DEFAULT_USER):
+    _owned_task(task_id,user_id)
+    changes=body.model_dump(exclude_unset=True)
+    if "title" in changes:
+        if not str(changes["title"] or "").strip():raise HTTPException(422,"할일 제목을 입력해 주세요.")
+        changes["title"]=changes["title"].strip()
+    if changes.get("due_at"):changes["due_at"]=_local_datetime(changes["due_at"])
+    if "priority" in changes and (changes["priority"] is None or not 1<=changes["priority"]<=5):raise HTTPException(422,"중요도는 1~5여야 해요.")
+    from aria_core.db.connection import atomic
+    with atomic():update_task(task_id,**changes)
+    return {"ok":True}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -433,22 +519,41 @@ def api_create_alarm(body: AlarmIn):
 
 
 @api_router.patch("/alarms/{alarm_id}/triggered")
-def api_trigger_alarm(alarm_id: str):
+def api_trigger_alarm(alarm_id: str,user_id: str = DEFAULT_USER):
     """앱에서 알람을 울렸음을 서버에 알림 (is_triggered=1)"""
+    _owned_alarm(alarm_id,user_id)
     mark_alarm_triggered(alarm_id)
     return {"ok": True}
 
 
 @api_router.delete("/alarms/{alarm_id}")
-def api_delete_alarm(alarm_id: str):
-    """알람 삭제 (DB에서 제거)"""
-    from aria_core.db.connection import get_conn, Q
-    conn = get_conn()
-    cur = conn.cursor()
-    cur.execute(Q("DELETE FROM alarms WHERE id = ?"), (alarm_id,))
-    conn.commit()
-    conn.close()
+def api_delete_alarm(alarm_id: str,user_id: str = DEFAULT_USER):
+    """예정 알람을 취소하고 자동 일정 알람의 취소 상태를 보존한다."""
+    _owned_alarm(alarm_id,user_id)
+    delete_alarm(alarm_id)
     return {"ok": True}
+
+
+def _owned_alarm(alarm_id: str,user_id: str):
+    alarm=get_alarm(alarm_id)
+    if not alarm or alarm["user_id"]!=user_id:raise HTTPException(404,"알람을 찾을 수 없어요.")
+    return alarm
+
+
+@api_router.patch("/alarms/{alarm_id}")
+def api_update_alarm(alarm_id: str,body: AlarmPatch,user_id: str = DEFAULT_USER):
+    _owned_alarm(alarm_id,user_id)
+    changes=body.model_dump(exclude_none=True)
+    if "title" in changes:
+        if not changes["title"].strip():raise HTTPException(422,"알람 제목을 입력해 주세요.")
+        changes["title"]=changes["title"].strip()
+    if "delivery_mode" in changes and changes["delivery_mode"] not in ("notification","alarm"):raise HTTPException(422,"알림 또는 소리 알람을 선택해 주세요.")
+    if "trigger_at" in changes:
+        changes["trigger_at"]=_local_datetime(changes["trigger_at"])
+        if datetime.fromisoformat(changes["trigger_at"])<=now_local():raise HTTPException(422,"앞으로 울릴 시각을 입력해 주세요.")
+        changes.update(is_triggered=0,escalation_count=0,last_escalation_at=None)
+    update_alarm(alarm_id,**changes)
+    return {"ok":True}
 
 
 # ─────────────────────────────────────────────────────────────────────────────

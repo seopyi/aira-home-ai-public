@@ -16,10 +16,12 @@ from aria_core.db.calendar import (
     delete_alarms,
     get_alarm_by_dedupe_key,
     get_event,
+    list_alarms,
     list_events,
     update_alarm,
 )
 from aria_core.time_utils import now_local
+from aria_core.db.connection import transactional
 
 DEFAULT_SCHEDULE_REMINDER_MINUTES = (30, 10)
 
@@ -43,6 +45,7 @@ def _event_title(event: dict[str, Any]) -> str:
     return str(event.get("title") or "일정").strip() or "일정"
 
 
+@transactional
 def create_or_update_alarm(
     *,
     user_id: str,
@@ -67,6 +70,12 @@ def create_or_update_alarm(
     if dedupe_key:
         existing = get_alarm_by_dedupe_key(user_id=user_id, dedupe_key=dedupe_key, include_triggered=True)
         if existing:
+            desired={"trigger_at":trigger_at,"title":title,"alarm_type":alarm_type,"delivery_mode":delivery_mode,
+                     "priority":priority,"reason":reason,"source_text":source_text,"event_id":event_id,
+                     "task_id":task_id,"dedupe_key":dedupe_key,"payload_json":payload_str,"is_triggered":0,
+                     "escalation_count":0,"last_escalation_at":None}
+            if all(existing.get(key)==value for key,value in desired.items()):
+                return str(existing["id"])
             update_alarm(
                 existing["id"],
                 trigger_at=trigger_at,
@@ -106,6 +115,13 @@ def schedule_reminder_dedupe_key(event_id: str, minutes_before: int) -> str:
     return f"schedule_reminder:{event_id}:{minutes_before}m"
 
 
+def _alarm_payload(alarm: dict | None) -> dict:
+    try:
+        payload=json.loads((alarm or {}).get("payload_json") or "{}")
+        return payload if isinstance(payload,dict) else {}
+    except (ValueError,TypeError):return {}
+
+
 def sync_schedule_reminders_for_event(
     event_id: str,
     *,
@@ -128,8 +144,11 @@ def sync_schedule_reminders_for_event(
     title = _event_title(event)
     created_or_updated: list[str] = []
     desired_keys: set[str] = set()
+    explicit_minutes = {_alarm_payload(a).get("minutes_before") for a in list_schedule_reminders_for_event(event_id,user_id=owner,include_triggered=True) if _alarm_payload(a).get("explicit_delivery")}
+    offsets = {int(m) for m in minutes_before if int(m)>0}
+    offsets.update(m for m in explicit_minutes if isinstance(m,int) and 0<m<=10080)
 
-    for minutes in sorted({int(m) for m in minutes_before if int(m) > 0}, reverse=True):
+    for minutes in sorted(offsets, reverse=True):
         trigger_dt = start_dt - timedelta(minutes=minutes)
         dedupe_key = schedule_reminder_dedupe_key(event_id, minutes)
         desired_keys.add(dedupe_key)
@@ -137,15 +156,22 @@ def sync_schedule_reminders_for_event(
             delete_alarms(user_id=owner, dedupe_key=dedupe_key)
             continue
 
+        existing = get_alarm_by_dedupe_key(user_id=owner, dedupe_key=dedupe_key, include_triggered=True)
+        if existing and existing.get("source_text")=="cancelled_by_user":
+            continue
+        if existing and existing.get("is_triggered") and existing.get("trigger_at")==trigger_dt.isoformat(timespec="seconds"):
+            continue
+        existing_payload = _alarm_payload(existing)
+        explicit_delivery = existing_payload.get("explicit_delivery", False)
         alarm_id = create_or_update_alarm(
             user_id=owner,
             trigger_at=trigger_dt.isoformat(timespec="seconds"),
             title=f"{title} {minutes}분 전",
             alarm_type="schedule_reminder",
-            delivery_mode="notification",
+            delivery_mode=existing["delivery_mode"] if explicit_delivery else "notification",
             priority=max(1, int(event.get("priority") or 1)),
             reason=f"{title} 일정 {minutes}분 전 알림",
-            source_text="schedule_reminder_sync",
+            source_text=existing.get("source_text") if explicit_delivery else "schedule_reminder_sync",
             event_id=event_id,
             dedupe_key=dedupe_key,
             payload={
@@ -153,6 +179,7 @@ def sync_schedule_reminders_for_event(
                 "event_id": event_id,
                 "minutes_before": minutes,
                 "event_title": title,
+                **({"explicit_delivery": True} if explicit_delivery else {}),
             },
         )
         created_or_updated.append(alarm_id)
@@ -162,6 +189,16 @@ def sync_schedule_reminders_for_event(
         key = str(alarm.get("dedupe_key") or "")
         if key and key not in desired_keys:
             delete_alarms(user_id=owner, dedupe_key=key)
+
+    # Explicit start alarms belong to the event but are separate from the
+    # automatic 30/10-minute reminders. Keep them aligned when it is edited.
+    for alarm in list_alarms(user_id=owner, event_id=event_id, alarm_type="reminder"):
+        if alarm.get("dedupe_key") != f"event_start_alarm:{event_id}":
+            continue
+        if start_dt <= now:
+            delete_alarms(user_id=owner, dedupe_key=str(alarm["dedupe_key"]))
+        else:
+            update_alarm(str(alarm["id"]), trigger_at=start_dt.isoformat(timespec="seconds"), title=title)
 
     return created_or_updated
 

@@ -7,7 +7,7 @@ import logging
 import uuid
 from datetime import datetime
 
-from aria_core.db.connection import get_conn, Q, fetchall, fetchone, now_iso as _now_iso
+from aria_core.db.connection import get_conn, Q, fetchall, fetchone, now_iso as _now_iso, transactional, in_transaction
 from aria_core.time_utils import now_local
 
 DEFAULT_USER = "default"
@@ -29,6 +29,7 @@ def _sync_event_reminders_safely(event_id: str, user_id: str | None = None) -> N
         sync_schedule_reminders_for_event(event_id, user_id=user_id)
     except Exception:
         logger.exception("Failed to synchronize reminders for event %s", event_id)
+        if in_transaction():raise
 
 
 def _delete_event_reminders_safely(event_id: str, user_id: str | None = None) -> None:
@@ -37,16 +38,19 @@ def _delete_event_reminders_safely(event_id: str, user_id: str | None = None) ->
         delete_event_linked_alarms(event_id, user_id=user_id)
     except Exception:
         logger.exception("Failed to delete reminders for event %s", event_id)
+        if in_transaction():raise
 
 
 # ========== Events ==========
 
-def list_events(user_id: str = DEFAULT_USER, start_date: str = None, end_date: str = None):
+def list_events(user_id: str = DEFAULT_USER, start_date: str = None, end_date: str = None, include_completed: bool = False):
     """일정 조회 (날짜 범위)"""
     conn = _get_conn()
     cur = conn.cursor()
 
-    sql = "SELECT * FROM events WHERE user_id = ? AND is_completed = 0"
+    sql = "SELECT * FROM events WHERE user_id = ?"
+    if not include_completed:
+        sql += " AND is_completed = 0"
     params = [user_id]
 
     if start_date:
@@ -63,6 +67,7 @@ def list_events(user_id: str = DEFAULT_USER, start_date: str = None, end_date: s
     return rows
 
 
+@transactional
 def add_event(
     user_id: str,
     title: str,
@@ -73,6 +78,7 @@ def add_event(
     category: str = None,
     priority: int = 1,
     is_all_day: int = 0,
+    recurrence_rule: str | None = None,
 ):
     """일정 추가"""
     conn = _get_conn()
@@ -81,10 +87,10 @@ def add_event(
     now = _now_iso()
     cur.execute(
         Q("""INSERT INTO events (id, user_id, title, description, start_at, end_at,
-           location, category, priority, is_all_day, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""),
+           location, category, priority, is_all_day, recurrence_rule, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""),
         (eid, user_id, title, description, start_at, end_at,
-         location, category, priority, is_all_day, now, now),
+         location, category, priority, is_all_day, recurrence_rule, now, now),
     )
     conn.commit()
     conn.close()
@@ -92,6 +98,7 @@ def add_event(
     return eid
 
 
+@transactional
 def update_event(event_id: str, **kwargs):
     """일정 수정"""
     allowed = ("title", "description", "start_at", "end_at", "location",
@@ -111,6 +118,7 @@ def update_event(event_id: str, **kwargs):
     _sync_event_reminders_safely(event_id, user_id=str(updated.get("user_id")) if updated else None)
 
 
+@transactional
 def delete_event(event_id: str):
     """일정 삭제"""
     event = get_event(event_id)
@@ -170,11 +178,13 @@ def add_task(
     return tid
 
 
+@transactional
 def complete_task(task_id: str):
     """할일 완료"""
     conn = _get_conn()
     cur = conn.cursor()
     now = _now_iso()
+    cur.execute(Q("DELETE FROM alarms WHERE task_id = ? AND is_triggered = 0"), (task_id,))
     cur.execute(
         Q("UPDATE tasks SET is_completed = 1, completed_at = ?, updated_at = ? WHERE id = ?"),
         (now, now, task_id),
@@ -182,6 +192,7 @@ def complete_task(task_id: str):
     conn.commit()
     conn.close()
 
+@transactional
 def update_task(task_id: str, **kwargs):
     """할일 수정."""
     allowed = ("title", "description", "due_at", "priority", "is_completed", "completed_at")
@@ -190,19 +201,34 @@ def update_task(task_id: str, **kwargs):
         return
     conn = _get_conn()
     cur = conn.cursor()
+    cur.execute(Q("SELECT due_at FROM tasks WHERE id = ?"), (task_id,))
+    original = fetchone(cur)
     set_clause = ", ".join(f"{k} = ?" for k, _ in updates)
     set_clause += ", updated_at = ?"
     values = [v for _, v in updates] + [_now_iso(), task_id]
     cur.execute(Q(f"UPDATE tasks SET {set_clause} WHERE id = ?"), values)
+    if original and "due_at" in kwargs and kwargs["due_at"] != original["due_at"]:
+        cur.execute(Q("SELECT id, trigger_at FROM alarms WHERE task_id = ? AND is_triggered = 0"),(task_id,))
+        linked = fetchall(cur)
+        old_due = datetime.fromisoformat(original["due_at"]) if original["due_at"] else None
+        new_due = datetime.fromisoformat(kwargs["due_at"]) if kwargs["due_at"] else None
+        for alarm in linked:
+            trigger = datetime.fromisoformat(alarm["trigger_at"]) + (new_due-old_due) if old_due and new_due else None
+            if trigger is None or trigger <= now_local():
+                cur.execute(Q("DELETE FROM alarms WHERE id = ?"),(alarm["id"],))
+            else:
+                cur.execute(Q("UPDATE alarms SET trigger_at = ?, updated_at = ? WHERE id = ?"),(trigger.isoformat(timespec="seconds"),_now_iso(),alarm["id"]))
     conn.commit()
     conn.close()
 
 
 
+@transactional
 def delete_task(task_id: str):
     """할일 삭제"""
     conn = _get_conn()
     cur = conn.cursor()
+    cur.execute(Q("DELETE FROM alarms WHERE task_id = ?"), (task_id,))
     cur.execute(Q("DELETE FROM tasks WHERE id = ?"), (task_id,))
     conn.commit()
     conn.close()
@@ -427,7 +453,14 @@ def delete_alarm(alarm_id: str):
     """알람 삭제"""
     conn = _get_conn()
     cur = conn.cursor()
-    cur.execute(Q("DELETE FROM alarms WHERE id = ?"), (alarm_id,))
+    cur.execute(Q("SELECT alarm_type, dedupe_key FROM alarms WHERE id = ?"),(alarm_id,))
+    alarm=fetchone(cur)
+    if alarm and alarm["alarm_type"]=="schedule_reminder" and str(alarm["dedupe_key"] or "").startswith("schedule_reminder:"):
+        # Keep a hidden cancellation record so calendar synchronization does
+        # not recreate a reminder the owner explicitly removed.
+        cur.execute(Q("UPDATE alarms SET is_triggered = 1, source_text = ?, updated_at = ? WHERE id = ?"),("cancelled_by_user",_now_iso(),alarm_id))
+    else:
+        cur.execute(Q("DELETE FROM alarms WHERE id = ?"), (alarm_id,))
     conn.commit()
     conn.close()
 
