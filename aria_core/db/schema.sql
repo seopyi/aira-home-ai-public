@@ -65,6 +65,8 @@ CREATE TABLE IF NOT EXISTS tracked_goals (
     reminder_interval_days INTEGER DEFAULT 3,
     preferred_time TEXT DEFAULT '19:00',
     next_reminder_at TEXT,
+    reminder_delivery_mode TEXT NOT NULL DEFAULT 'notification',
+    pending_checkin_at TEXT,
     last_reminded_at TEXT,
     paused_until TEXT,
     completed_at TEXT,
@@ -94,6 +96,13 @@ CREATE TABLE IF NOT EXISTS goal_checkins (
 CREATE INDEX IF NOT EXISTS idx_goal_checkins_goal_created
     ON goal_checkins(goal_id, created_at);
 
+CREATE TABLE IF NOT EXISTS home_settings (
+    user_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL DEFAULT 'home' CHECK (mode IN ('home','away')),
+    last_goal_voice_at TEXT,
+    updated_at TEXT
+);
+
 -- 알람 (alarms)
 CREATE TABLE IF NOT EXISTS alarms (
     id TEXT PRIMARY KEY,
@@ -118,6 +127,8 @@ CREATE TABLE IF NOT EXISTS alarms (
     FOREIGN KEY (event_id) REFERENCES events(id),
     FOREIGN KEY (task_id) REFERENCES tasks(id)
 );
+
+
 
 CREATE INDEX IF NOT EXISTS idx_alarms_trigger ON alarms(trigger_at, is_triggered);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_alarms_user_dedupe
@@ -298,6 +309,8 @@ CREATE INDEX IF NOT EXISTS idx_api_usage_session  ON api_usage_logs(session_id);
 CREATE INDEX IF NOT EXISTS idx_api_usage_type     ON api_usage_logs(call_type);
 
 -- Google Calendar 연동 (예비)
+-- Explicitly recorded personal finances, separate from investment simulations.
+
 CREATE TABLE IF NOT EXISTS sync_sources (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,

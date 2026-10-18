@@ -36,10 +36,11 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from aria_core.time_utils import now_local, now_iso
-from typing import Optional
+from typing import Optional, Literal
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from .home_mode_api import router as home_mode_router
+from pydantic import BaseModel, Field
 
 from aria_core.db.calendar import (
     add_alarm,
@@ -93,6 +94,7 @@ from aria_core.db.chat_history import (
 )
 
 api_router = APIRouter(prefix="/api", tags=["app-api"])
+api_router.include_router(home_mode_router)
 
 DEFAULT_USER = "default"
 
@@ -195,10 +197,12 @@ class GoalIn(BaseModel):
     source_ref: Optional[str] = None
     target_at: Optional[str] = None
     reminder_enabled: bool = False
-    reminder_interval_days: int = 3
-    preferred_time: str = "19:00"
+    reminder_interval_days: int = Field(default=3,ge=1,le=30)
+    preferred_time: str = Field(default="19:00",pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    reminder_delivery_mode: Literal["notification","home_voice","both"] = "notification"
     next_reminder_at: Optional[str] = None
     user_id: str = DEFAULT_USER
+
 
 
 class GoalPatch(BaseModel):
@@ -209,10 +213,12 @@ class GoalPatch(BaseModel):
     status: Optional[str] = None
     progress_percent: Optional[int] = None
     reminder_enabled: Optional[bool] = None
-    reminder_interval_days: Optional[int] = None
-    preferred_time: Optional[str] = None
+    reminder_interval_days: Optional[int] = Field(default=None,ge=1,le=30)
+    preferred_time: Optional[str] = Field(default=None,pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    reminder_delivery_mode: Optional[Literal["notification","home_voice","both"]] = None
     next_reminder_at: Optional[str] = None
     paused_until: Optional[str] = None
+
 
 
 class GoalCheckinIn(BaseModel):

@@ -43,6 +43,7 @@ def sync_goal_reminder(goal_id: str) -> str | None:
             "kind": "goal_nudge",
             "goal_id": goal_id,
             "goal_title": title,
+            "goal_delivery_mode": goal.get("reminder_delivery_mode") or "notification",
         },
     )
 

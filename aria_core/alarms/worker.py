@@ -37,7 +37,8 @@ ARIA_TTS_BRIDGE_FALLBACK = _env_flag("ARIA_TTS_BRIDGE_FALLBACK", True)
 ARIA_TTS_BRIDGE_TIMEOUT_SEC = float(os.getenv("ARIA_TTS_BRIDGE_TIMEOUT_SEC", "8"))
 ARIA_TTS_BRIDGE_TOKEN = os.getenv("ARIA_TTS_BRIDGE_TOKEN", "").strip()
 ARIA_TTS_BRIDGE_URL = os.getenv("ARIA_TTS_BRIDGE_URL", "").strip()
-ARIA_ALLOW_PAID_AI = _env_flag("ARIA_ALLOW_PAID_AI", False)
+from aria_core.ai_policy import paid_ai_allowed
+ARIA_ALLOW_PAID_AI = paid_ai_allowed()
 TTS_ENABLED = _env_flag("TTS_ENABLED", True)
 USE_LOCAL_TTS = _env_flag("USE_LOCAL_TTS", False)
 
@@ -190,7 +191,7 @@ def _build_alarm_message(alarm: dict) -> str:
         return _build_sleep_briefing_message(alarm)
     if atype == "goal_nudge":
         title = str(alarm.get("title") or "목표").removeprefix("목표 확인:").strip()
-        return f"챙겨 달라고 한 '{title}' 목표가 있어요. 오늘 할 수 있는 만큼만 이어가 볼까요?"
+        return f"'{title}' 목표는 오늘 얼마나 진행했나요? 목표 탭에서 진행 내용이나 오늘 쉼을 기록해 주세요."
     title = alarm.get("title") or "알람 시간입니다."
     trigger_at = alarm.get("trigger_at") or ""
     try:
@@ -201,6 +202,8 @@ def _build_alarm_message(alarm: dict) -> str:
 
 
 def _should_deliver_alarm_audio(alarm: dict) -> bool:
+    from aria_core.home_audio import home_audio_allowed
+    if not home_audio_allowed(str(alarm.get("user_id") or "default")):return False
     delivery_mode = (alarm.get("delivery_mode") or "").strip()
     atype = (alarm.get("alarm_type") or "").strip()
     if delivery_mode == "notification":
@@ -240,6 +243,8 @@ def _deliver_via_tts_bridge(text: str) -> bool:
 
 
 def _deliver_alarm_audio(client: OpenAI | None, text: str) -> bool:
+    from aria_core.home_audio import home_audio_allowed
+    if not home_audio_allowed():return False
     if not TTS_ENABLED:
         return False
 
@@ -257,6 +262,46 @@ def _deliver_alarm_audio(client: OpenAI | None, text: str) -> bool:
     except Exception as exc:
         logger.error("Direct TTS playback failed: %s", exc)
         return False
+
+
+def deliver_goal_checkin(alarm: dict, client=None) -> bool:
+    """One due check, deferred while away/quiet; never report progress for users."""
+    from aria_core.db.calendar import get_alarm
+    from aria_core.db.goals import get_goal, request_checkin, mark_reminder_delivered
+    from aria_core.goals.service import goal_id_from_alarm
+    from aria_core.db.home_mode import claim_goal_voice
+    from aria_core.db.connection import atomic
+    owner = str(alarm.get("user_id") or "default")
+    identity = goal_id_from_alarm(alarm)
+    current = get_alarm(alarm["id"])
+    goal = get_goal(identity, user_id=owner) if identity else None
+    if (not current or current.get("is_triggered")
+            or current.get("trigger_at") != alarm.get("trigger_at")
+            or current["trigger_at"] > now_iso()):
+        return False
+    if not goal or goal.get("status") != "active" or not goal.get("reminder_enabled"):
+        mark_alarm_triggered(alarm["id"])
+        return False
+    request_checkin(identity, user_id=owner, requested_at=str(current["trigger_at"]))
+    mode = goal.get("reminder_delivery_mode") or "notification"
+    wants_voice = mode in {"home_voice", "both"}
+    voice_ready = claim_goal_voice(owner) if wants_voice else False
+    if mode == "home_voice" and not voice_ready:
+        return False
+    if voice_ready:
+        from aria_core.home_audio import home_audio_allowed
+        spoken = _deliver_alarm_audio(client, _build_alarm_message(current))
+        if mode == "home_voice" and (not spoken or not home_audio_allowed(owner)):
+            return False
+    if mode in {"notification", "both"} and _HAS_FCM:
+        try:
+            _fcm.alarm_event(current)
+        except Exception:
+            logger.warning("Goal push unavailable; pending check remains in the mobile goal list")
+    with atomic():
+        mark_alarm_triggered(current["id"])
+        mark_reminder_delivered(identity, delivered_at=now_iso())
+    return True
 
 
 def run_loop(poll_interval: int = 10):
@@ -285,6 +330,9 @@ def run_loop(poll_interval: int = 10):
             if pending:
                 logger.info("Found %d pending alarms (<= %s)", len(pending), current_iso)
             for alarm in pending:
+                if alarm.get("alarm_type")=="goal_nudge":
+                    deliver_goal_checkin(alarm,client)
+                    continue
                 msg = _build_alarm_message(alarm)
                 atype = (alarm.get("alarm_type") or "").strip()
                 logger.info("Trigger alarm id=%s type=%r title=%r", alarm["id"], atype, alarm.get("title"))
@@ -308,6 +356,10 @@ def run_loop(poll_interval: int = 10):
                         logger.warning("FCM send failed: %s", exc)
 
                 if atype == "wake_up":
+                    from aria_core.home_audio import home_audio_allowed
+                    if not home_audio_allowed(str(alarm.get("user_id") or "default")):
+                        mark_alarm_triggered(alarm["id"])
+                        continue
                     # 카메라 감지 + 모닝 브리핑 연결
                     try:
                         from smart_alarm import handle_wake_up_alarm
@@ -338,17 +390,6 @@ def run_loop(poll_interval: int = 10):
                         )
                 elif atype == "wake_up_follow":
                     mark_alarm_triggered(alarm["id"])
-                elif atype == "goal_nudge":
-                    mark_alarm_triggered(alarm["id"])
-                    try:
-                        from aria_core.db.goals import mark_reminder_delivered
-                        from aria_core.goals.service import goal_id_from_alarm
-
-                        goal_id = goal_id_from_alarm(alarm)
-                        if goal_id:
-                            mark_reminder_delivered(goal_id, delivered_at=current_iso)
-                    except Exception as exc:
-                        logger.warning("Goal reminder state update failed: %s", exc)
                 else:
                     mark_alarm_triggered(alarm["id"])
             time.sleep(poll_interval)

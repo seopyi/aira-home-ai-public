@@ -11,6 +11,7 @@ from aria_core.time_utils import now_local
 DEFAULT_USER = "default"
 VALID_STATUSES = {"active", "paused", "completed", "archived"}
 VALID_SOURCES = {"conversation", "ios", "android", "website", "obsidian", "api"}
+VALID_DELIVERY_MODES = {"notification", "home_voice", "both"}
 
 
 def _safe_datetime(value: str | None) -> datetime | None:
@@ -73,10 +74,13 @@ def add_goal(
     reminder_interval_days: int = 3,
     preferred_time: str = "19:00",
     next_reminder_at: str | None = None,
+    reminder_delivery_mode: str = "notification",
 ) -> str:
     clean_title = str(title or "").strip()
     if not clean_title:
         raise ValueError("goal title is required")
+    if reminder_delivery_mode not in VALID_DELIVERY_MODES:
+        raise ValueError("목표 확인 방식을 선택해 주세요.")
 
     if source_ref:
         existing = get_goal_by_source_ref(
@@ -95,6 +99,7 @@ def add_goal(
                 reminder_interval_days=reminder_interval_days,
                 preferred_time=preferred_time,
                 next_reminder_at=next_reminder_at,
+                reminder_delivery_mode=reminder_delivery_mode,
             )
             return str((updated or existing)["id"])
 
@@ -116,8 +121,8 @@ def add_goal(
             """INSERT INTO tracked_goals (
                id, user_id, title, description, source, source_ref, target_at,
                status, progress_percent, reminder_enabled, reminder_interval_days,
-               preferred_time, next_reminder_at, created_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?)"""
+               preferred_time, next_reminder_at, reminder_delivery_mode, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?, ?)"""
         ),
         (
             goal_id,
@@ -131,6 +136,7 @@ def add_goal(
             interval,
             reminder_time,
             next_at,
+            reminder_delivery_mode,
             timestamp,
             timestamp,
         ),
@@ -210,6 +216,8 @@ def update_goal(goal_id: str, *, user_id: str | None = None, **changes: Any) -> 
         "preferred_time",
         "next_reminder_at",
         "paused_until",
+        "reminder_delivery_mode",
+        "pending_checkin_at",
     }
     values = {key: value for key, value in changes.items() if key in allowed}
     if "title" in values:
@@ -226,24 +234,32 @@ def update_goal(goal_id: str, *, user_id: str | None = None, **changes: Any) -> 
         values["reminder_interval_days"] = _safe_interval(values["reminder_interval_days"])
     if "preferred_time" in values:
         values["preferred_time"] = _safe_preferred_time(values["preferred_time"])
+    if any(key in values and values[key]!=existing.get(key) for key in ("preferred_time","reminder_interval_days","reminder_delivery_mode")):
+        values["pending_checkin_at"]=None
+    if values.get("reminder_delivery_mode",existing.get("reminder_delivery_mode")) not in VALID_DELIVERY_MODES:
+        raise ValueError("목표 확인 방식을 선택해 주세요.")
 
     resulting_enabled = bool(values.get("reminder_enabled", existing.get("reminder_enabled")))
     interval = int(values.get("reminder_interval_days", existing.get("reminder_interval_days") or 3))
     preferred = str(values.get("preferred_time", existing.get("preferred_time") or "19:00"))
     if not resulting_enabled:
         values["next_reminder_at"] = None
-    elif not _safe_datetime(values.get("next_reminder_at", existing.get("next_reminder_at"))):
+    elif (not _safe_datetime(values.get("next_reminder_at", existing.get("next_reminder_at")))
+          or any(key in values and values[key]!=existing.get(key) for key in ("preferred_time","reminder_interval_days"))
+          or ("reminder_enabled" in values and not existing.get("reminder_enabled"))):
         values["next_reminder_at"] = _next_reminder_at(
             interval_days=interval,
             preferred_time=preferred,
         )
 
     status = str(values.get("status", existing.get("status") or "active"))
+    if not resulting_enabled or status!="active":values["pending_checkin_at"]=None
     progress = int(values.get("progress_percent", existing.get("progress_percent") or 0))
     if status == "completed" or progress >= 100:
         values["status"] = "completed"
         values["progress_percent"] = 100
         values["completed_at"] = now_iso()
+        values["pending_checkin_at"] = None
         values["reminder_enabled"] = 0
         values["next_reminder_at"] = None
     elif status == "active":
@@ -293,7 +309,9 @@ def add_checkin(
     )
     conn.commit()
     conn.close()
-    changes: dict[str, Any] = {}
+    changes: dict[str, Any] = {"pending_checkin_at":None}
+    if goal.get("reminder_enabled"):
+        changes["next_reminder_at"]=_next_reminder_at(interval_days=int(goal.get("reminder_interval_days") or 3),preferred_time=str(goal.get("preferred_time") or "19:00"))
     if progress is not None:
         changes["progress_percent"] = progress
     if progress == 100 or event_type == "completed":
@@ -301,6 +319,15 @@ def add_checkin(
     if changes:
         return update_goal(goal_id, user_id=user_id, **changes)
     return get_goal(goal_id, user_id=user_id)
+
+
+def request_checkin(goal_id: str, *, user_id: str, requested_at: str) -> None:
+    conn=get_conn()
+    try:
+        cur=conn.cursor()
+        cur.execute(Q("UPDATE tracked_goals SET pending_checkin_at = COALESCE(pending_checkin_at, ?) WHERE id = ? AND user_id = ? AND status = 'active' AND reminder_enabled = 1"),(requested_at,goal_id,user_id))
+        conn.commit()
+    finally:conn.close()
 
 
 def list_checkins(goal_id: str, *, user_id: str = DEFAULT_USER, limit: int = 30) -> list[dict[str, Any]]:
@@ -341,6 +368,7 @@ def mark_reminder_delivered(goal_id: str, *, delivered_at: str | None = None) ->
     )
     conn.commit()
     conn.close()
+    _sync_reminder_safely(goal_id)
     return get_goal(goal_id)
 
 

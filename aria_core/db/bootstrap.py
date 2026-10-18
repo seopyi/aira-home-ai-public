@@ -36,6 +36,8 @@ def init_db():
                 conn = get_conn()
                 cur = conn.cursor()
         for stmt in [
+            "ALTER TABLE tracked_goals ADD COLUMN IF NOT EXISTS reminder_delivery_mode TEXT NOT NULL DEFAULT 'notification'",
+            "ALTER TABLE tracked_goals ADD COLUMN IF NOT EXISTS pending_checkin_at TEXT",
             "ALTER TABLE alarms ADD COLUMN IF NOT EXISTS delivery_mode TEXT DEFAULT 'notification'",
             "ALTER TABLE alarms ADD COLUMN IF NOT EXISTS reason TEXT",
             "ALTER TABLE alarms ADD COLUMN IF NOT EXISTS source_text TEXT",
@@ -76,6 +78,10 @@ def init_db():
             ("default", "사용자"),
         )
         # 알람 escalation 컬럼 마이그레이션
+        goal_columns={r[1] for r in conn.execute("PRAGMA table_info(tracked_goals)")}
+        for column, definition in (("reminder_delivery_mode","TEXT NOT NULL DEFAULT 'notification'"),("pending_checkin_at","TEXT")):
+            if column not in goal_columns:
+                conn.execute(f"ALTER TABLE tracked_goals ADD COLUMN {column} {definition}")
         cur = conn.cursor()
         cur.execute("PRAGMA table_info(alarms)")
         cols = [r[1] for r in cur.fetchall()]
