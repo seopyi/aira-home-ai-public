@@ -23,6 +23,12 @@ struct ContentView: View {
                 RetainedTabPanel(isActive: selectedTab == 2) { DayView(isActive: selectedTab == 2) }
                 RetainedTabPanel(isActive: selectedTab == 3) { InsightView(isActive: selectedTab == 3) }
                 RetainedTabPanel(isActive: selectedTab == 4) { GoalsView(isActive: selectedTab == 4) }
+                RetainedTabPanel(isActive: selectedTab == 5) {
+                    SitesView(isActive: selectedTab == 5, canAsk: !ariaVm.isSending) {
+                        selectedTab = 0
+                        _ = ariaVm.send("My website 지금 현황 알려줘")
+                    }
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .id(settings.connectionScope)
@@ -80,6 +86,7 @@ private struct AriaTabBar: View {
         ("waveform.path.ecg", "타임라인", 2),
         ("chart.xyaxis.line", "인사이트", 3),
         ("scope", "목표", 4),
+        ("globe", "내 사이트", 5)
     ]
 
     var body: some View {

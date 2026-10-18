@@ -51,6 +51,10 @@ class ServerStartupContractTests(unittest.TestCase):
             ("/api/tasks/{task_id}", "PATCH"),
             ("/api/alarms/{alarm_id}", "PATCH"),
             ("/api/home-mode", "GET"),
+            ("/api/finance/entries", "POST"),
+            ("/api/finance/card-bills", "POST"),
+            ("/api/finance/import", "POST"),
+            ("/api/finance/summary", "GET"),
             ("/api/goals", "GET"),
             ("/api/goals", "POST"),
             ("/api/goals/{goal_id}", "PATCH"),
@@ -81,6 +85,8 @@ class ServerStartupContractTests(unittest.TestCase):
     def test_desktop_adapter_reuses_server_owned_api_router(self) -> None:
         self.assertIs(desktop_api_router, server_api_router)
 
+    def test_connected_sites_route_is_registered(self) -> None:
+        self.assertIn("get", app.openapi()["paths"]["/api/sites"])
 
 
 if __name__ == "__main__":

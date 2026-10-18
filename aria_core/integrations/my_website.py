@@ -169,3 +169,91 @@ def briefing_addition() -> str:
         return ""
     event = candidates[0]
     return f"참고할 외부 일정으로 {event.get('dateLabel')} '{event.get('name')}'가 있어요. 참석 일정으로 등록된 것은 아니며 비용은 {event.get('price') or '미확인'}예요."
+
+
+def _display_text(value: object, limit: int = 400) -> str:
+    return value.strip()[:limit] if isinstance(value, str) else ""
+
+
+def _public_link(value: object) -> str | None:
+    text = _display_text(value, 2048)
+    try:
+        url = urlsplit(text)
+        if url.scheme in {"http", "https"} and url.hostname and not url.username and not url.password:
+            return text
+    except ValueError:
+        pass
+    return None
+
+
+def _snapshot_time(value: object) -> str | None:
+    try:
+        parsed = datetime.fromisoformat(_display_text(value).replace("Z", "+00:00"))
+        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=APP_TIMEZONE)).isoformat(timespec="seconds")
+    except ValueError:
+        return None
+
+
+def site_snapshot() -> dict:
+    """Stable, read-only mobile contract; do not forward the upstream dashboard."""
+    result = {
+        "id": "my-website", "name": "My website", "status": "unavailable",
+        "message": "사이트에 연결하지 못했어요. 잠시 후 다시 확인해 주세요.",
+        "checked_at": now_local().replace(tzinfo=APP_TIMEZONE).isoformat(timespec="seconds"),
+        "source_updated_at": None, "counts": None,
+        "sources": [], "events": [], "signals": [],
+    }
+    if os.getenv("MY_WEBSITE_ENABLED", "true").lower() in {"false", "0", "off"}:
+        result.update(status="disabled", message="이 사이트의 연동이 꺼져 있어요.")
+        return result
+    dashboard = _read("/api/dashboard")
+    if dashboard is None:
+        return result
+    result["source_updated_at"] = _snapshot_time(dashboard.get("generatedAt"))
+    if dashboard.get("mode") == "offline":
+        result.update(status="offline", message="사이트는 연결됐지만 수집기가 오프라인이에요.")
+        return result
+    if dashboard.get("mode") not in {"live", "partial"}:
+        result["message"] = "사이트의 응답 형식을 확인해야 해요."
+        return result
+
+    sources = _rows(dashboard, "sources")
+    events = _rows(dashboard, "events")
+    signals = _rows(dashboard, "signals")
+    upcoming = event_candidates(dashboard, "행사")
+    healthy = sum(source.get("state") == "정상" for source in sources)
+    partial = dashboard.get("mode") == "partial" or healthy < len(sources)
+    result.update(
+        status="partial" if partial else "connected",
+        message=(f"수집 출처 {len(sources) - healthy}개를 확인해 주세요." if healthy < len(sources)
+                 else "일부 데이터가 아직 준비되지 않았어요." if partial
+                 else "사이트의 수집 현황을 확인했어요."),
+        counts={"sources_total": len(sources), "sources_healthy": healthy,
+                "events_total": len(events), "upcoming_events": len(upcoming), "signals_total": len(signals)},
+    )
+    for index, source in enumerate(sources[:100]):
+        count = source.get("itemCount")
+        result["sources"].append({
+            "id": f"source-{index}", "name": _display_text(source.get("name")) or "이름 없는 출처",
+            "state": _display_text(source.get("state")) or "상태 미확인",
+            "last_checked": _display_text(source.get("lastChecked")) or None,
+            "item_count": count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else None,
+        })
+    result["sources"].sort(key=lambda source: source["state"] == "정상")
+    for index, event in enumerate(upcoming[:20]):
+        result["events"].append({
+            "id": f"event-{index}", "name": _display_text(event.get("name")) or "이름 없는 행사",
+            "source": _display_text(event.get("source")), "category": _display_text(event.get("category")),
+            "date_label": _display_text(event.get("dateLabel")),
+            "place": _display_text(event.get("place")) or "장소 미확인",
+            "price": _display_text(event.get("price")) or "비용 미확인",
+            "uncertainty": _display_text(event.get("uncertainty"), 800),
+            "official_url": _public_link(event.get("officialUrl")),
+        })
+    for index, signal in enumerate(signals[:8]):
+        result["signals"].append({
+            "id": f"signal-{index}", "title": _display_text(signal.get("title")) or "제목 없는 항목",
+            "summary": _display_text(signal.get("summary"), 1000),
+            "updated_at": _display_text(signal.get("updatedAt")),
+        })
+    return result

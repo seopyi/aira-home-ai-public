@@ -120,6 +120,10 @@ struct AriaAPI {
         return try JSONDecoder().decode(HealthResponse.self, from: data)
     }
 
+    func connectedSites() async throws -> ConnectedSitesResponse {
+        let data = try await fetch("api/sites")
+        return try JSONDecoder().decode(ConnectedSitesResponse.self, from: data)
+    }
 
     func today(userId: String? = nil) async throws -> [String: Any] {
         try await getDict("api/today", params: ["user_id": userId ?? self.userId])

@@ -42,6 +42,7 @@ from typing import Optional, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 from .home_mode_api import router as home_mode_router
+from .sites_api import router as sites_router
 
 from aria_core.db.calendar import (
     add_alarm,
@@ -101,6 +102,7 @@ from aria_core.db.chat_history import (
 
 api_router = APIRouter(prefix="/api", tags=["app-api"])
 api_router.include_router(home_mode_router)
+api_router.include_router(sites_router)
 
 DEFAULT_USER = "default"
 
