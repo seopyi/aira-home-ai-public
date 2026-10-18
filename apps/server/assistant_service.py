@@ -3138,6 +3138,15 @@ def _match_rule(text: str, user_id: str, session_id: str | None = None) -> tuple
         return "personal_briefing", (briefing + " " + personal_finance_briefing(user_id), False)
     if is_finance_request(text):
         return "finance", handle_finance_text(text, user_id)
+    external_events = bool(re.search(r"세미나|컨퍼런스|전시회|행사", text))
+    event_action = bool(re.search(r"추가|등록|취소|삭제|지워|옮겨|미뤄|알람|알림|타이머|\d+\s*(?:분|시간)\s*(?:뒤|후)", text))
+    own_event_query = bool(re.search(r"내\s*(?:오늘|내일)?\s*(?:세미나|행사|전시회).*(?:일정|약속)", text))
+    if external_events and not event_action and not own_event_query and re.search(r"추천|뭐|목록|있어|알려|찾아|보여", text):
+        from aria_core.integrations.my_website import events_text
+        return "my_website_events", (events_text(text), False)
+    if re.search(r"my\s*[- ]?website|마이\s*웹사이트|내\s*웹사이트", text, re.I) and re.search(r"현황|상태|어때|브리핑|요약|알려|돌아가", text):
+        from aria_core.integrations.my_website import website_status_text
+        return "my_website_status", (website_status_text(), False)
     diagnostics_keywords = (
         "서버 진단",
         "시스템 진단",

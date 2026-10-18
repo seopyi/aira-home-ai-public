@@ -228,7 +228,8 @@ def format_today_briefing(snapshot: dict[str, Any]) -> str:
 
 def build_today_briefing_text(user_id: str = "default") -> str:
     snapshot = build_today_schedule_snapshot(user_id=user_id)
-    return format_today_briefing(snapshot)
+    from aria_core.integrations.my_website import briefing_addition
+    return " ".join(part for part in (format_today_briefing(snapshot), briefing_addition()) if part)
 
 
 def build_date_briefing_text(target: date, user_id: str = "default") -> str:

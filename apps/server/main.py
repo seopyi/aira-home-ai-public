@@ -82,6 +82,7 @@ def health() -> dict[str, object]:
 def capabilities() -> dict[str, object]:
     return {
         "server_owned": [
+            "my-website-read-integration",
             "personal-finance-ledger",
             "csv-finance-import",
             "private-life-briefing",
