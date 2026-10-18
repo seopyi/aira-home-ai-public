@@ -1,0 +1,11 @@
+{
+  "name": "ARIA 홈 비서",
+  "short_name": "ARIA",
+  "lang": "ko",
+  "start_url": "/web",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f4f5f8",
+  "theme_color": "#182841",
+  "icons": [{"src": "/web-assets/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}]
+}

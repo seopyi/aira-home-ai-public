@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 from .agenda_service import build_today_briefing_text, build_today_schedule_snapshot
 from .assistant_service import respond_to_user_text, stream_assistant_response
@@ -19,6 +20,8 @@ from .maintenance_service import build_server_diagnostics
 from .runtime import runtime_snapshot, start_runtime_services
 from .sqlite_backup import backup_runtime_config, create_backup, list_backups
 from .usage_service import build_usage_dashboard_html, get_usage_dashboard_data
+from .web_dashboard import WEB_DIR, dashboard_html
+from .security import is_direct_local_request, is_local_management_path
 
 from .api_router import api_router  # noqa: E402
 from .finance_service import is_finance_request, require_finance_access, router as finance_router
@@ -45,12 +48,27 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+@app.middleware("http")
+async def private_uncached_responses(request, call_next):
+    if is_local_management_path(request.url.path) and not is_direct_local_request(request):
+        response = JSONResponse(status_code=403, content={"detail": "관리 기능은 이 Mac에서만 사용할 수 있어요."})
+    else:
+        response = await call_next(request)
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Frame-Options"] = "DENY"
+    return response
 
 
 app.include_router(api_router)
 app.include_router(finance_router)
+app.mount("/web-assets", StaticFiles(directory=WEB_DIR), name="web-assets")
 
 
+@app.get("/web", response_class=HTMLResponse)
+def web_dashboard() -> HTMLResponse:
+    return HTMLResponse(dashboard_html(), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/")
