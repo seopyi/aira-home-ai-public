@@ -51,31 +51,45 @@ struct HomeModeCard: View {
     var isActive = true
     @StateObject private var vm = HomeModeViewModel()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
+    @ObservedObject private var reminders = MobileReminderCoordinator.shared
     private let timer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("집 아리아", systemImage: vm.state?.mode == "away" ? "speaker.slash.fill" : "house.fill").font(.system(size: 14, weight: .semibold))
+                Label("아리아 안내 모드", systemImage: vm.state?.mode == "away" ? "iphone.radiowaves.left.and.right" : "house.fill").font(.system(size: 13, weight: .medium))
                 Spacer()
                 if vm.isSaving { ProgressView().tint(AriaTheme.mint) }
             }
-            HStack(spacing: 8) { modeButton("집에 있어요", mode: "home", symbol: "house"); modeButton("외출 중", mode: "away", symbol: "figure.walk") }
-            Text(vm.state?.mode == "away" ? "집에서는 말하지 않아요. 귀가하면 ‘집에 있어요’를 눌러 주세요." : vm.state == nil ? "집 상태를 확인하는 중이에요." : "집 음성 안내가 켜져 있어요. 목표 확인은 목표별로 설정해요.")
+            HStack(spacing: 4) { modeButton("집에 있어요", mode: "home", symbol: "house"); modeButton("외출 중", mode: "away", symbol: "figure.walk") }
+                .padding(4).background(Capsule().strokeBorder(AriaTheme.hairline, lineWidth: 1))
+            Text(vm.state?.mode == "away" ? "외출 중에는 휴대폰 알림으로 알려줘요. 귀가하면 ‘집에 있어요’를 눌러 주세요." : vm.state == nil ? "집 상태를 확인하는 중이에요." : "자동 알림은 집에서 음성으로 안내해요. 주말에도 선택한 모드를 따라요.")
                 .font(.system(size: 11)).foregroundColor(AriaTheme.textSecondary)
+            Text(reminders.message).font(.system(size: 11)).foregroundColor(AriaTheme.textSecondary)
+                .accessibilityIdentifier("mobile-reminder-status")
+            HStack(spacing: 16) {
+                if reminders.needsPermission {
+                    Button("알림 켜기") { Task { await reminders.enable() } }
+                    Button("알림 설정") { if let url = URL(string: "app-settings:") { openURL(url) } }
+                }
+                Button("알림 테스트") { Task { await reminders.test() } }.accessibilityIdentifier("test-mobile-reminder")
+                Button("다시 확인") { Task { await reminders.refresh() } }
+            }.font(.system(size: 12)).foregroundColor(AriaTheme.mint)
             if let error = vm.error { Text(error).font(.system(size: 11)).foregroundColor(AriaTheme.rose); Button("다시 확인") { Task { await vm.refresh() } }.font(.system(size: 12)) }
         }
-        .foregroundColor(AriaTheme.textPrimary).padding(16).background(RoundedRectangle(cornerRadius: 18).fill(AriaTheme.surface))
+        .foregroundColor(AriaTheme.textPrimary).padding(16).ariaSurface()
         .task { await vm.refresh() }
         .onReceive(timer) { _ in if scenePhase == .active && isActive { Task { await vm.refresh() } } }
         .onChange(of: scenePhase) { _, phase in if phase == .active && isActive { Task { await vm.refresh() } } }
+        .onChange(of: vm.state?.mode) { _, mode in if let mode { Task { await reminders.modeChanged(mode) } } }
     }
 
     private func modeButton(_ label: String, mode: String, symbol: String) -> some View {
         Button { Task { await vm.select(mode) } } label: {
-            Label(label, systemImage: symbol).font(.system(size: 13, weight: .medium)).frame(maxWidth: .infinity).padding(.vertical, 10)
+            Label(label, systemImage: symbol).font(.system(size: 13, weight: .medium)).frame(maxWidth: .infinity).frame(minHeight: 40)
                 .foregroundColor(vm.state?.mode == mode ? .black : AriaTheme.textSecondary)
-                .background(Capsule().fill(vm.state?.mode == mode ? AriaTheme.mint : AriaTheme.surface2))
+                .background(Capsule().fill(vm.state?.mode == mode ? AriaTheme.mint.opacity(0.9) : Color.clear))
         }
         .buttonStyle(.plain).disabled(vm.isSaving || vm.state == nil).accessibilityIdentifier("home-mode-\(mode)")
     }

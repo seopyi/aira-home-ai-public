@@ -15,6 +15,23 @@ extension Notification.Name {
     static let ariaOpenDestination = Notification.Name("aria.openDestination")
 }
 
+@MainActor
+final class PracticeNotificationRoute {
+    struct Request { let error: String?; let action: String }
+    static let shared = PracticeNotificationRoute()
+    private var pending: Request?
+
+    func open(error: String?, action: String = "open_goals") {
+        pending = Request(error: error, action: action)
+        NotificationCenter.default.post(name: .ariaOpenDestination, object: action, userInfo: error.map { ["error": $0] })
+    }
+
+    func take() -> Request? {
+        defer { pending = nil }
+        return pending
+    }
+}
+
 @main
 struct AiraHomeAIApp: App {
     #if os(iOS)
@@ -33,11 +50,25 @@ struct AiraHomeAIApp: App {
 #if os(iOS)
 class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
 
+    static var remotePushConfigured: Bool {
+        #if canImport(FirebaseCore) && canImport(FirebaseMessaging)
+        return Bundle.main.path(forResource: "GoogleService-Info", ofType: "plist") != nil
+        #else
+        return false
+        #endif
+    }
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        UNUserNotificationCenter.current().setNotificationCategories([
+            UNNotificationCategory(identifier: "ARIA_PRACTICE", actions: [
+                UNNotificationAction(identifier: "practice_done", title: "오늘 했어요", options: [.foreground]),
+                UNNotificationAction(identifier: "practice_rest", title: "오늘은 쉬기", options: [.foreground])
+            ], intentIdentifiers: [])
+        ])
         #if canImport(FirebaseCore) && canImport(FirebaseMessaging)
         if FirebaseApp.app() == nil,
            Bundle.main.path(forResource: "GoogleService-Info", ofType: "plist") != nil {
@@ -54,7 +85,7 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
             let granted = try await UNUserNotificationCenter.current().requestAuthorization(
                 options: [.alert, .sound, .badge]
             )
-            if granted {
+            if granted && remotePushConfigured {
                 await MainActor.run {
                     UIApplication.shared.registerForRemoteNotifications()
                 }
@@ -67,6 +98,7 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
     }
 
     private static func registerForRemoteNotificationsIfAuthorized() async {
+        guard remotePushConfigured else { return }
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         guard settings.authorizationStatus == .authorized
                 || settings.authorizationStatus == .provisional
@@ -116,6 +148,11 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
+        if let scope = notification.request.content.userInfo["source_scope"] as? String,
+           scope != AppSettings.shared.connectionScope {
+            completionHandler([])
+            return
+        }
         completionHandler([.banner, .sound, .badge])
     }
 
@@ -126,9 +163,32 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let userInfo = response.notification.request.content.userInfo
+        if let scope = userInfo["source_scope"] as? String, scope != AppSettings.shared.connectionScope {
+            completionHandler()
+            return
+        }
+        if userInfo["alarm_type"] as? String == "goal_nudge" {
+            Task { @MainActor in
+                var errorMessage: String?
+                if response.actionIdentifier == "practice_done" || response.actionIdentifier == "practice_rest" {
+                    let api = AriaAPI(baseUrl: AppSettings.shared.serverUrl)
+                    if let goalId = userInfo["goal_id"] as? String,
+                       userInfo["user_id"] as? String == api.userId,
+                       let day = userInfo["recorded_on"] as? String,
+                       day == GoalReminderClock.day(Date()) {
+                        do {
+                            _ = try await api.goalCheckin(goalId, eventType: response.actionIdentifier == "practice_done" ? "practice" : "rest", recordedOn: day)
+                        } catch { errorMessage = "기록을 저장하지 못했어요. 꾸준히 탭에서 다시 남겨 주세요. " + error.localizedDescription }
+                    } else { errorMessage = "이 알림의 날짜나 사용자가 달라요. 꾸준히 탭에서 오늘의 기록을 남겨 주세요." }
+                }
+                PracticeNotificationRoute.shared.open(error: errorMessage)
+                completionHandler()
+            }
+            return
+        }
         if let action = userInfo["action"] as? String, !action.isEmpty {
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: .ariaOpenDestination, object: action)
+            Task { @MainActor in
+                PracticeNotificationRoute.shared.open(error: nil, action: action)
             }
         }
         completionHandler()

@@ -6,6 +6,7 @@ struct ScheduleView: View {
     var isActive = true
     @StateObject private var vm = DayViewModel()
     @State private var displayMonth = ScheduleDateTools.startOfMonth(Date())
+    @State private var showSubscriptions = false
     @State private var showQuickAdd = false
     @State private var editingEvent: ScheduleEvent?
     @Environment(\.scenePhase) private var scenePhase
@@ -17,6 +18,17 @@ struct ScheduleView: View {
                 AriaTheme.bg.ignoresSafeArea()
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 0) {
+                        HStack {
+                            AriaWordmark()
+                            Spacer()
+                            Button { showSubscriptions = true } label: {
+                                Label("월정액", systemImage: "creditcard")
+                            }
+                            .buttonStyle(AriaPillButtonStyle())
+                            .accessibilityIdentifier("open-monthly-subscriptions")
+                        }
+                        .padding(.horizontal, AriaTheme.pageInset)
+                        .padding(.top, 6)
                         ScheduleHeader(
                             displayMonth: $displayMonth,
                             onToday: {
@@ -26,18 +38,18 @@ struct ScheduleView: View {
                                 vm.loadMonth(ScheduleDateTools.year(today), ScheduleDateTools.month(today))
                             }
                         )
-                            .padding(.horizontal, 28)
-                            .padding(.top, 20)
+                            .padding(.horizontal, AriaTheme.pageInset)
+                            .padding(.top, 10)
                         MonthFlowCalendar(
                             displayMonth: displayMonth,
                             selectedDate: vm.selectedDate,
                             counts: vm.monthEventCounts,
                             onSelect: { date in vm.selectDate(date) }
                         )
-                        .padding(.horizontal, 22)
+                        .padding(.horizontal, AriaTheme.pageInset)
                         .padding(.top, 18)
                         SelectedDaySummary(date: vm.selectedDate, state: vm.dayState)
-                            .padding(.horizontal, 28)
+                            .padding(.horizontal, AriaTheme.pageInset)
                             .padding(.top, 28)
                         MiniAgenda(state: vm.dayState, selectedDate: vm.selectedDate,
                                    onCompleteTask: { task in
@@ -49,9 +61,9 @@ struct ScheduleView: View {
                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { vm.loadDay(vm.selectedDate) }
                                    },
                                    onEditEvent: { event in editingEvent = event })
-                            .padding(.horizontal, 28)
+                            .padding(.horizontal, AriaTheme.pageInset)
                             .padding(.top, 18)
-                        Spacer().frame(height: 110)
+                        Spacer().frame(height: 88)
                     }
                 }
             }
@@ -68,12 +80,16 @@ struct ScheduleView: View {
                 .padding(.horizontal, 18)
                 .padding(.vertical, 11)
                 .background(Capsule().fill(AriaTheme.mint))
-                .shadow(color: AriaTheme.mint.opacity(0.45), radius: 12, y: 4)
+                .overlay(Capsule().strokeBorder(AriaTheme.mint.opacity(0.25), lineWidth: 1))
             }
             .buttonStyle(.plain)
             .padding(.trailing, 20)
-            .padding(.bottom, 96)
+            .padding(.bottom, 18)
             .opacity(showQuickAdd ? 0 : 1)
+        }
+        .sheet(isPresented: $showSubscriptions) {
+            MonthlySubscriptionsView(connectionScope: AppSettings.shared.connectionScope)
+                .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showQuickAdd) {
             EventEditorView(selectedDate: vm.selectedDate, onSaved: refreshAfterEdit)
@@ -125,27 +141,28 @@ private struct ScheduleHeader: View {
                 Text("캘린더 · 월간")
                     .font(AriaTheme.label())
                     .tracking(1.5)
-                    .foregroundColor(AriaTheme.mint)
+                    .foregroundColor(AriaTheme.gold)
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(ScheduleDateTools.monthTitle(displayMonth))
                         .accessibilityIdentifier("calendar-month")
-                        .font(AriaTheme.editorial(40))
+                        .font(AriaTheme.editorial(38))
                         .foregroundColor(AriaTheme.textPrimary)
                     Text(ScheduleDateTools.yearTitle(displayMonth))
-                        .font(AriaTheme.editorial(34))
+                        .font(AriaTheme.editorial(22))
                         .foregroundColor(AriaTheme.textDim)
                 }
             }
             Spacer()
-            HStack(spacing: 10) {
+            HStack(spacing: 0) {
                 Button("오늘", action: onToday)
-                    .font(AriaTheme.mono(10))
+                    .font(AriaTheme.caption())
+                    .frame(minWidth: 44, minHeight: 44)
                 Button(action: { displayMonth = ScheduleDateTools.addMonths(displayMonth, -1) }) {
-                    Image(systemName: "chevron.left")
+                    Image(systemName: "chevron.left").frame(width: 36, height: 44)
                 }
                 .accessibilityLabel("이전 달")
                 Button(action: { displayMonth = ScheduleDateTools.addMonths(displayMonth, 1) }) {
-                    Image(systemName: "chevron.right")
+                    Image(systemName: "chevron.right").frame(width: 36, height: 44)
                 }
                 .accessibilityLabel("다음 달")
             }
@@ -222,12 +239,13 @@ private struct MonthFlowCell: View {
                 ZStack {
                     Circle()
                         .fill(selected ? AriaTheme.mint : Color.clear)
-                        .shadow(color: selected ? AriaTheme.mint.opacity(0.6) : .clear, radius: 10)
+
                     Text("\(day)")
-                        .font(AriaTheme.editorial(17, weight: selected ? .medium : .light))
+                        .font(.system(size: 16, weight: selected ? .semibold : .regular, design: .rounded))
+                        .monospacedDigit()
                         .foregroundColor(selected ? AriaTheme.bg : AriaTheme.textPrimary)
                 }
-                .frame(width: 28, height: 28)  // 항상 고정 크기 — 선택 여부와 무관
+                .frame(width: 32, height: 32)  // 항상 고정 크기 — 선택 여부와 무관
                 HStack(spacing: 2) {
                     ForEach(0..<max(min(count, 5), 0), id: \.self) { index in
                         Circle()
@@ -239,7 +257,7 @@ private struct MonthFlowCell: View {
                 .frame(height: 4)
             }
             .frame(maxWidth: .infinity)
-            .aspectRatio(0.85, contentMode: .fit)
+            .frame(minHeight: 52)
             .overlay(Rectangle().fill(AriaTheme.hairline).frame(height: 1), alignment: .top)
             .opacity(inMonth ? 1 : 0.18)
         }
@@ -279,7 +297,7 @@ private struct SelectedDaySummary: View {
             return "불러오는 중"
         case .success(let events, let summary):
             let tasks = ScheduleDateTools.list(summary?["tasks"])
-            let alarms = ScheduleDateTools.list(summary?["alarms"])
+            let alarms = ScheduleDisplayData.alarms(summary)
             return "\(events.count + tasks.count + alarms.count)개 연결됨"
         case .error:
             return "연결 확인"
@@ -362,7 +380,7 @@ private struct MiniAgenda: View {
             AgendaItem(
                 time: ScheduleDateTools.shortTime($0["start_at"] as? String) ?? "종일",
                 title: ScheduleDateTools.title($0) ?? "일정",
-                tint: AriaTheme.mint,
+                tint: AriaTheme.gold,
                 kind: .event,
                 source: $0
             )
@@ -375,16 +393,16 @@ private struct MiniAgenda: View {
                     AgendaItem(
                         time: "할 일",
                         title: ScheduleDateTools.title($0) ?? "미완료 항목",
-                        tint: AriaTheme.gold,
+                        tint: AriaTheme.sage,
                         kind: .task,
                         source: $0
                     )
                 }
-            rows += ScheduleDateTools.list(summary?["alarms"]).prefix(3).map {
+            rows += ScheduleDisplayData.alarms(summary).prefix(3).map {
                 AgendaItem(
                     time: ScheduleDateTools.shortTime($0["trigger_at"] as? String) ?? "알림",
                     title: ScheduleDateTools.title($0) ?? "알림",
-                    tint: AriaTheme.rose,
+                    tint: AriaTheme.mint,
                     kind: .alarm,
                     source: $0
                 )
@@ -404,9 +422,9 @@ private struct AgendaLegend: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            if hasEvents  { LegendDot(color: AriaTheme.mint, label: "이벤트") }
-            if hasTasks   { LegendDot(color: AriaTheme.gold, label: "할 일") }
-            if hasAlarms  { LegendDot(color: AriaTheme.rose, label: "알람") }
+            if hasEvents  { LegendDot(color: AriaTheme.gold, label: "일정") }
+            if hasTasks   { LegendDot(color: AriaTheme.sage, label: "할 일") }
+            if hasAlarms  { LegendDot(color: AriaTheme.mint, label: "알림") }
             Spacer()
         }
     }
@@ -434,17 +452,19 @@ private struct AgendaRow: View {
     var body: some View {
         HStack(spacing: 16) {
             Text(item.time)
-                .font(AriaTheme.mono(11))
-                .foregroundColor(AriaTheme.textDim)
-                .frame(width: 44, alignment: .leading)
-            Circle()
-                .fill(item.tint)
-                .frame(width: 6, height: 6)
-            Text(item.title)
-                .font(.system(size: 14))
-                .foregroundColor(completing ? AriaTheme.textDim : AriaTheme.textPrimary)
-                .strikethrough(completing)
-                .lineLimit(2)
+                .font(AriaTheme.mono(12))
+                .foregroundColor(AriaTheme.textSecondary)
+                .frame(width: 48, alignment: .leading)
+            RoundedRectangle(cornerRadius: 2).fill(item.tint).frame(width: 3, height: 28)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(item.title)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(completing ? AriaTheme.textDim : AriaTheme.textPrimary)
+                    .strikethrough(completing).fixedSize(horizontal: false, vertical: true)
+                if let location = item.source["location"] as? String, !location.isEmpty {
+                    Text(location).font(.system(size: 12)).foregroundStyle(AriaTheme.textSecondary)
+                }
+            }
             Spacer()
             if item.kind == .task {
                 Button(action: {
@@ -454,12 +474,14 @@ private struct AgendaRow: View {
                     Image(systemName: completing ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 18))
                         .foregroundColor(completing ? AriaTheme.mint : AriaTheme.textDim)
+                        .frame(width: 44, height: 44)
                 }
+                .accessibilityLabel("완료: " + item.title)
                 .buttonStyle(.plain)
-            } else {
+            } else if item.kind == .event {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 12))
-                    .foregroundColor(AriaTheme.hairline)
+                    .foregroundColor(AriaTheme.textDim)
             }
         }
         .padding(.vertical, 14)
@@ -521,6 +543,14 @@ struct ErrorRow: View {
 
     var body: some View {
         Text(message).font(AriaTheme.body()).foregroundColor(AriaTheme.urgent.opacity(0.8)).padding(.top, 24)
+    }
+}
+
+enum ScheduleDisplayData {
+    static func alarms(_ summary: [String: Any]?) -> [[String: Any]] {
+        (summary?["alarms"] as? [[String: Any]] ?? []).filter {
+            $0["alarm_type"] as? String != "goal_nudge"
+        }
     }
 }
 

@@ -125,6 +125,7 @@ final class SitesViewModel: ObservableObject {
 struct SitesView: View {
     var isActive = true
     var canAsk = true
+    var onClose: (() -> Void)? = nil
     let onAsk: () -> Void
     @StateObject private var model = SitesViewModel()
     @Environment(\.scenePhase) private var scenePhase
@@ -133,7 +134,8 @@ struct SitesView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 22) {
+                    Text("내 사이트").font(AriaTheme.editorial(32)).foregroundStyle(AriaTheme.textPrimary)
                     Text("내가 만든 서비스의 소식을 한곳에서 확인해요.")
                         .font(AriaTheme.body()).foregroundStyle(AriaTheme.textSecondary)
                     if let error = model.error { SiteRefreshError(message: error) { Task { await model.refresh() } } }
@@ -152,12 +154,17 @@ struct SitesView: View {
                         ProgressView("사이트를 확인하고 있어요.").tint(AriaTheme.mint).frame(maxWidth: .infinity).padding(.top, 30)
                     }
                 }
-                .padding(20).padding(.bottom, 100)
+                .padding(AriaTheme.pageInset).padding(.bottom, 12)
             }
             .background(AriaTheme.bg)
-            .navigationTitle("내 사이트")
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarRole(.editor)
             .toolbarBackground(AriaTheme.bg, for: .navigationBar)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if let onClose { Button("닫기", action: onClose) } else { AriaWordmark() }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { Task { await model.refresh() } } label: { Image(systemName: "arrow.clockwise") }
                         .disabled(model.isLoading).accessibilityLabel("사이트 새로고침")
@@ -177,14 +184,17 @@ struct SitesView: View {
 private struct SiteSummaryCard: View {
     let site: ConnectedSite
     var showsChevron = false
+    var showsTitle = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Image(systemName: "globe").font(.title2).foregroundStyle(AriaTheme.mint)
-                Text(site.name).font(AriaTheme.heading()).foregroundStyle(AriaTheme.textPrimary)
-                Spacer()
-                if showsChevron { Image(systemName: "chevron.right").font(.caption).foregroundStyle(AriaTheme.textDim) }
+            if showsTitle {
+                HStack {
+                    Image(systemName: "globe").font(.system(size: 21, weight: .light)).foregroundStyle(AriaTheme.textSecondary)
+                    Text(site.name).font(AriaTheme.editorial(24)).foregroundStyle(AriaTheme.textPrimary)
+                    Spacer()
+                    if showsChevron { Image(systemName: "chevron.right").font(.caption).foregroundStyle(AriaTheme.textDim) }
+                }
             }
             HStack(spacing: 6) {
                 Circle().fill(site.statusColor).frame(width: 6, height: 6)
@@ -192,21 +202,19 @@ private struct SiteSummaryCard: View {
             }
             Text(site.message).font(AriaTheme.body()).foregroundStyle(AriaTheme.textSecondary)
             HStack(spacing: 12) {
-                metric("정상 출처", value: site.counts.map { "\($0.sourcesHealthy)/\($0.sourcesTotal)" } ?? "—")
-                metric("예정 행사", value: site.counts.map { "\($0.upcomingEvents)" } ?? "—")
-                metric("수집 소식", value: site.counts.map { "\($0.signalsTotal)" } ?? "—")
+                metric("관심 행사", value: site.counts.map { "\($0.upcomingEvents)" } ?? "—")
+                Rectangle().fill(AriaTheme.hairline).frame(width: 1, height: 48)
+                metric("관련 소식", value: site.counts.map { "\($0.signalsTotal)" } ?? "—")
             }
             Text("아리아 조회 · \(siteTime(site.checkedAt))")
                 .font(AriaTheme.caption()).foregroundStyle(AriaTheme.textDim)
         }
-        .padding(18)
-        .background(RoundedRectangle(cornerRadius: 18).fill(AriaTheme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(AriaTheme.hairline))
+        .padding(20).ariaSurface()
     }
 
     private func metric(_ title: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(value).font(.system(size: 22, weight: .semibold, design: .rounded)).foregroundStyle(AriaTheme.textPrimary)
+            Text(value).font(AriaTheme.editorial(36)).foregroundStyle(AriaTheme.textPrimary)
             Text(title).font(AriaTheme.caption()).foregroundStyle(AriaTheme.textSecondary)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -217,6 +225,7 @@ private struct SiteDetailView: View {
     @ObservedObject var model: SitesViewModel
     let canAsk: Bool
     let onAsk: () -> Void
+    @State private var showsAllSignals = false
     private var site: ConnectedSite? { model.response?.sites.first { $0.id == siteID } }
 
     var body: some View {
@@ -224,79 +233,94 @@ private struct SiteDetailView: View {
             VStack(alignment: .leading, spacing: 22) {
                 if let error = model.error { SiteRefreshError(message: error) { Task { await model.refresh() } } }
                 if let site {
-                    SiteSummaryCard(site: site)
+                    AriaWordmark()
+                    Text(site.name).font(AriaTheme.editorial(32))
+                    SiteSummaryCard(site: site, showsTitle: false)
                     if site.id == "my-website" {
-                        Button(action: onAsk) { Label("아리아에게 현황 물어보기", systemImage: "bubble.left.and.text.bubble.right") }
+                        Button(action: onAsk) { Label("현황 물어보기", systemImage: "bubble.left.and.text.bubble.right") }
                             .font(.system(size: 14, weight: .semibold)).foregroundStyle(AriaTheme.mint)
                             .frame(maxWidth: .infinity).padding(14)
-                            .background(RoundedRectangle(cornerRadius: 12).fill(AriaTheme.mintDim))
+                            .background(RoundedRectangle(cornerRadius: 13).strokeBorder(AriaTheme.mint.opacity(0.4)))
                             .disabled(!canAsk)
                             .accessibilityIdentifier("ask-about-site")
                     }
                     if let updated = site.sourceUpdatedAt {
                         Text("사이트 집계 기준 · \(siteTime(updated))").font(AriaTheme.caption()).foregroundStyle(AriaTheme.textSecondary)
                     }
-                    if !site.sources.isEmpty {
-                        DisclosureGroup("수집 출처 \(site.counts?.sourcesTotal ?? site.sources.count)개") {
-                            VStack(spacing: 14) {
-                                ForEach(site.sources) { source in
-                                    HStack(alignment: .top) {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(source.name).foregroundStyle(AriaTheme.textPrimary)
-                                            if let checked = source.lastChecked {
-                                                Text("확인 \(checked)").font(AriaTheme.caption()).foregroundStyle(AriaTheme.textDim)
-                                            }
-                                        }
-                                        Spacer()
-                                        VStack(alignment: .trailing, spacing: 4) {
-                                            Text(source.state).foregroundStyle(source.state == "정상" ? AriaTheme.mint : AriaTheme.gold)
-                                            if let count = source.itemCount { Text("\(count)건").font(AriaTheme.caption()).foregroundStyle(AriaTheme.textDim) }
-                                        }
-                                    }.font(.system(size: 12))
-                                }
-                            }.padding(.top, 14)
-                        }
-                        .font(AriaTheme.heading()).accessibilityIdentifier("site-sources")
-                    }
                     if site.counts != nil {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("앞으로 30일의 행사").font(AriaTheme.heading())
-                            Text("개인 일정에 자동으로 등록되지는 않아요. 참석 조건은 공식 안내에서 확인해 주세요.")
+                            AriaSectionHeading(title: "관심 행사", detail: "앞으로 30일")
+                            Text("개발·AI·금융·주거 지원 주제로 추렸어요. 참석 조건은 공식 안내에서 확인해 주세요.")
                                 .font(AriaTheme.caption()).foregroundStyle(AriaTheme.textSecondary)
                             if site.events.isEmpty {
-                                Text("확인된 예정 행사가 없어요.").font(AriaTheme.body()).foregroundStyle(AriaTheme.textSecondary)
+                                Text("관심 주제에 맞는 예정 행사가 없어요.").font(AriaTheme.body()).foregroundStyle(AriaTheme.textSecondary)
                             }
                             ForEach(site.events) { event in
-                                VStack(alignment: .leading, spacing: 8) {
-                                    Text(event.name).font(.system(size: 15, weight: .semibold))
-                                    Text(event.dateLabel).font(AriaTheme.body()).foregroundStyle(AriaTheme.mint)
-                                    Text("\(event.place) · \(event.price)").font(AriaTheme.caption()).foregroundStyle(AriaTheme.textSecondary)
-                                    if !event.source.isEmpty { Text(event.source).font(AriaTheme.caption()).foregroundStyle(AriaTheme.textDim) }
-                                    if !event.uncertainty.isEmpty { Text(event.uncertainty).font(AriaTheme.caption()).foregroundStyle(AriaTheme.gold) }
-                                    if let url = event.officialURL { Link("공식 안내 보기", destination: url).font(.system(size: 12, weight: .semibold)).foregroundStyle(AriaTheme.mint) }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(16)
-                                .background(RoundedRectangle(cornerRadius: 14).fill(AriaTheme.surface))
+                                SiteEventRow(event: event)
                             }
                         }
                         if !site.signals.isEmpty {
-                            VStack(alignment: .leading, spacing: 14) {
-                                Text("최근 수집 소식").font(AriaTheme.heading())
-                                ForEach(site.signals) { signal in
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Text(signal.title).font(.system(size: 14, weight: .semibold))
-                                        if !signal.summary.isEmpty { Text(signal.summary).font(AriaTheme.body()).foregroundStyle(AriaTheme.textSecondary) }
-                                        if !signal.updatedAt.isEmpty { Text(signal.updatedAt).font(AriaTheme.caption()).foregroundStyle(AriaTheme.textDim) }
+                            VStack(alignment: .leading, spacing: 12) {
+                                AriaSectionHeading(title: "관심 주제 소식")
+                                VStack(spacing: 0) {
+                                    ForEach(site.signals.prefix(showsAllSignals ? site.signals.count : 3)) { signal in
+                                        if signal.id != site.signals.first?.id {
+                                            Rectangle().fill(AriaTheme.hairline).frame(height: 1).padding(.horizontal, 16)
+                                        }
+                                        SiteSignalRow(signal: signal)
                                     }
-                                    .frame(maxWidth: .infinity, alignment: .leading).padding(16)
-                                    .background(RoundedRectangle(cornerRadius: 14).fill(AriaTheme.surface))
+                                    if site.signals.count > 3 {
+                                        Rectangle().fill(AriaTheme.hairline).frame(height: 1).padding(.horizontal, 16)
+                                        Button {
+                                            showsAllSignals.toggle()
+                                        } label: {
+                                            Text(showsAllSignals ? "접기" : "소식 \(site.signals.count - 3)개 더 보기")
+                                                .font(AriaTheme.body())
+                                                .frame(maxWidth: .infinity, minHeight: 48)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain).foregroundStyle(AriaTheme.mint)
+                                        .accessibilityIdentifier("toggle-site-signals")
+                                    }
                                 }
+                                .ariaSurface(radius: 14)
                             }
                         }
                     }
+                    if !site.sources.isEmpty {
+                        DisclosureGroup {
+                            VStack(alignment: .leading, spacing: 12) {
+                                ForEach(site.sources) { source in
+                                    HStack(alignment: .top, spacing: 12) {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(source.name).font(.system(size: 13)).foregroundStyle(AriaTheme.textSecondary)
+                                            if let checked = source.lastChecked {
+                                                Text(checked).font(AriaTheme.caption()).foregroundStyle(AriaTheme.textDim)
+                                            }
+                                        }
+                                        Spacer(minLength: 8)
+                                        Text(source.state).font(AriaTheme.caption()).foregroundStyle(AriaTheme.textSecondary)
+                                    }
+                                }
+                            }
+                            .padding(.top, 12)
+                        } label: {
+                            HStack {
+                                Text("수집 상태")
+                                Spacer(minLength: 8)
+                                if let counts = site.counts {
+                                    Text("\(counts.sourcesHealthy) / \(counts.sourcesTotal) 정상")
+                                }
+                            }
+                            .font(AriaTheme.caption()).foregroundStyle(AriaTheme.textDim)
+                            .frame(minHeight: 44)
+                        }
+                        .tint(AriaTheme.textDim)
+                        .accessibilityIdentifier("site-collection-status")
+                    }
                 }
             }
-            .foregroundStyle(AriaTheme.textPrimary).padding(20).padding(.bottom, 100)
+            .foregroundStyle(AriaTheme.textPrimary).padding(AriaTheme.pageInset).padding(.bottom, 12)
         }
         .background(AriaTheme.bg).navigationTitle(site?.name ?? "사이트")
         .navigationBarTitleDisplayMode(.inline)
@@ -311,6 +335,68 @@ private struct SiteDetailView: View {
     }
 }
 
+private struct SiteSignalRow: View {
+    let signal: SiteSignal
+    @State private var isExpanded = false
+
+    var body: some View {
+        Group {
+            if signal.summary.isEmpty {
+                headline
+            } else {
+                DisclosureGroup(isExpanded: $isExpanded) {
+                    Text(signal.summary)
+                        .font(AriaTheme.body()).foregroundStyle(AriaTheme.textSecondary)
+                        .lineSpacing(4).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 8)
+                } label: {
+                    headline
+                }
+                .tint(AriaTheme.textDim)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+        .accessibilityIdentifier("site-signal-\(signal.id)")
+    }
+
+    private var headline: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(signal.title)
+                .font(.system(size: 15, weight: .medium)).foregroundStyle(AriaTheme.textPrimary)
+                .lineLimit(isExpanded || signal.summary.isEmpty ? nil : 2)
+                .fixedSize(horizontal: false, vertical: true)
+            if !signal.updatedAt.isEmpty {
+                Text(signal.updatedAt).font(AriaTheme.caption()).foregroundStyle(AriaTheme.textDim)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct SiteEventRow: View {
+    let event: SiteEvent
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(event.dateLabel).font(AriaTheme.mono(12)).foregroundStyle(AriaTheme.gold)
+            Text(event.name).font(.system(size: 16, weight: .medium)).fixedSize(horizontal: false, vertical: true)
+            Text("\(event.place) · \(event.price)").font(.system(size: 12)).foregroundStyle(AriaTheme.textSecondary)
+            if !event.source.isEmpty { Text(event.source).font(AriaTheme.caption()).foregroundStyle(AriaTheme.textDim) }
+            if !event.uncertainty.isEmpty { Text(event.uncertainty).font(AriaTheme.caption()).foregroundStyle(AriaTheme.gold) }
+            if let url = event.officialURL {
+                Link(destination: url) {
+                    Label("공식 안내 보기", systemImage: "arrow.up.right")
+                        .font(.system(size: 12, weight: .medium)).frame(minHeight: 44)
+                }.foregroundStyle(AriaTheme.mint)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16).ariaSurface(radius: 14)
+    }
+}
+
 private struct SiteRefreshError: View {
     let message: String
     let retry: () -> Void
@@ -320,7 +406,7 @@ private struct SiteRefreshError: View {
             Button("다시 확인", action: retry).font(AriaTheme.body())
         }
         .frame(maxWidth: .infinity, alignment: .leading).padding(16)
-        .background(RoundedRectangle(cornerRadius: 14).fill(AriaTheme.surface))
+        .ariaSurface(radius: 14)
     }
 }
 

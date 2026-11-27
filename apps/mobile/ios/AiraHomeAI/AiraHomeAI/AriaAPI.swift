@@ -1,5 +1,9 @@
 import Foundation
 
+extension Notification.Name {
+    static let ariaDataChanged = Notification.Name("aria.dataChanged")
+}
+
 enum AriaError: LocalizedError {
     case invalidURL
     case invalidResponse
@@ -30,6 +34,47 @@ struct ConditionSummary: Decodable, Equatable {
     let total: Int?
     let label: String?
     let advice: String?
+    let basis: String?
+    let referenceMinutes: Int?
+    let sleepMinutes: Int?
+    let deficitMinutes: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case total, label, advice, basis
+        case referenceMinutes = "reference_minutes"
+        case sleepMinutes = "sleep_minutes"
+        case deficitMinutes = "deficit_minutes"
+    }
+
+    var estimatedTotal: Int? {
+        guard basis == "sleep_duration_v1", referenceMinutes == 420,
+              let minutes = sleepMinutes, (1...1440).contains(minutes),
+              deficitMinutes == max(0, 420 - minutes),
+              let total, (0...100).contains(total) else { return nil }
+        return total
+    }
+
+    var resultTitle: String {
+        guard let total = estimatedTotal else { return "컨디션 — · 수면 기록 필요" }
+        return "컨디션 \(total) · 수면 기록 기반 추정"
+    }
+
+    var durationResult: String? {
+        guard estimatedTotal != nil, let minutes = sleepMinutes else { return nil }
+        return "\(Self.durationText(minutes)) 잤어요."
+    }
+
+    var deficitResult: String {
+        guard estimatedTotal != nil, let minutes = deficitMinutes else { return "취침과 기상을 기록해 주세요." }
+        return minutes > 0 ? "7시간 기준보다 \(Self.durationText(minutes)) 부족해요." : "7시간 기준을 채웠어요."
+    }
+
+    private static func durationText(_ minutes: Int) -> String {
+        let hours = minutes / 60
+        let rest = minutes % 60
+        if hours == 0 { return "\(rest)분" }
+        return rest == 0 ? "\(hours)시간" : "\(hours)시간 \(rest)분"
+    }
 }
 
 struct SelfReportedCondition: Decodable, Equatable {
@@ -74,15 +119,21 @@ struct TodayStatusResponse: Decodable, Equatable {
     let condition: ConditionSummary?
     let selfReportedCondition: SelfReportedCondition?
     let waterCups: Int
+    let waterMl: Int?
+    let legacyWaterCups: Int?
     let lastSleep: SleepRecord?
     let latestWeight: WeightRecord?
+    var wakeAt: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case date, condition
         case selfReportedCondition = "self_reported_condition"
         case waterCups = "water_cups"
+        case waterMl = "water_ml"
+        case legacyWaterCups = "legacy_water_cups"
         case lastSleep = "last_sleep"
         case latestWeight = "latest_weight"
+        case wakeAt = "wake_at"
     }
 }
 
@@ -134,6 +185,60 @@ struct AriaAPI {
         return try JSONDecoder().decode(TodayStatusResponse.self, from: data)
     }
 
+    func dailyQuote() async throws -> DailyQuoteResponse {
+        let data = try await fetch("api/quotes/today", params: ["user_id": userId])
+        return try JSONDecoder().decode(DailyQuoteResponse.self, from: data)
+    }
+
+    func lifelogTimeline(date: String) async throws -> [String: Any] {
+        try await getDict("api/lifelog/timeline", params: ["user_id": userId, "date": date])
+    }
+
+    func dayPlan(date: String) async throws -> DayPlanResponse {
+        let data = try await fetch("api/day-plan", params: ["user_id": userId, "date": date])
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(DayPlanResponse.self, from: data)
+    }
+
+    func addDayPlanItem(date: String, title: String, requestID: UUID) async throws {
+        _ = try await request(method: "POST", path: "api/day-plan/items", body: [
+            "user_id": userId, "date": date, "title": title, "request_id": requestID.uuidString])
+    }
+
+    func checkDayPlanItem(_ id: String) async throws {
+        _ = try await request(method: "POST", path: "api/day-plan/items/\(Self.encodePathComponent(id))/check", body: ["user_id": userId])
+    }
+
+    func deleteDayPlanItem(_ id: String) async throws {
+        _ = try await request(method: "DELETE", path: "api/day-plan/items/\(Self.encodePathComponent(id))", params: ["user_id": userId], body: nil)
+    }
+
+    func shoppingList() async throws -> [ShoppingItem] {
+        let data = try await fetch("api/shopping", params: ["user_id": userId])
+        return try JSONDecoder().decode(ShoppingListResponse.self, from: data).items
+    }
+
+    func addShoppingItem(_ item: String, requestID: UUID) async throws {
+        _ = try await request(method: "POST", path: "api/shopping/items", body: [
+            "user_id": userId, "item": item, "request_id": requestID.uuidString,
+        ])
+    }
+
+    func checkShoppingItem(_ id: String, done: Bool) async throws {
+        _ = try await request(method: "PUT", path: "api/shopping/items/\(Self.encodePathComponent(id))/check",
+                              body: ["user_id": userId, "done": done])
+    }
+
+    func deleteShoppingItem(_ id: String) async throws {
+        _ = try await request(method: "DELETE", path: "api/shopping/items/\(Self.encodePathComponent(id))",
+                              params: ["user_id": userId], body: nil)
+    }
+
+    func saveDayPlanWake(date: String, enabled: Bool, time: String) async throws {
+        _ = try await request(method: "PUT", path: "api/day-plan/wake", body: [
+            "user_id": userId, "date": date, "enabled": enabled, "time": time])
+    }
+
     func listEvents(userId: String? = nil, days: Int = 7) async throws -> [[String: Any]] {
         try await getList("api/events", params: ["user_id": userId ?? self.userId, "days": "\(days)"])
     }
@@ -172,16 +277,18 @@ struct AriaAPI {
         try await request(method: "DELETE", path: "api/tasks/\(Self.encodePathComponent(taskId))", params: ["user_id": userId], body: nil)
     }
 
-    func listGoals(userId: String? = nil) async throws -> [[String: Any]] {
+    func listGoals(userId: String? = nil, includeArchived: Bool = false) async throws -> [[String: Any]] {
         try await getList("api/goals", params: [
             "user_id": userId ?? self.userId,
             "status": "",
-            "include_archived": "false",
+            "include_archived": includeArchived ? "true" : "false",
         ])
     }
 
     func createGoal(_ body: [String: Any]) async throws -> [String: Any] {
-        try await request(method: "POST", path: "api/goals", body: body)
+        var payload = body
+        payload["user_id"] = userId
+        return try await request(method: "POST", path: "api/goals", body: payload)
     }
 
     func homeMode(userId: String? = nil) async throws -> HomeModeState {
@@ -189,17 +296,25 @@ struct AriaAPI {
         return try JSONDecoder().decode(HomeModeState.self, from: data)
     }
 
+    func mobileReminders() async throws -> MobileReminderSnapshot {
+        let data = try await fetch("api/mobile/reminders", params: ["user_id": userId])
+        return try JSONDecoder().decode(MobileReminderSnapshot.self, from: data)
+    }
+
     func setHomeMode(_ mode: String, userId: String? = nil) async throws -> HomeModeState {
         let row = try await request(method: "PATCH", path: "api/home-mode", params: ["user_id": userId ?? self.userId], body: ["mode": mode])
         return try JSONDecoder().decode(HomeModeState.self, from: JSONSerialization.data(withJSONObject: row))
     }
 
-    func goalCheckin(_ goalId: String, note: String, eventType: String, userId: String? = nil) async throws -> [String: Any] {
-        try await request(method: "POST", path: "api/goals/\(goalId)/checkins", body: ["user_id": userId ?? self.userId, "note": note, "event_type": eventType])
+    func goalCheckin(_ goalId: String, note: String? = nil, eventType: String, userId: String? = nil, recordedOn: String? = nil) async throws -> [String: Any] {
+        var body: [String: Any] = ["user_id": userId ?? self.userId, "event_type": eventType]
+        if let note { body["note"] = note }
+        if let recordedOn { body["recorded_on"] = recordedOn }
+        return try await request(method: "POST", path: "api/goals/\(Self.encodePathComponent(goalId))/checkins", body: body)
     }
 
     func goalCheckins(_ goalId: String, userId: String? = nil) async throws -> [[String: Any]] {
-        try await getList("api/goals/\(goalId)/checkins", params: ["user_id": userId ?? self.userId])
+        try await getList("api/goals/\(Self.encodePathComponent(goalId))/checkins", params: ["user_id": userId ?? self.userId])
     }
 
     func updateGoal(
@@ -209,7 +324,7 @@ struct AriaAPI {
     ) async throws -> [String: Any] {
         try await request(
             method: "PATCH",
-            path: "api/goals/\(goalId)",
+            path: "api/goals/\(Self.encodePathComponent(goalId))",
             params: ["user_id": userId ?? self.userId],
             body: body
         )
@@ -218,7 +333,7 @@ struct AriaAPI {
     func completeGoal(_ goalId: String, userId: String? = nil) async throws -> [String: Any] {
         try await request(
             method: "POST",
-            path: "api/goals/\(goalId)/complete",
+            path: "api/goals/\(Self.encodePathComponent(goalId))/complete",
             params: ["user_id": userId ?? self.userId],
             body: [:]
         )
@@ -227,14 +342,16 @@ struct AriaAPI {
     func archiveGoal(_ goalId: String, userId: String? = nil) async throws -> [String: Any] {
         try await request(
             method: "DELETE",
-            path: "api/goals/\(goalId)",
+            path: "api/goals/\(Self.encodePathComponent(goalId))",
             params: ["user_id": userId ?? self.userId],
             body: nil
         )
     }
 
     func createTask(_ body: [String: Any]) async throws -> [String: Any] {
-        try await request(method: "POST", path: "api/tasks", body: body)
+        var payload = body
+        payload["user_id"] = userId
+        return try await request(method: "POST", path: "api/tasks", body: payload)
     }
 
     func listAlarms(userId: String? = nil) async throws -> [[String: Any]] {
@@ -254,7 +371,7 @@ struct AriaAPI {
     }
 
     func addWater(userId: String? = nil) async throws -> [String: Any] {
-        try await request(method: "POST", path: "api/health/water", params: ["user_id": userId ?? self.userId], body: [:])
+        try await request(method: "POST", path: "api/health/water", params: ["user_id": userId ?? self.userId], body: ["amount_ml": 500])
     }
 
     func addWeight(_ weightKg: Double, userId: String? = nil) async throws -> [String: Any] {
@@ -298,6 +415,14 @@ struct AriaAPI {
         ])
     }
 
+    func recoverLifeCapture(_ item: CaptureItem) async throws -> [String: Any] {
+        try await request(method: "POST", path: "server/capture/recover-life", body: [
+            "text": item.text,
+            "recorded_on": GoalReminderClock.day(item.createdAt),
+            "user_id": userId,
+        ])
+    }
+
     func assistantRespond(text: String, userId: String? = nil, sessionId: String? = nil) async throws -> [String: Any] {
         var body: [String: Any] = ["user_text": text, "user_id": userId ?? self.userId]
         if let sessionId { body["session_id"] = sessionId }
@@ -308,16 +433,11 @@ struct AriaAPI {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    let url = try buildURL("server/assistant/stream")
-                    var req = URLRequest(url: url)
-                    ServerAccessStore.load(for: baseUrl)?.authorize(&req)
-                    req.httpMethod = "POST"
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                     var body: [String: Any] = ["user_text": text, "user_id": userId ?? self.userId]
                     if let sessionId { body["session_id"] = sessionId }
                     if let requestId { body["request_id"] = requestId }
-                    req.httpBody = try JSONSerialization.data(withJSONObject: body)
+                    var req = try makeRequest(method: "POST", path: "server/assistant/stream", body: body)
+                    req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
 
                     let (bytes, resp) = try await session.bytes(for: req)
                     guard let http = resp as? HTTPURLResponse else { throw AriaError.invalidResponse }
@@ -331,6 +451,10 @@ struct AriaAPI {
                         if decoder.completed { break }
                     }
                     try decoder.finish()
+                    if self.baseUrl == AppSettings.shared.serverUrl && (userId ?? self.userId) == AppSettings.shared.userId {
+                        NotificationCenter.default.post(name: .ariaDataChanged, object: nil)
+                        NotificationCenter.default.post(name: .ariaRemindersChanged, object: nil)
+                    }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -360,16 +484,20 @@ struct AriaAPI {
         try await getDict("api/report/weekly", params: ["user_id": userId ?? self.userId, "weeks_ago": "\(weeksAgo)"])
     }
 
+    func insightSummary(userId: String? = nil, days: Int = 7) async throws -> InsightSummaryResponse {
+        let data = try await fetch("api/report/summary", params: ["user_id": userId ?? self.userId, "days": "\(days)"])
+        return try JSONDecoder().decode(InsightSummaryResponse.self, from: data)
+    }
+
     func listMemory(userId: String? = nil) async throws -> [[String: Any]] {
         try await getList("api/memory", params: ["user_id": userId ?? self.userId])
     }
 
     func forgetMemory(key: String, userId: String? = nil) async throws -> [String: Any] {
-        let encodedKey = Self.encodePathComponent(key)
         return try await request(
             method: "DELETE",
-            path: "api/memory/\(encodedKey)",
-            params: ["user_id": userId ?? self.userId],
+            path: "api/memory/entry/by-key",
+            params: ["user_id": userId ?? self.userId, "key": key],
             body: nil
         )
     }
@@ -404,7 +532,11 @@ struct AriaAPI {
     // MARK: - Helpers
 
     private func buildURL(_ path: String, params: [String: String] = [:]) throws -> URL {
-        guard AppSettings.isValidServerURL(baseUrl) else { throw AriaError.invalidURL }
+        guard AppSettings.isValidServerURL(baseUrl),
+              !path.split(separator: "/").contains(where: {
+                  let component = String($0).removingPercentEncoding
+                  return component == "." || component == ".."
+              }) else { throw AriaError.invalidURL }
         var components = URLComponents(string: baseUrl + path)
         if !params.isEmpty {
             components?.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
@@ -414,9 +546,7 @@ struct AriaAPI {
     }
 
     private func fetch(_ path: String, params: [String: String] = [:]) async throws -> Data {
-        let url = try buildURL(path, params: params)
-        var req = URLRequest(url: url)
-        ServerAccessStore.load(for: baseUrl)?.authorize(&req)
+        let req = try makeRequest(method: "GET", path: path, params: params)
         let (data, resp) = try await session.data(for: req)
         try Self.validate(resp, data: data)
         return data
@@ -438,24 +568,40 @@ struct AriaAPI {
         return json
     }
 
+    private func makeRequest(
+        method: String,
+        path: String,
+        params: [String: String] = [:],
+        body: [String: Any]? = nil
+    ) throws -> URLRequest {
+        var req = URLRequest(url: try buildURL(path, params: params))
+        ServerAccessStore.load(for: baseUrl)?.authorize(&req)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        return req
+    }
+
     private func request(
         method: String,
         path: String,
         params: [String: String] = [:],
         body: [String: Any]?
     ) async throws -> [String: Any] {
-        let url = try buildURL(path, params: params)
-        var req = URLRequest(url: url)
-        ServerAccessStore.load(for: baseUrl)?.authorize(&req)
-        req.httpMethod = method
-        if let body {
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        }
+        let req = try makeRequest(method: method, path: path, params: params, body: body)
         let (data, resp) = try await session.data(for: req)
         try Self.validate(resp, data: data)
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw AriaError.invalidResponse
+        }
+        if method != "GET", baseUrl == AppSettings.shared.serverUrl, userId == AppSettings.shared.userId {
+            NotificationCenter.default.post(name: .ariaDataChanged, object: nil)
+        }
+        if ["api/home-mode", "api/events", "api/alarms", "api/goals", "api/day-plan", "api/sleep"].contains(where: { path.hasPrefix($0) }) {
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .ariaRemindersChanged, object: nil) }
         }
         return json
     }

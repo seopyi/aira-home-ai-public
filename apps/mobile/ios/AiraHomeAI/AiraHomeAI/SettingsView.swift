@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct SettingsView: View {
+    var onAskSite: (() -> Void)? = nil
     @ObservedObject private var settings = AppSettings.shared
     @State private var urlInput = ""
     @State private var userIdInput = ""
@@ -11,6 +12,7 @@ struct SettingsView: View {
     @State private var sleepBriefing = true
     @State private var hapticResponse = false
     @State private var showMemory = false
+    @State private var showSites = false
     @State private var speechStyle = "formal"
     @State private var isLoadingProfile = false
     @State private var isSavingSpeechStyle = false
@@ -148,6 +150,16 @@ struct SettingsView: View {
                                 }
                             }
                             .buttonStyle(.plain)
+                            Button { showSites = true } label: {
+                                SettingsRowShell(icon: "globe", tint: AriaTheme.mint, label: "내 사이트") {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(AriaTheme.textDim.opacity(0.7))
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("settings-open-sites")
                         }
 
                         VStack(alignment: .leading, spacing: 10) {
@@ -213,6 +225,12 @@ struct SettingsView: View {
             MemoryView()
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showSites) {
+            SitesView(canAsk: onAskSite != nil, onClose: { showSites = false }) {
+                showSites = false
+                onAskSite?()
+            }
         }
         .onAppear {
             urlInput = settings.serverUrl

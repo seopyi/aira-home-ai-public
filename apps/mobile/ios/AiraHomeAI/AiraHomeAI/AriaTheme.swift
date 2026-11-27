@@ -23,8 +23,11 @@ enum AriaTheme {
 
     // Text
     static let textPrimary   = Color.white.opacity(0.92)
-    static let textSecondary = Color.white.opacity(0.55)
-    static let textDim       = Color.white.opacity(0.30)
+    static let textSecondary = Color.white.opacity(0.64)
+    static let textDim       = Color.white.opacity(0.44)
+
+    static let pageInset: CGFloat = 24
+    static let cardRadius: CGFloat = 18
 
     // Fonts
     static func wordmark() -> Font { .system(size: 13, weight: .medium, design: .monospaced) }
@@ -32,12 +35,84 @@ enum AriaTheme {
     static func heading()  -> Font { .system(size: 17, weight: .semibold) }
     static func body()     -> Font { .system(size: 14, weight: .regular) }
     static func caption()  -> Font { .system(size: 11, weight: .medium) }
-    static func label()    -> Font { .system(size: 10, weight: .semibold) }
+    static func label()    -> Font { .system(size: 11, weight: .medium) }
     static func editorial(_ size: CGFloat, weight: Font.Weight = .light) -> Font {
         .system(size: size, weight: weight, design: .serif)
     }
     static func mono(_ size: CGFloat, weight: Font.Weight = .medium) -> Font {
         .system(size: size, weight: weight, design: .monospaced)
+    }
+}
+
+// Shared details keep the six tabs and their sheets in the same visual family.
+struct AriaWordmark: View {
+    var body: some View {
+        Text("A R I A")
+            .font(AriaTheme.mono(11))
+            .tracking(3)
+            .foregroundStyle(AriaTheme.gold)
+            .accessibilityLabel("ARIA")
+    }
+}
+
+struct AriaSectionHeading: View {
+    let title: String
+    var detail: String? = nil
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(title).font(AriaTheme.label()).foregroundStyle(AriaTheme.gold)
+            Spacer(minLength: 8)
+            if let detail {
+                Text(detail).font(AriaTheme.caption()).foregroundStyle(AriaTheme.textSecondary)
+                    .multilineTextAlignment(.trailing)
+            }
+        }
+        .padding(.bottom, 12)
+        .overlay(alignment: .bottom) { Rectangle().fill(AriaTheme.hairline).frame(height: 1) }
+    }
+}
+
+private struct AriaSurface: ViewModifier {
+    let radius: CGFloat
+
+    func body(content: Content) -> some View {
+        content.background {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(AriaTheme.surface)
+                .overlay {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .strokeBorder(AriaTheme.hairline, lineWidth: 1)
+                }
+        }
+    }
+}
+
+extension View {
+    func ariaSurface(radius: CGFloat = AriaTheme.cardRadius) -> some View {
+        modifier(AriaSurface(radius: radius))
+    }
+}
+
+struct AriaPillButtonStyle: ButtonStyle {
+    var prominent = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .semibold))
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .foregroundStyle(prominent ? AriaTheme.bg : AriaTheme.textPrimary)
+            .background {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(prominent ? AriaTheme.mint : AriaTheme.surface)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .strokeBorder(prominent ? Color.clear : AriaTheme.hairline, lineWidth: 1)
+                    }
+            }
+            .opacity(isEnabled ? (configuration.isPressed ? 0.72 : 1) : 0.4)
     }
 }
 
@@ -48,18 +123,10 @@ struct AriaCard<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .fill(AriaTheme.surface)
-            .overlay(
-                content()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(padding)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(AriaTheme.hairline, lineWidth: 1)
-            )
-            .fixedSize(horizontal: false, vertical: true)
+        content()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(padding)
+            .ariaSurface()
     }
 }
 
@@ -82,10 +149,7 @@ struct AriaTopBar: View {
 
     var body: some View {
         HStack {
-            Text("ARIA")
-                .font(AriaTheme.wordmark())
-                .tracking(3.0)
-                .foregroundColor(AriaTheme.textPrimary)
+            AriaWordmark()
 
             Spacer()
 
@@ -94,7 +158,7 @@ struct AriaTopBar: View {
                     Image(systemName: trailingIcon)
                         .font(.system(size: 15, weight: .medium))
                         .foregroundColor(AriaTheme.textSecondary)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 44, height: 44)
                         .background(Circle().fill(AriaTheme.surface2))
                         .overlay(Circle().strokeBorder(AriaTheme.hairline, lineWidth: 1))
                 }

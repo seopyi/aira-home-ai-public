@@ -10,7 +10,9 @@ struct ServerAccessCredentials: Codable {
 
     static func origin(for address: String) -> String? {
         guard let url = URL(string: address), url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased(), url.user == nil, url.password == nil else { return nil }
+              let host = url.host?.lowercased(), !host.isEmpty,
+              (1...65535).contains(url.port ?? 443),
+              url.user == nil, url.password == nil else { return nil }
         return "https://\(host):\(url.port ?? 443)"
     }
 
@@ -85,7 +87,7 @@ enum ServerAccessStore {
         for value in [clientId, clientSecret] {
             guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   value.utf8.count <= 4096,
-                  !value.contains(where: { $0.isNewline }) else {
+                  value.utf8.allSatisfy({ (0x21...0x7e).contains($0) }) else {
                 throw AriaError.serverError("Client ID와 Secret을 빠짐없이 확인해 주세요.")
             }
         }

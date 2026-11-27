@@ -1,224 +1,218 @@
 import SwiftUI
 import Combine
 
+struct GoalPracticeDay: Decodable, Identifiable, Equatable {
+    let date: String
+    let status: String
+    let note: String?
+    var checkedAt: String? = nil
+    var performedAt: String? = nil
+    var id: String { date }
+}
+
+struct GoalPracticeSummary: Decodable, Equatable {
+    let today: String
+    let month: String
+    let monthDays: Int
+    let totalDays: Int
+    let lastPracticedOn: String?
+    let todayStatus: String?
+    let todayNote: String?
+    var todayCheckedAt: String? = nil
+    var todayPerformedAt: String? = nil
+    let days: [GoalPracticeDay]
+    let encouragement: String
+}
+
 struct GoalItem: Identifiable, Equatable {
     let id: String
     let title: String
-    let description: String?
-    let source: String
-    let targetAt: String?
+    let description: String
+    let supplementNames: [String]
+    let sourceRef: String?
+    let createdAt: String?
+    let startsOn: String?
+    let endsOn: String?
+    let reminderKind: String
     let status: String
-    let progress: Int
     let reminderEnabled: Bool
     let reminderIntervalDays: Int
     let preferredTime: String
     let reminderDeliveryMode: String
+    let reminderWeekdays: [Int]
     let nextReminderAt: String?
     let pendingCheckinAt: String?
+    let summary: GoalPracticeSummary?
 
     var isPaused: Bool { status == "paused" }
     var isCompleted: Bool { status == "completed" }
-
-    var sourceLabel: String {
-        switch source {
-        case "website": return "WEB"
-        case "obsidian": return "OBSIDIAN"
-        case "ios": return "APP"
-        case "conversation": return "VOICE"
-        default: return "ARIA"
+    var isStored: Bool { isCompleted || status == "archived" }
+    var practicedToday: Bool { summary?.todayStatus == "practice" }
+    var restedToday: Bool { summary?.todayStatus == "rest" }
+    var checkinLabel: String {
+        if sourceRef == "daily-check:wake", practicedToday,
+           let actual = summary?.todayPerformedAt.flatMap({ ScheduleClock.parse($0) }) {
+            return GoalReminderClock.string(actual) + " 기상 · 오늘 실천 완료"
         }
+        let status = practicedToday ? "오늘 실천 완료" : restedToday ? "오늘은 쉬기" : ""
+        guard let time = summary?.todayCheckedAt.flatMap({ ScheduleClock.parse($0) }) else { return status }
+        return status + " · " + GoalReminderClock.string(time) + " 체크"
     }
-
-    var targetLabel: String? {
-        guard let targetAt, targetAt.count >= 10 else { return nil }
-        return "목표일 \(String(targetAt.prefix(10)).replacingOccurrences(of: "-", with: "."))"
+    var isLifestylePlan: Bool { sourceRef?.hasPrefix("lifestyle-reset-") == true }
+    var isSupplementCheck: Bool { sourceRef == "daily-check:supplements" || title.contains("영양제") || !supplementNames.isEmpty }
+    var planID: String? { isLifestylePlan ? sourceRef?.components(separatedBy: ":").first : nil }
+    var canRecordToday: Bool {
+        let today = summary?.today ?? GoalReminderClock.day(Date())
+        return !isStored && (startsOn == nil || startsOn! <= today) && (endsOn == nil || endsOn! >= today)
     }
-
+    var periodLabel: String? {
+        guard let startsOn, let endsOn else { return nil }
+        return GoalReminderClock.dayLabel(startsOn) + " ~ " + GoalReminderClock.dayLabel(endsOn)
+    }
     var reminderLabel: String {
-        if isPaused { return "잠시 멈춤" }
-        if !reminderEnabled { return "상기 꺼짐" }
-        return "\(reminderIntervalDays)일마다 \(preferredTime)"
+        if isPaused { return "잠시 쉬는 중" }
+        if !reminderEnabled { return "알림 꺼짐" }
+        let rhythm: String
+        if reminderWeekdays.count == 7 { rhythm = "매일" }
+        else if reminderWeekdays == [0, 1, 2, 3, 4] { rhythm = "평일" }
+        else if reminderWeekdays.isEmpty { rhythm = "\(reminderIntervalDays)일 간격" }
+        else { rhythm = reminderWeekdays.map { GoalReminderDraft.dayNames[$0] }.joined(separator: "·") }
+        return "\(rhythm) \(preferredTime)"
     }
 
     init?(row: [String: Any]) {
-        guard let id = row["id"] as? String,
-              let title = row["title"] as? String else { return nil }
-        self.id = id
-        self.title = title
-        description = row["description"] as? String
-        source = row["source"] as? String ?? "api"
-        targetAt = row["target_at"] as? String
+        guard let id = row["id"] as? String, let title = row["title"] as? String else { return nil }
+        self.id = id; self.title = title
+        description = row["description"] as? String ?? ""
+        supplementNames = row["supplement_names"] as? [String] ?? []
+        sourceRef = row["source_ref"] as? String
+        createdAt = row["created_at"] as? String
+        startsOn = row["starts_on"] as? String
+        endsOn = row["ends_on"] as? String
+        reminderKind = row["reminder_kind"] as? String ?? "gentle"
         status = row["status"] as? String ?? "active"
-        progress = Self.intValue(row["progress_percent"])
-        reminderEnabled = Self.intValue(row["reminder_enabled"]) == 1
-        reminderIntervalDays = max(1, Self.intValue(row["reminder_interval_days"], fallback: 3))
+        reminderEnabled = (row["reminder_enabled"] as? NSNumber)?.boolValue ?? false
+        reminderIntervalDays = row["reminder_interval_days"] as? Int ?? 3
         preferredTime = row["preferred_time"] as? String ?? "19:00"
         reminderDeliveryMode = row["reminder_delivery_mode"] as? String ?? "notification"
+        reminderWeekdays = (row["reminder_weekdays"] as? [Int] ?? []).filter { (0...6).contains($0) }.sorted()
         nextReminderAt = row["next_reminder_at"] as? String
         pendingCheckinAt = row["pending_checkin_at"] as? String
-    }
-
-    private static func intValue(_ value: Any?, fallback: Int = 0) -> Int {
-        if let value = value as? Int { return value }
-        if let value = value as? NSNumber { return value.intValue }
-        if let value = value as? String, let parsed = Int(value) { return parsed }
-        return fallback
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        if let value = row["practice_summary"] as? [String: Any], let data = try? JSONSerialization.data(withJSONObject: value) {
+            summary = try? decoder.decode(GoalPracticeSummary.self, from: data)
+        } else { summary = nil }
     }
 }
 
 @MainActor
 final class GoalsViewModel: ObservableObject {
     enum LoadState { case loading, ready, error(String) }
-
     @Published private(set) var goals: [GoalItem] = []
     @Published private(set) var loadState: LoadState = .loading
     @Published private(set) var mutatingIds: Set<String> = []
+    @Published private(set) var isCreating = false
     @Published var mutationError: String?
-
-    var currentGoals: [GoalItem] { goals.filter { !$0.isCompleted } }
-    var completedGoals: [GoalItem] { goals.filter(\.isCompleted) }
-
-    private let api: AriaAPI
-
-    init() { api = AriaAPI(baseUrl: AppSettings.shared.serverUrl) }
+    @Published var encouragement: String?
+    var activeGoals: [GoalItem] { goals.filter { $0.status == "active" } }
+    var pausedGoals: [GoalItem] { goals.filter(\.isPaused) }
+    var storedGoals: [GoalItem] { goals.filter(\.isStored) }
+    var lifestyleGoals: [GoalItem] { activeGoals.filter(\.isLifestylePlan).sorted { $0.preferredTime < $1.preferredTime } }
+    var planGroups: [GoalPlanGroup] { GoalPlanGroup.groups(from: goals) }
+    var standaloneGoals: [GoalItem] { goals.filter { $0.planID == nil } }
+    private let api = AriaAPI(baseUrl: AppSettings.shared.serverUrl)
     private var isLoading = false
+    private var reloadAfterCurrent = false
     private var revision = 0
 
-    func load(quiet: Bool = false) {
-        guard !isLoading, mutatingIds.isEmpty else { return }
+    func load(quiet: Bool = false) async {
+        guard mutatingIds.isEmpty, !isCreating else { return }
+        guard !isLoading else { revision += 1; reloadAfterCurrent = true; return }
         isLoading = true
-        if !quiet { loadState = .loading }
+        defer {
+            isLoading = false
+            if reloadAfterCurrent {
+                reloadAfterCurrent = false
+                Task { await load(quiet: true) }
+            }
+        }
+        if !quiet && goals.isEmpty { loadState = .loading }
         let startingRevision = revision
-        Task {
-            defer { isLoading = false }
-            do {
-                let rows = try await api.listGoals()
-                guard startingRevision == revision else { return }
-                goals = rows.compactMap(GoalItem.init(row:))
-                loadState = .ready
-                if !quiet { mutationError = nil }
-            } catch {
-                if !quiet { loadState = .error(error.localizedDescription) }
-            }
-        }
-    }
-
-    func create(
-        title: String,
-        targetAt: String?,
-        reminderEnabled: Bool,
-        intervalDays: Int,
-        preferredTime: String,
-        deliveryMode: String = "home_voice",
-        onDone: @escaping (Bool) -> Void
-    ) {
-        revision += 1
-        var body: [String: Any] = [
-            "title": title,
-            "source": "ios",
-            "user_id": api.userId,
-            "reminder_enabled": reminderEnabled,
-            "reminder_interval_days": intervalDays,
-            "preferred_time": preferredTime,
-            "reminder_delivery_mode": deliveryMode,
-        ]
-        if let targetAt { body["target_at"] = targetAt }
-
-        Task {
-            do {
-                _ = try await api.createGoal(body)
-                await reloadAfterMutation()
-                onDone(true)
-            } catch {
-                mutationError = error.localizedDescription
-                onDone(false)
-            }
-        }
-    }
-
-    func setProgress(_ goal: GoalItem, progress: Int) {
-        mutate(goal) {
-            try await self.api.updateGoal(goal.id, body: ["progress_percent": progress])
-        }
-    }
-
-    func saveReminder(_ goal: GoalItem, enabled: Bool, days: Int, time: String, mode: String) async -> Bool {
-        guard !mutatingIds.contains(goal.id) else { return false }
-        mutatingIds.insert(goal.id)
-        revision += 1
-        defer { mutatingIds.remove(goal.id) }
         do {
-            let row = try await api.updateGoal(goal.id, body: ["reminder_enabled": enabled, "reminder_interval_days": days, "preferred_time": time, "reminder_delivery_mode": mode])
-            if let item = GoalItem(row: row), let index = goals.firstIndex(where: { $0.id == item.id }) { goals[index] = item }
-            mutationError = nil
-            return true
-        } catch { mutationError = error.localizedDescription; return false }
-    }
-
-    func recordCheckin(_ goal: GoalItem, note: String, rest: Bool) async -> Bool {
-        guard !mutatingIds.contains(goal.id) else { return false }
-        mutatingIds.insert(goal.id)
-        revision += 1
-        defer { mutatingIds.remove(goal.id) }
-        do {
-            let row = try await api.goalCheckin(goal.id, note: rest ? "오늘은 쉬었어요." : note, eventType: rest ? "rest" : "checkin")
-            if let item = GoalItem(row: row), let index = goals.firstIndex(where: { $0.id == item.id }) { goals[index] = item }
-            mutationError = nil
-            return true
-        } catch { mutationError = error.localizedDescription; return false }
-    }
-
-    func checkinHistory(_ goal: GoalItem) async throws -> [[String: Any]] {
-        try await api.goalCheckins(goal.id)
-    }
-
-    func toggleReminder(_ goal: GoalItem) {
-        mutate(goal) {
-            try await self.api.updateGoal(goal.id, body: ["reminder_enabled": !goal.reminderEnabled])
-        }
-    }
-
-    func togglePause(_ goal: GoalItem) {
-        mutate(goal) {
-            try await self.api.updateGoal(goal.id, body: ["status": goal.isPaused ? "active" : "paused"])
-        }
-    }
-
-    func complete(_ goal: GoalItem) {
-        mutate(goal) { try await self.api.completeGoal(goal.id) }
-    }
-
-    func archive(_ goal: GoalItem) {
-        mutate(goal) { try await self.api.archiveGoal(goal.id) }
-    }
-
-    private func mutate(
-        _ goal: GoalItem,
-        operation: @escaping () async throws -> [String: Any]
-    ) {
-        guard !mutatingIds.contains(goal.id) else { return }
-        mutatingIds.insert(goal.id)
-        Task {
-            revision += 1
-            defer { mutatingIds.remove(goal.id) }
-            do {
-                _ = try await operation()
-                await reloadAfterMutation()
-            } catch {
-                mutationError = error.localizedDescription
-            }
-        }
-    }
-
-    private func reloadAfterMutation() async {
-        do {
-            let rows = try await api.listGoals()
-            goals = rows.compactMap(GoalItem.init(row:))
-            loadState = .ready
-            mutationError = nil
+            let rows = try await api.listGoals(includeArchived: true)
+            guard startingRevision == revision, !Task.isCancelled else { return }
+            goals = rows.compactMap(GoalItem.init(row:)); loadState = .ready
+            encouragement = nil
         } catch {
-            mutationError = error.localizedDescription
+            guard startingRevision == revision, !Task.isCancelled else { return }
+            if !quiet { loadState = .error(error.localizedDescription) }
         }
+    }
+
+    func create(title: String, reminder: GoalReminderDraft, description: String = "", plan: GoalPlanGroup? = nil, supplementNames: [String] = []) async -> Bool {
+        guard !isCreating else { return false }
+        isCreating = true; revision += 1
+        defer { isCreating = false }
+        var body = reminder.body
+        body["title"] = title; body["source"] = "ios"; body["user_id"] = api.userId
+        body["description"] = description
+        body["supplement_names"] = supplementNames
+        if let plan {
+            body["source_ref"] = plan.id + ":" + UUID().uuidString
+            body["starts_on"] = plan.startsOn
+            body["ends_on"] = plan.endsOn
+        }
+        do {
+            let row = try await api.createGoal(body)
+            guard let item = GoalItem(row: row) else { throw URLError(.cannotParseResponse) }
+            goals.insert(item, at: 0); loadState = .ready; mutationError = nil
+            return true
+        } catch { mutationError = error.localizedDescription; return false }
+    }
+
+    private func update(_ goal: GoalItem, operation: () async throws -> [String: Any]) async -> Bool {
+        guard !mutatingIds.contains(goal.id) else { return false }
+        mutatingIds.insert(goal.id); revision += 1
+        defer { mutatingIds.remove(goal.id) }
+        do {
+            let row = try await operation()
+            guard let item = GoalItem(row: row), let index = goals.firstIndex(where: { $0.id == item.id }) else { throw URLError(.cannotParseResponse) }
+            goals[index] = item; mutationError = nil
+            return true
+        } catch { mutationError = error.localizedDescription; return false }
+    }
+
+    func saveSettings(_ goal: GoalItem, title: String, reminder: GoalReminderDraft, description: String? = nil, supplementNames: [String]? = nil) async -> Bool {
+        var body = reminder.body; body["title"] = title
+        if let description { body["description"] = description }
+        if let supplementNames { body["supplement_names"] = supplementNames }
+        return await update(goal) { try await api.updateGoal(goal.id, body: body) }
+    }
+
+    func saveSupplements(_ goal: GoalItem, names: [String]) async -> Bool {
+        await update(goal) { try await api.updateGoal(goal.id, body: ["supplement_names": names]) }
+    }
+
+    func recordCheckin(_ goal: GoalItem, note: String? = nil, rest: Bool) async -> Bool {
+        let result = await update(goal) {
+            try await api.goalCheckin(goal.id, note: note, eventType: rest ? "rest" : "practice")
+        }
+        if result {
+            encouragement = goals.first(where: { $0.id == goal.id })?.summary?.encouragement
+            AriaHaptics.success()
+        }
+        return result
+    }
+
+    func checkinHistory(_ goal: GoalItem) async throws -> [[String: Any]] { try await api.goalCheckins(goal.id) }
+
+    func togglePause(_ goal: GoalItem) async {
+        _ = await update(goal) { try await api.updateGoal(goal.id, body: ["status": goal.isPaused ? "active" : "paused"]) }
+    }
+
+    func archive(_ goal: GoalItem) async {
+        _ = await update(goal) { try await api.updateGoal(goal.id, body: ["status": "archived", "reminder_enabled": false]) }
     }
 }
 
@@ -226,441 +220,215 @@ struct GoalsView: View {
     var isActive = true
     @StateObject private var vm = GoalsViewModel()
     @State private var showingCreate = false
+    @State private var openedPlan: GoalPlanGroup?
     @Environment(\.scenePhase) private var scenePhase
-    private let refreshTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+    private let refreshTimer = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
 
     var body: some View {
         ZStack {
             AriaTheme.bg.ignoresSafeArea()
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
-                    goalsHeader
-                    trustStatement
-                        .padding(.horizontal, 22)
-                        .padding(.top, 12)
-
-                    if let error = vm.mutationError {
-                        Text(error)
-                            .font(AriaTheme.caption())
-                            .foregroundColor(AriaTheme.rose)
-                            .padding(14)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RoundedRectangle(cornerRadius: 14).fill(AriaTheme.rose.opacity(0.08)))
-                            .padding(.horizontal, 22)
-                            .padding(.top, 14)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    AriaWordmark()
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("LITTLE BY LITTLE").font(AriaTheme.mono(10)).tracking(2).foregroundStyle(AriaTheme.gold)
+                            Text("오늘 챙길 것").font(AriaTheme.editorial(31)).foregroundStyle(AriaTheme.textPrimary)
+                            Text("내일 할 일은 미리 적고, 했을 때 가볍게 체크해요.").font(AriaTheme.caption()).foregroundStyle(AriaTheme.textSecondary)
+                        }
+                        Spacer(minLength: 8)
+                        Button { showingCreate = true } label: {
+                            Image(systemName: "plus").font(.system(size: 19, weight: .regular)).foregroundStyle(AriaTheme.mint)
+                                .frame(width: 44, height: 44)
+                                .background(Circle().fill(AriaTheme.mint.opacity(0.08)))
+                                .overlay(Circle().strokeBorder(AriaTheme.mint.opacity(0.5)))
+                        }.accessibilityLabel("새 실천 추가")
                     }
-
+                    if let message = vm.encouragement {
+                        Label(message, systemImage: "sparkles").font(.system(size: 13)).foregroundStyle(AriaTheme.mint)
+                            .accessibilityIdentifier("practice-encouragement")
+                    }
+                    if let error = vm.mutationError { Text(error).font(.caption).foregroundStyle(AriaTheme.rose) }
+                    DailyPlanSection(isActive: isActive)
                     content
-                        .padding(.horizontal, 22)
-                        .padding(.top, 24)
-
-                    Spacer().frame(height: 112)
-                }
+                    Label("하루 쉬어도 쌓아온 날들은 그대로예요.", systemImage: "moon.fill").font(AriaTheme.caption()).foregroundStyle(AriaTheme.gold)
+                }.padding(AriaTheme.pageInset).padding(.bottom, 12)
+            }.refreshable { await vm.load() }
+        }
+        .task { await vm.load() }
+        .onChange(of: isActive) { _, active in if active { Task { await vm.load(quiet: true) } } }
+        .onChange(of: scenePhase) { _, phase in if phase == .active && isActive { Task { await vm.load(quiet: true) } } }
+        .onReceive(refreshTimer) { _ in if scenePhase == .active && isActive { Task { await vm.load(quiet: true) } } }
+        .onReceive(NotificationCenter.default.publisher(for: .ariaDataChanged)) { _ in
+            Task { await vm.load(quiet: true) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .ariaOpenDestination)) { notification in
+            if notification.object as? String == "open_goals" {
+                if let error = notification.userInfo?["error"] as? String { vm.mutationError = error }
+                Task { await vm.load(quiet: true) }
             }
-            .refreshable { vm.load() }
         }
-        .onAppear { vm.load() }
-        .onChange(of: isActive) { _, active in if active { vm.load(quiet: true) } }
-        .onReceive(refreshTimer) { _ in if scenePhase == .active && isActive { vm.load(quiet: true) } }
-        .onChange(of: scenePhase) { _, phase in if phase == .active && isActive { vm.load(quiet: true) } }
-        .sheet(isPresented: $showingCreate) {
-            GoalCreateSheet(vm: vm, isPresented: $showingCreate)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-        }
+        .sheet(isPresented: $showingCreate) { GoalCreateSheet(vm: vm) }
+        .sheet(item: $openedPlan) { plan in LifestylePlanSheet(groupID: plan.id, vm: vm) }
     }
 
-    private var goalsHeader: some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("MY DIRECTION")
-                    .font(AriaTheme.mono(10, weight: .semibold))
-                    .tracking(2.2)
-                    .foregroundColor(AriaTheme.gold)
-                Text("내가 정한 목표")
-                    .font(AriaTheme.editorial(32))
-                    .foregroundColor(AriaTheme.textPrimary)
-                Text("밀어붙이지 않고, 부탁한 만큼만 함께 챙겨요.")
-                    .font(AriaTheme.caption())
-                    .foregroundColor(AriaTheme.textSecondary)
-            }
-            Spacer()
-            Button(action: { showingCreate = true }) {
-                Image(systemName: "plus")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.black)
-                    .frame(width: 42, height: 42)
-                    .background(Circle().fill(AriaTheme.mint))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("새 목표 추가")
-        }
-        .padding(.horizontal, 22)
-        .padding(.top, 22)
-    }
-
-    private var trustStatement: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "hand.raised.fill")
-                .foregroundColor(AriaTheme.mint)
-                .font(.system(size: 13))
-            Text("ARIA는 이 목록에 직접 등록했거나 ‘챙겨줘’라고 한 목표만 상기해요. 언제든 끄거나 잠시 멈출 수 있어요.")
-                .font(.system(size: 12))
-                .foregroundColor(AriaTheme.textSecondary)
-                .lineSpacing(4)
-        }
-        .padding(15)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(AriaTheme.mint.opacity(0.07))
-                .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(AriaTheme.mint.opacity(0.14)))
-        )
-    }
-
-    @ViewBuilder
-    private var content: some View {
+    @ViewBuilder private var content: some View {
         switch vm.loadState {
-        case .loading:
-            LoadingRow().frame(maxWidth: .infinity).padding(.top, 50)
-        case .error(let message):
-            ErrorRow(message: message).padding(.top, 30)
+        case .loading: LoadingRow().frame(maxWidth: .infinity).padding(.vertical, 40)
+        case .error(let message): ErrorRow(message: message)
         case .ready:
             if vm.goals.isEmpty {
-                EmptyState(
-                    icon: "scope",
-                    title: "아직 목표가 없어요",
-                    subtitle: "직접 추가하거나 ARIA에게 ‘목표로 등록해줘’라고 말해보세요."
-                )
-                .padding(.top, 48)
-            } else {
-                goalSections
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("가볍게 챙길 생활 체크").font(.headline)
+                    Text("기상, 영양제처럼 매일 확인할 것만 넣어두세요.").font(.subheadline).foregroundStyle(AriaTheme.textSecondary)
+                    Button("생활 체크 추가하기") { showingCreate = true }.tint(AriaTheme.mint)
+                }.padding(.vertical, 30)
+            }
+            ForEach(vm.planGroups.filter { $0.goals.contains { !$0.isStored } }) { group in
+                LifestylePlanCard(group: group) { openedPlan = group }
+            }
+            goalSection("생활 체크", goals: vm.standaloneGoals.filter { $0.status == "active" })
+            goalSection("잠시 쉬는 중", goals: vm.standaloneGoals.filter(\.isPaused))
+            let stored = vm.goals.filter(\.isStored)
+            if !stored.isEmpty {
+                DisclosureGroup("보관한 이전 실천 · \(stored.count)") {
+                    Text("예전에 보관했거나 완료한 계획이에요. 현재 생활 계획과 별개이며 알림은 울리지 않아요.")
+                        .font(.caption).padding(.vertical, 8)
+                    ForEach(stored) { GoalCard(goal: $0, vm: vm) }.padding(.top, 12)
+                }.font(.subheadline).foregroundStyle(AriaTheme.textSecondary).tint(AriaTheme.mint)
             }
         }
     }
 
-    private var goalSections: some View {
-        VStack(alignment: .leading, spacing: 26) {
-            if !vm.currentGoals.isEmpty {
-                VStack(alignment: .leading, spacing: 12) {
-                    sectionTitle("진행 중", count: vm.currentGoals.count)
-                    ForEach(vm.currentGoals) { goal in
-                        GoalCard(goal: goal, isMutating: vm.mutatingIds.contains(goal.id), vm: vm)
-                    }
-                }
+    @ViewBuilder private func goalSection(_ title: String, goals: [GoalItem]) -> some View {
+        if !goals.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                AriaSectionHeading(title: title)
+                ForEach(goals) { GoalCard(goal: $0, vm: vm) }
             }
-
-            if !vm.completedGoals.isEmpty {
-                VStack(alignment: .leading, spacing: 12) {
-                    sectionTitle("완료", count: vm.completedGoals.count)
-                    ForEach(vm.completedGoals) { goal in
-                        CompletedGoalRow(goal: goal) { vm.archive(goal) }
-                    }
-                }
-            }
-        }
-    }
-
-    private func sectionTitle(_ title: String, count: Int) -> some View {
-        HStack {
-            Text(title.uppercased())
-                .font(AriaTheme.label())
-                .tracking(1.2)
-                .foregroundColor(AriaTheme.textDim)
-            Spacer()
-            Text("\(count)")
-                .font(AriaTheme.mono(10))
-                .foregroundColor(AriaTheme.textDim)
         }
     }
 }
 
 private struct GoalCard: View {
     let goal: GoalItem
-    let isMutating: Bool
     @ObservedObject var vm: GoalsViewModel
-    @State private var showArchive = false
     @State private var showDetails = false
+    @State private var showArchive = false
+    private var busy: Bool { vm.mutatingIds.contains(goal.id) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 8) {
-                        Text(goal.sourceLabel)
-                            .font(AriaTheme.mono(9, weight: .semibold))
-                            .tracking(1)
-                            .foregroundColor(AriaTheme.gold)
-                        if let target = goal.targetLabel {
-                            Text(target)
-                                .font(.system(size: 10))
-                                .foregroundColor(AriaTheme.textDim)
+            HStack {
+                Text(goal.title).font(.system(size: 19, weight: .semibold)).foregroundStyle(AriaTheme.textPrimary)
+                Spacer()
+                if busy { ProgressView().tint(AriaTheme.mint) }
+                else {
+                    Menu {
+                        Button("기록과 설정 보기") { showDetails = true }
+                        if !goal.isStored {
+                            Button(goal.isPaused ? "다시 시작" : "잠시 쉬어가기") { Task { await vm.togglePause(goal) } }
+                            Button("실천 보관하기") { showArchive = true }
                         }
+                    } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44).foregroundStyle(AriaTheme.textSecondary) }
+                    .accessibilityLabel("\(goal.title) 더 보기")
+                }
+            }
+            if goal.summary != nil {
+                if goal.practicedToday || goal.restedToday {
+                    Label(goal.checkinLabel, systemImage: goal.practicedToday ? "checkmark.circle.fill" : "moon")
+                        .font(.system(size: 12)).foregroundStyle(goal.practicedToday ? AriaTheme.mint : AriaTheme.gold)
+                }
+            } else { Text("기록 정보를 불러올 수 없어요. 서버 연결을 확인해 주세요.").font(.caption).foregroundStyle(AriaTheme.textSecondary) }
+            if let period = goal.periodLabel { Text(period).font(.caption).foregroundStyle(AriaTheme.gold) }
+            if !goal.canRecordToday && !goal.isStored { Text("계획 기간에 실천을 기록할 수 있어요.").font(.caption).foregroundStyle(AriaTheme.textSecondary) }
+            if goal.canRecordToday && !goal.isPaused {
+                HStack(spacing: 10) {
+                    Button(goal.practicedToday ? "오늘 기록 보기" : "오늘 했어요") {
+                        if goal.practicedToday { showDetails = true }
+                        else { Task { _ = await vm.recordCheckin(goal, rest: false) } }
+                    }.buttonStyle(AriaPillButtonStyle(prominent: !goal.practicedToday))
+                        .accessibilityIdentifier("practice-done-\(goal.id)")
+                    if !goal.practicedToday && !goal.restedToday {
+                        Button("오늘은 쉬기") { Task { _ = await vm.recordCheckin(goal, rest: true) } }
+                            .buttonStyle(AriaPillButtonStyle())
+                            .accessibilityIdentifier("practice-rest-\(goal.id)")
                     }
-                    Text(goal.title)
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundColor(AriaTheme.textPrimary)
-                    if let description = goal.description, !description.isEmpty {
-                        Text(description)
-                            .font(.system(size: 12))
-                            .foregroundColor(AriaTheme.textSecondary)
-                            .lineLimit(3)
-                    }
+                }.font(.system(size: 13, weight: .semibold)).disabled(busy)
+            }
+            Rectangle().fill(AriaTheme.hairline).frame(height: 1)
+            HStack {
+                if !goal.isStored {
+                    Label(goal.reminderLabel, systemImage: goal.reminderEnabled && !goal.isPaused ? "bell" : "bell.slash")
+                        .font(.system(size: 10)).foregroundStyle(AriaTheme.textDim)
                 }
                 Spacer()
-                if isMutating {
-                    ProgressView().tint(AriaTheme.mint).scaleEffect(0.8)
-                } else {
-                    Menu {
-                        Button("25%로 기록") { vm.setProgress(goal, progress: 25) }
-                        Button("50%로 기록") { vm.setProgress(goal, progress: 50) }
-                        Button("75%로 기록") { vm.setProgress(goal, progress: 75) }
-                        Divider()
-                        Button("목표 완료") { vm.complete(goal) }
-                        Button("목록에서 삭제", role: .destructive) { showArchive = true }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .foregroundColor(AriaTheme.textSecondary)
-                            .frame(width: 30, height: 30)
-                    }
-                }
+                Button(goal.pendingCheckinAt != nil && !goal.practicedToday && !goal.restedToday ? "오늘 해보셨나요?" : "세부 계획 · 기록 보기") { showDetails = true }
+                    .font(.system(size: 12)).foregroundStyle(AriaTheme.mint)
+                    .accessibilityIdentifier("goal-details-\(goal.id)")
             }
-
-            VStack(spacing: 7) {
-                HStack {
-                    Text("진행")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(AriaTheme.textDim)
-                    Spacer()
-                    Text("\(goal.progress)%")
-                        .font(AriaTheme.mono(11, weight: .semibold))
-                        .foregroundColor(AriaTheme.mint)
-                }
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.white.opacity(0.06))
-                        Capsule()
-                            .fill(LinearGradient(colors: [AriaTheme.mint, AriaTheme.gold], startPoint: .leading, endPoint: .trailing))
-                            .frame(width: proxy.size.width * CGFloat(goal.progress) / 100)
-                    }
-                }
-                .frame(height: 5)
-            }
-
-            HStack(spacing: 9) {
-                GoalActionPill(
-                    icon: goal.reminderEnabled ? "bell.fill" : "bell.slash",
-                    label: goal.reminderLabel,
-                    active: goal.reminderEnabled && !goal.isPaused
-                ) { showDetails = true }
-
-                GoalActionPill(
-                    icon: goal.isPaused ? "play.fill" : "pause.fill",
-                    label: goal.isPaused ? "다시 시작" : "잠시 멈춤",
-                    active: false
-                ) { vm.togglePause(goal) }
-            }
-            .disabled(isMutating)
-
-            Button(goal.pendingCheckinAt == nil ? "진행 기록 · 확인 설정" : "오늘 진행은 어땠나요? 기록하기") { showDetails = true }
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(AriaTheme.mint)
-                .disabled(isMutating)
-                .accessibilityIdentifier("goal-details-\(goal.id)")
         }
-        .padding(18)
-        .background(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(AriaTheme.surface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .strokeBorder(goal.isPaused ? AriaTheme.gold.opacity(0.18) : AriaTheme.hairline)
-                )
-        )
-        .confirmationDialog("이 목표를 목록에서 삭제할까요?", isPresented: $showArchive) {
-            Button("삭제", role: .destructive) { vm.archive(goal) }
-            Button("취소", role: .cancel) {}
+        .padding(18).ariaSurface()
+        .confirmationDialog("이 실천을 보관할까요? 기록은 남아 있어요.", isPresented: $showArchive) {
+            Button("보관하기") { Task { await vm.archive(goal) } }
         }
         .sheet(isPresented: $showDetails) { GoalDetailSheet(goal: goal, vm: vm) }
     }
 }
 
-private struct GoalActionPill: View {
-    let icon: String
-    let label: String
-    let active: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: icon).font(.system(size: 10, weight: .semibold))
-                Text(label).font(.system(size: 10, weight: .medium)).lineLimit(1)
-            }
-            .foregroundColor(active ? .black : AriaTheme.textSecondary)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8)
-            .background(Capsule().fill(active ? AriaTheme.mint : AriaTheme.surface2))
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-private struct CompletedGoalRow: View {
-    let goal: GoalItem
-    let onArchive: () -> Void
-
-    var body: some View {
-        HStack(spacing: 13) {
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundColor(AriaTheme.mint)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(goal.title)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(AriaTheme.textPrimary)
-                Text("완료 · 상기 종료")
-                    .font(.system(size: 10))
-                    .foregroundColor(AriaTheme.textDim)
-            }
-            Spacer()
-            Button(action: onArchive) {
-                Image(systemName: "archivebox")
-                    .foregroundColor(AriaTheme.textDim)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(15)
-        .background(RoundedRectangle(cornerRadius: 15).fill(AriaTheme.surface))
-    }
-}
-
-private struct GoalCreateSheet: View {
+struct GoalCreateSheet: View {
     @ObservedObject var vm: GoalsViewModel
-    @Binding var isPresented: Bool
+    var plan: GoalPlanGroup? = nil
+    @Environment(\.dismiss) private var dismiss
     @State private var title = ""
-    @State private var hasTarget = false
-    @State private var targetDate = Date()
-    @State private var reminderEnabled = false
-    @State private var intervalDays = 3
-    @State private var reminderTime = GoalReminderClock.date("19:00")
-    @State private var isSaving = false
-    @State private var deliveryMode = "home_voice"
+    @State private var details = ""
+    @State private var supplementNames: [String] = []
+    @State private var reminder = GoalReminderDraft()
+    private var cleanTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                AriaTheme.bg.ignoresSafeArea()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("목표 이름")
-                                .font(AriaTheme.label())
-                                .tracking(1)
-                                .foregroundColor(AriaTheme.textDim)
-                            TextField("예: 이번 달에 책 한 권 읽기", text: $title, axis: .vertical)
-                                .font(.system(size: 16))
-                                .foregroundColor(AriaTheme.textPrimary)
-                                .padding(16)
-                                .background(RoundedRectangle(cornerRadius: 16).fill(AriaTheme.surface2))
-                        }
-
-                        settingCard {
-                            Toggle("목표일 정하기", isOn: $hasTarget)
-                                .tint(AriaTheme.mint)
-                            if hasTarget {
-                                DatePicker("목표일", selection: $targetDate, displayedComponents: .date)
-                                    .datePickerStyle(.compact)
-                                    .tint(AriaTheme.mint)
+            Form {
+                Section {
+                    TextField("예: 영양제 챙기기", text: $title).accessibilityIdentifier("practice-title")
+                    Text("매일 가볍게 확인할 것만 적어 주세요. 알림은 선택이에요.").font(.caption).foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack {
+                            ForEach(["기상", "영양제 챙기기", "도서관 가기"], id: \.self) { example in
+                                Button(example) { title = example }.buttonStyle(.bordered).font(.caption)
                             }
                         }
-
-                        settingCard {
-                            Toggle("ARIA가 진행 상황 확인하기", isOn: $reminderEnabled)
-                                .tint(AriaTheme.mint)
-                            Text("꺼두면 목표만 기록하고 먼저 알리지 않아요.")
-                                .font(.system(size: 11))
-                                .foregroundColor(AriaTheme.textDim)
-                            if reminderEnabled {
-                                Stepper("\(intervalDays)일 간격", value: $intervalDays, in: 1...30)
-                                DatePicker("알릴 시각", selection: $reminderTime, displayedComponents: .hourAndMinute)
-                                    .tint(AriaTheme.mint)
-                                    .environment(\.timeZone, TimeZone(identifier: "Asia/Seoul")!)
-                                GoalDeliveryPicker(selection: $deliveryMode)
-                            }
-                        }
-
-                        Button(action: save) {
-                            Group {
-                                if isSaving { ProgressView().tint(.black) }
-                                else { Text("목표 저장") }
-                            }
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(.black)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 52)
-                            .background(RoundedRectangle(cornerRadius: 16).fill(canSave ? AriaTheme.mint : AriaTheme.textDim))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canSave || isSaving)
                     }
-                    .padding(22)
+                } header: { Text("내가 꾸준히 하고 싶은 일") }
+                if cleanTitle.contains("영양제") || !supplementNames.isEmpty {
+                    Section("챙길 영양제") { SupplementNameFields(names: $supplementNames) }
+                }
+                Section("세부 내용 · 선택") { TextEditor(text: $details).frame(minHeight: 120).accessibilityIdentifier("practice-description") }
+                Section("가볍게 상기하기") { GoalReminderFields(draft: $reminder) }
+                if let error = vm.mutationError { Section { Text(error).foregroundStyle(AriaTheme.rose) } }
+                Section {
+                    Button {
+                        save()
+                    } label: {
+                        HStack { Spacer(); if vm.isCreating { ProgressView() } else { Text("실천 등록하기") }; Spacer() }
+                    }.disabled(cleanTitle.isEmpty || vm.isCreating || !reminder.isValid)
+                        .accessibilityIdentifier("save-practice")
                 }
             }
-            .navigationTitle("새 목표")
-            .navigationBarTitleDisplayMode(.inline)
+            .disabled(vm.isCreating)
+            .interactiveDismissDisabled(vm.isCreating)
+            .navigationTitle(plan == nil ? "새로운 작은 실천" : "목표 안에 실천 추가").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("닫기") { isPresented = false }
-                        .foregroundColor(AriaTheme.textSecondary)
+                    Button("등록") { save() }.disabled(cleanTitle.isEmpty || vm.isCreating || !reminder.isValid)
+                        .accessibilityIdentifier("save-practice-toolbar")
                 }
+                ToolbarItem(placement: .topBarTrailing) { Button("닫기") { dismiss() } }
             }
-        }
-        .preferredColorScheme(.dark)
+            .tint(AriaTheme.mint)
+        }.preferredColorScheme(.dark)
     }
-
-    private var canSave: Bool {
-        !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private func settingCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 14, content: content)
-            .font(.system(size: 14))
-            .foregroundColor(AriaTheme.textPrimary)
-            .padding(17)
-            .background(RoundedRectangle(cornerRadius: 18).fill(AriaTheme.surface))
-    }
-
     private func save() {
-        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanTitle.isEmpty else { return }
-        isSaving = true
-
-        let targetAt: String? = hasTarget ? Self.isoDate(targetDate, endOfDay: true) : nil
-        let time = Self.timeString(reminderTime)
-        vm.create(
-            title: cleanTitle,
-            targetAt: targetAt,
-            reminderEnabled: reminderEnabled,
-            intervalDays: intervalDays,
-            preferredTime: time,
-            deliveryMode: deliveryMode
-        ) { succeeded in
-            isSaving = false
-            if succeeded { isPresented = false }
-        }
-    }
-
-    private static func isoDate(_ date: Date, endOfDay: Bool) -> String {
-        var components = Calendar.current.dateComponents([.year, .month, .day], from: date)
-        components.hour = endOfDay ? 23 : 0
-        components.minute = endOfDay ? 59 : 0
-        components.second = endOfDay ? 59 : 0
-        let resolved = Calendar.current.date(from: components) ?? date
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.string(from: resolved)
-    }
-
-    private static func timeString(_ date: Date) -> String {
-        GoalReminderClock.string(date)
+        Task { if await vm.create(title: cleanTitle, reminder: reminder, description: details, plan: plan, supplementNames: supplementNames) { dismiss() } }
     }
 }

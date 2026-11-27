@@ -9,7 +9,40 @@ struct ChatMessage: Identifiable {
 
     var isUser: Bool { role == "user" }
 
+    // The current API omits message IDs. Reuse identities across polling without
+    // collapsing repeated messages that have the same text and timestamp.
+    static func decodeHistory(_ rows: [[String: Any]], reusing previous: [ChatMessage]) -> [ChatMessage] {
+        var reused = Set<UUID>()
+        return rows.compactMap { row in
+            guard let role = row["role"] as? String,
+                  ["user", "assistant"].contains(role),
+                  let content = row["content"] as? String,
+                  !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            let createdAt = row["created_at"] as? String ?? ""
+            let existing = previous.first {
+                !reused.contains($0.id) && $0.role == role && $0.content == content && $0.createdAt == createdAt
+            }
+            let id = existing?.id ?? UUID()
+            reused.insert(id)
+            return ChatMessage(id: id, role: role, content: content, createdAt: createdAt)
+        }
+    }
+    var dayKey: String {
+        guard let date = ScheduleClock.parse(createdAt) else { return "" }
+        return GoalReminderClock.day(date)
+    }
+
+    var dateAndTime: String {
+        if let date = ScheduleClock.parse(createdAt) {
+            return GoalReminderClock.day(date).replacingOccurrences(of: "-", with: ".") + " · " + shortTime
+        }
+        guard createdAt.count >= 16 else { return createdAt }
+        let date = String(createdAt.prefix(10)).replacingOccurrences(of: "-", with: ".")
+        return "\(date) · \(shortTime)"
+    }
+
     var shortTime: String {
+        if let date = ScheduleClock.parse(createdAt) { return GoalReminderClock.string(date) }
         guard createdAt.count >= 16 else { return "" }
         let idx = createdAt.index(createdAt.startIndex, offsetBy: 11)
         let end = createdAt.index(idx, offsetBy: 5, limitedBy: createdAt.endIndex) ?? createdAt.endIndex
@@ -60,10 +93,10 @@ struct TodayHomeSnapshot {
     let tasks: [[String: Any]]
     let events: [[String: Any]]
     let alarms: [[String: Any]]
-    let conditionScore: Int?
-    let selfConditionScore: Int?
-    let conditionLabel: String?
+    let condition: ConditionSummary?
+    var conditionScore: Int? { condition?.estimatedTotal }
     let waterCups: Int
+    let waterMl: Int?
     let latestWeightKg: Double?
     let lastSleepMinutes: Int?
 }
@@ -85,10 +118,16 @@ class AriaViewModel: ObservableObject {
     }
     @Published var chatHistory: [ChatMessage] = []
     @Published var connectionState: AriaConnectionState = .checking
+    @Published var dailyQuote: DailyQuoteResponse?
+    @Published var dailyQuoteError: String?
 
     private let settings: AppSettings
     private var isLoadingToday = false
+    private var todayRevision = 0
+    private var refreshTodayAfterCurrent = false
     private var isLoadingHistory = false
+    private var isLoadingQuote = false
+    private var nextQuoteRefreshAt = Date.distantPast
     private var scope: String
     private let pendingStore: PendingInputStore
     private var sendTask: Task<Void, Never>?
@@ -127,6 +166,9 @@ class AriaViewModel: ObservableObject {
         nextRefreshAt = .distantPast
         connectionFailures = 0
         homeSnapshot = nil
+        dailyQuote = nil
+        dailyQuoteError = nil
+        nextQuoteRefreshAt = .distantPast
         urgentItem = nil
         chatHistory = []
         receipts = []
@@ -144,30 +186,62 @@ class AriaViewModel: ObservableObject {
             do {
                 let raw = try await context.chatHistory()
                 guard scope == startingScope else { return }
-                chatHistory = raw.compactMap { dict -> ChatMessage? in
-                    guard let role = dict["role"] as? String,
-                          let content = dict["content"] as? String,
-                          !content.isEmpty else { return nil }
-                    let createdAt = dict["created_at"] as? String ?? ""
-                    return ChatMessage(id: UUID(), role: role, content: content, createdAt: createdAt)
-                }
+                chatHistory = ChatMessage.decodeHistory(raw, reusing: chatHistory)
             } catch {
                 // 서버 오프라인 시 기존 receipts 유지
             }
         }
     }
 
+    func refreshDailyQuote(force: Bool = false) {
+        let today = DailyQuoteResponse.koreaDate()
+        if let previous = dailyQuote, previous.date != today { dailyQuote = nil }
+        guard !isLoadingQuote, force || (dailyQuote == nil && Date() >= nextQuoteRefreshAt) else { return }
+        isLoadingQuote = true
+        let context = api
+        let startingScope = scope
+        Task {
+            defer { isLoadingQuote = false }
+            do {
+                let result = try await context.dailyQuote()
+                guard scope == startingScope else { return }
+                guard result.date == DailyQuoteResponse.koreaDate(),
+                      (result.status == "available" && result.quote != nil)
+                        || (result.status == "exhausted" && result.quote == nil) else {
+                    throw AriaError.invalidResponse
+                }
+                dailyQuote = result
+                dailyQuoteError = nil
+                nextQuoteRefreshAt = .distantPast
+            } catch {
+                guard scope == startingScope else { return }
+                dailyQuoteError = error.localizedDescription
+                nextQuoteRefreshAt = Date().addingTimeInterval(60)
+            }
+        }
+    }
+
     func refreshTodayLine(force: Bool = false) {
-        guard !isLoadingToday else { return }
+        guard !isLoadingToday else {
+            if force { todayRevision += 1; refreshTodayAfterCurrent = true }
+            return
+        }
         guard force || Date() >= nextRefreshAt else { return }
         isLoadingToday = true
         let context = api
         let startingScope = scope
+        let startingRevision = todayRevision
         Task {
-            defer { isLoadingToday = false }
+            defer {
+                isLoadingToday = false
+                if refreshTodayAfterCurrent {
+                    refreshTodayAfterCurrent = false
+                    refreshTodayLine(force: true)
+                }
+            }
             do {
                 let today = try await context.today()
-                guard scope == startingScope else { return }
+                guard scope == startingScope, todayRevision == startingRevision else { return }
                 let snap = buildHomeSnapshot(today)
                 homeSnapshot = snap
                 homeStatusMessage = emotionalStatus(snap)
@@ -177,7 +251,7 @@ class AriaViewModel: ObservableObject {
                 nextRefreshAt = .distantPast
                 loadChatHistory()
             } catch {
-                guard scope == startingScope else { return }
+                guard scope == startingScope, todayRevision == startingRevision else { return }
                 connectionFailures += 1
                 nextRefreshAt = Date().addingTimeInterval(min(60, pow(2, Double(min(connectionFailures, 5))) * 2))
                 let code = (error as? AriaError)
@@ -221,11 +295,43 @@ class AriaViewModel: ObservableObject {
     func retry(_ item: CaptureItem) {
         guard !isSending, pendingCaptures.contains(where: { $0.id == item.id }) else { return }
         guard Date().timeIntervalSince(item.createdAt) < 86400 else {
-            receipts.insert(ReceiptCard(title: "목록 확인 필요", subtitle: "접수한 지 하루가 지난 입력이에요. 중복 저장을 피하려면 현재 목록을 확인하고 새 요청을 입력해 주세요."), at: 0)
+            recoverLifeCapture(item)
             return
         }
         if item.channel == .conversation { sendConversation(item) }
         else { sendCapture(item) }
+    }
+
+    private func recoverLifeCapture(_ item: CaptureItem) {
+        isSending = true
+        activeRequestId = item.id
+        let startingScope = scope
+        let context = api
+        sendTask = Task {
+            defer {
+                if activeRequestId == item.id {
+                    activeRequestId = nil
+                    isSending = false
+                }
+            }
+            do {
+                let result = try await context.recoverLifeCapture(item)
+                try Task.checkCancellation()
+                guard scope == startingScope else { return }
+                let saved = result["saved"] as? Bool == true
+                let answer = result["answer"] as? String ?? "원래 입력의 기록 여부를 확인해 주세요."
+                receipts.insert(ReceiptCard(title: saved ? "생활 기록 확인" : "목록 확인 필요", subtitle: answer), at: 0)
+                if saved {
+                    removeCapture(item)
+                    refreshTodayLine()
+                    AriaHaptics.success()
+                }
+            } catch {
+                guard scope == startingScope, !Task.isCancelled else { return }
+                receipts.insert(ReceiptCard(title: "다시 확인 필요", subtitle: error.localizedDescription), at: 0)
+                AriaHaptics.error()
+            }
+        }
     }
 
     private func sendConversation(_ item: CaptureItem) {
@@ -294,9 +400,13 @@ class AriaViewModel: ObservableObject {
                 let result = try await context.capture(text: item.text, requestId: item.id.uuidString)
                 try Task.checkCancellation()
                 guard scope == startingScope else { return }
-                guard result["saved"] as? Bool == true else { throw AriaError.invalidResponse }
-                let intent = result["intent"] as? String ?? ""
                 let answer = result["answer"] as? String ?? "처리했어요."
+                guard result["saved"] as? Bool == true else {
+                    receipts.insert(ReceiptCard(title: "추가 확인 필요", subtitle: answer), at: 0)
+                    onDone?()
+                    return
+                }
+                let intent = result["intent"] as? String ?? ""
                 let title = intentLabel(intent)
 
                 receipts.insert(ReceiptCard(title: title, subtitle: answer), at: 0)
@@ -370,7 +480,6 @@ class AriaViewModel: ObservableObject {
         let tasks  = today["tasks"]  as? [[String: Any]] ?? []
         let alarms = today["alarms"] as? [[String: Any]] ?? []
         let condition = today["condition"] as? [String: Any]
-        let selfCondition = today["self_reported_condition"] as? [String: Any]
         let latestWeight = today["latest_weight"] as? [String: Any]
         let lastSleep = today["last_sleep"] as? [String: Any]
 
@@ -384,10 +493,12 @@ class AriaViewModel: ObservableObject {
             tasks: tasks,
             events: events,
             alarms: alarms,
-            conditionScore: number(condition?["total"]).map { Int($0) },
-            selfConditionScore: number(selfCondition?["score"]).map { Int($0) },
-            conditionLabel: condition?["label"] as? String,
+            condition: condition.flatMap { dict in
+                guard let data = try? JSONSerialization.data(withJSONObject: dict) else { return nil }
+                return try? JSONDecoder().decode(ConditionSummary.self, from: data)
+            },
             waterCups: Int(number(today["water_cups"]) ?? 0),
+            waterMl: number(today["water_ml"]).map { Int($0) },
             latestWeightKg: number(latestWeight?["weight_kg"]),
             lastSleepMinutes: number(lastSleep?["duration_minutes"]).map { Int($0) }
         )
@@ -543,10 +654,12 @@ class DayViewModel: ObservableObject {
     private var dayRequestId: UUID?
     private var monthRequestId: UUID?
     private var monthRequestKey = ""
+    private let includeLifelog: Bool
 
-    init(settings: AppSettings? = nil) {
+    init(settings: AppSettings? = nil, includeLifelog: Bool = false) {
         let settings = settings ?? .shared
         self.settings = settings
+        self.includeLifelog = includeLifelog
         self.api = AriaAPI(baseUrl: settings.serverUrl, userId: settings.userId)
     }
 
@@ -572,7 +685,12 @@ class DayViewModel: ObservableObject {
                 )
                 try Task.checkCancellation()
                 let todayEvents = events.filter { ($0["start_at"] as? String)?.hasPrefix(dateStr) == true }
-                let summary = ScheduleClock.calendar.isDateInToday(date) ? (try? await context.today()) : nil
+                var summary = ScheduleClock.calendar.isDateInToday(date) ? (try? await context.today()) : nil
+                if includeLifelog {
+                    let timeline = try await context.lifelogTimeline(date: dateStr)
+                    if summary == nil { summary = [:] }
+                    summary?["lifelog_entries"] = timeline["entries"]
+                }
                 try Task.checkCancellation()
                 guard ScheduleClock.calendar.isDate(selectedDate, inSameDayAs: date), dayRequestId == requestId else { return }
                 dayState = .success(events: todayEvents, summary: summary)
@@ -660,37 +778,23 @@ class InsightViewModel: ObservableObject {
 
     let api: AriaAPI
 
-    func refresh() {
-        state = .loading
-        Task {
-            async let planning = try? await api.planningToday()
-            async let sleep = try? await api.sleepStats()
-            async let today = try? await api.today()
-            async let weekly = try? await api.weeklyReport()
-            let (p, s, t, w) = await (planning, sleep, today, weekly)
+    private var refreshTask: Task<Void, Never>?
 
-            guard p != nil || s != nil || t != nil || w != nil else {
-                state = .error("서버에서 상태 데이터를 불러오지 못했어요.")
+    func refresh() {
+        refreshTask?.cancel()
+        if case .success = state {} else { state = .loading }
+        refreshTask = Task {
+            async let planning = try? await api.planningToday()
+            async let summary = try? await api.insightSummary()
+            let (p, s) = await (planning, summary)
+            guard !Task.isCancelled else { return }
+            guard p != nil || s != nil else {
+                state = .error("서버에서 인사이트를 불러오지 못했어요.")
                 return
             }
-
             var merged = p ?? [:]
-            if let s {
-                merged["sleep_stats"] = s
-            }
-            if let t {
-                merged["today"] = t
-            }
-            if let w {
-                merged["weekly_report"] = w
-            }
-            if let s,
-               var condition = merged["condition"] as? [String: Any],
-               condition["avg_sleep"] == nil,
-               let avgSleep = s["avg_sleep_hours"] {
-                condition["avg_sleep"] = "\(avgSleep)h"
-                merged["condition"] = condition
-            }
+            if let s { merged["summary"] = s }
+            else { merged["summary_error"] = "기간별 기록을 불러오지 못했어요. 잠시 후 새로고침해 주세요." }
             state = .success(merged)
         }
     }

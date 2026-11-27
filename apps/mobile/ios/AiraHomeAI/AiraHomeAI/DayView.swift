@@ -3,8 +3,9 @@ import Combine
 
 struct DayView: View {
     var isActive = true
-    @StateObject private var vm = DayViewModel()
-    @State private var scrollProxy: ScrollViewProxy? = nil
+    @StateObject private var vm = DayViewModel(includeLifelog: true)
+    @State private var scrollProxy: ScrollViewProxy?
+    @State private var didScrollToToday = false
     @Environment(\.scenePhase) private var scenePhase
     private let refreshTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
@@ -17,80 +18,79 @@ struct DayView: View {
         }
     }
 
-    private var nowY: CGFloat { DayDataTools.nowY(for: vm.selectedDate) }
     private var isToday: Bool { ScheduleClock.calendar.isDateInToday(vm.selectedDate) }
 
     var body: some View {
-        ZStack(alignment: .top) {
+        ZStack {
             AriaTheme.bg.ignoresSafeArea()
-
-            ScrollView(showsIndicators: false) {
-                ScrollViewReader { proxy in
-                    VStack(spacing: 18) {
+            ScrollViewReader { proxy in
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Color.clear.frame(height: 1).id("timeline-top")
                         if case .loading = vm.dayState {
                             LoadingRow()
-                                .padding(.horizontal, 28)
                         } else if case .error(let message) = vm.dayState {
                             ErrorRow(message: message)
-                                .padding(.horizontal, 28)
-                        }
-
-                        ZStack(alignment: .topLeading) {
-                            DayCanvas(stops: stops, nowY: nowY)
-                            ForEach(stops) { stop in
-                                LineStopView(stop: stop)
-                            }
-                            if stops.isEmpty, case .success = vm.dayState {
+                        } else if case .success = vm.dayState {
+                            if stops.isEmpty {
                                 EmptyState(
                                     icon: "waveform.path.ecg",
                                     title: "기록된 흐름이 없어요",
-                                    subtitle: "이 날짜에 저장된 일정, 알림, 할 일이 없어요."
+                                    subtitle: "이 날짜에 저장된 일정, 알림, 할 일, 생활 기록이 없어요."
                                 )
-                                .padding(.horizontal, 28)
-                                .padding(.top, 180)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 80)
+                            } else {
+                                ForEach(DayDataTools.rows(stops: stops, selectedDate: vm.selectedDate)) { row in
+                                    TimelineTimeRow(row: row)
+                                        .id(row.id)
+                                }
+                                let untimed = stops.filter { $0.minute == nil }
+                                if !untimed.isEmpty {
+                                    Text("종일 · 시간 미정")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(AriaTheme.textSecondary)
+                                        .padding(.top, 20)
+                                        .padding(.bottom, 12)
+                                    VStack(spacing: 12) {
+                                        ForEach(untimed) { stop in TimelineEntryCard(stop: stop) }
+                                    }
+                                }
                             }
-
-                            // 현재 시각 스크롤 앵커 — offset이 아닌 padding으로 레이아웃 위치 이동
-                            Color.clear
-                                .frame(width: 1, height: 1)
-                                .id("now-anchor")
-                                .padding(.top, nowY)
                         }
-                        .frame(height: 1280)
-                        .padding(.bottom, 90)
                     }
-                    .padding(.top, 112)
-                    .onAppear {
-                        scrollProxy = proxy
-                        scrollToNow(proxy: proxy, animated: false)
-                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 12)
+                    .padding(.bottom, 28)
                 }
+                .accessibilityIdentifier("timeline-scroll")
+                .onAppear { scrollProxy = proxy; scrollToNowIfNeeded() }
             }
-
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
             DayHeader(
                 date: vm.selectedDate,
                 count: stops.count,
                 isToday: isToday,
-                onPrev: {
-                    let prev = ScheduleClock.calendar.date(byAdding: .day, value: -1, to: vm.selectedDate) ?? vm.selectedDate
-                    vm.loadDay(prev)
-                },
-                onNext: {
-                    let next = ScheduleClock.calendar.date(byAdding: .day, value: 1, to: vm.selectedDate) ?? vm.selectedDate
-                    vm.loadDay(next)
-                },
+                onPrev: { changeDay(by: -1) },
+                onNext: { changeDay(by: 1) },
                 onToday: {
+                    didScrollToToday = false
                     vm.loadDay(Date())
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                        if let p = scrollProxy { scrollToNow(proxy: p, animated: true) }
-                    }
                 }
             )
         }
-        .onAppear {
-            vm.loadDay(vm.selectedDate)
+        .onAppear { vm.loadDay(vm.selectedDate) }
+        .onChange(of: stops.map(\.id)) { _, _ in scrollToNowIfNeeded() }
+        .onChange(of: vm.selectedDate) { _, _ in
+            didScrollToToday = false
+            scrollProxy?.scrollTo("timeline-top", anchor: .top)
         }
         .onChange(of: isActive) { _, active in if active { vm.loadDay(vm.selectedDate) } }
+        .onReceive(NotificationCenter.default.publisher(for: .ariaDataChanged)) { _ in
+            vm.loadDay(vm.selectedDate, showLoading: false)
+        }
         .onReceive(refreshTimer) { _ in
             guard scenePhase == .active, isActive else { return }
             vm.loadDay(vm.selectedDate, showLoading: false)
@@ -100,14 +100,15 @@ struct DayView: View {
         }
     }
 
-    private func scrollToNow(proxy: ScrollViewProxy, animated: Bool) {
-        guard isToday else { return }
-        let work = { proxy.scrollTo("now-anchor", anchor: .center) }
-        if animated {
-            withAnimation(.easeInOut(duration: 0.5)) { work() }
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { work() }
-        }
+    private func changeDay(by days: Int) {
+        let date = ScheduleClock.calendar.date(byAdding: .day, value: days, to: vm.selectedDate) ?? vm.selectedDate
+        vm.loadDay(date)
+    }
+
+    private func scrollToNowIfNeeded() {
+        guard isToday, !stops.isEmpty, !didScrollToToday, let proxy = scrollProxy else { return }
+        didScrollToToday = true
+        DispatchQueue.main.async { proxy.scrollTo("now-anchor", anchor: .center) }
     }
 }
 
@@ -121,17 +122,14 @@ private struct DayHeader: View {
     let onNext: () -> Void
     let onToday: () -> Void
 
-    private var isFuture: Bool {
-        ScheduleClock.calendar.startOfDay(for: date) > ScheduleClock.calendar.startOfDay(for: Date())
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            AriaWordmark().padding(.bottom, 18)
             HStack {
                 Text("타임라인")
                     .font(AriaTheme.label())
                     .tracking(1.5)
-                    .foregroundColor(AriaTheme.mint)
+                    .foregroundColor(AriaTheme.gold)
                 Spacer()
                 // 날짜 이동 컨트롤
                 HStack(spacing: 0) {
@@ -139,8 +137,9 @@ private struct DayHeader: View {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundColor(AriaTheme.textSecondary)
-                            .frame(width: 32, height: 28)
+                            .frame(width: 36, height: 44)
                     }
+                    .accessibilityLabel("이전 날짜")
                     if !isToday {
                         Button(action: onToday) {
                             Text("오늘")
@@ -156,8 +155,9 @@ private struct DayHeader: View {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundColor(AriaTheme.textSecondary)
-                            .frame(width: 32, height: 28)
+                            .frame(width: 36, height: 44)
                     }
+                    .accessibilityLabel("다음 날짜")
                 }
                 .buttonStyle(.plain)
             }
@@ -165,9 +165,10 @@ private struct DayHeader: View {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(DayDataTools.dateTitle(date))
                     .font(AriaTheme.editorial(32))
+                    .accessibilityIdentifier("timeline-date")
                     .foregroundColor(AriaTheme.textPrimary)
                 Text("· \(DayDataTools.weekday(date))")
-                    .font(AriaTheme.editorial(28))
+                    .font(.system(size: 16))
                     .foregroundColor(AriaTheme.textDim)
                 if isToday {
                     Text("TODAY")
@@ -182,9 +183,10 @@ private struct DayHeader: View {
             .padding(.top, 6)
 
             HStack(spacing: 18) {
-                Legend(label: "이벤트", color: AriaTheme.gold)
+                Legend(label: "일정", color: AriaTheme.gold)
                 Legend(label: "알림", color: AriaTheme.mint)
-                Legend(label: "할일", color: AriaTheme.sage)
+                Legend(label: "할 일", color: AriaTheme.sage)
+                Legend(label: "생활", color: AriaTheme.purple)
                 Spacer()
                 if count > 0 {
                     Text("\(count)개")
@@ -195,16 +197,11 @@ private struct DayHeader: View {
             }
             .padding(.top, 14)
         }
-        .padding(.horizontal, 28)
-        .padding(.top, 12)
+        .padding(.horizontal, AriaTheme.pageInset)
+        .padding(.top, 20)
         .padding(.bottom, 18)
-        .background(
-            LinearGradient(
-                colors: [AriaTheme.bg, AriaTheme.bg.opacity(0.88), .clear],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        )
+        .overlay(alignment: .bottom) { Rectangle().fill(AriaTheme.hairline).frame(height: 1) }
+        .background(AriaTheme.bg)
     }
 }
 
@@ -220,195 +217,204 @@ private struct Legend: View {
     }
 }
 
-// MARK: - Canvas
+// MARK: - Timeline rows
 
-private struct DayCanvas: View {
-    let stops: [LineStop]
-    let nowY: CGFloat
+private struct TimelineTimeRow: View {
+    let row: TimelineRow
+    @ScaledMetric(relativeTo: .caption) private var timeColumnWidth = 48
+    private var color: Color { row.isNow ? AriaTheme.mint : (row.entries.first?.color ?? AriaTheme.textSecondary) }
 
     var body: some View {
-        Canvas { context, size in
-            let xBody = size.width * 0.28
-            let xMind = size.width * 0.68
-
-            // 시간 가이드 라인
-            for (label, y) in DayDataTools.hourGuides {
-                var rule = Path()
-                rule.move(to: CGPoint(x: 0, y: y))
-                rule.addLine(to: CGPoint(x: size.width, y: y))
-                context.stroke(rule, with: .color(AriaTheme.hairline), lineWidth: 1)
-                context.draw(
-                    Text(label).font(AriaTheme.mono(9)).foregroundColor(AriaTheme.textDim),
-                    at: CGPoint(x: 38, y: y - 9)
-                )
+        HStack(alignment: .top, spacing: 24) {
+            Text(row.time)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(row.isNow ? AriaTheme.mint : AriaTheme.textSecondary)
+                .frame(width: timeColumnWidth, alignment: .trailing)
+                .padding(.top, 14)
+                .accessibilityIdentifier("timeline-time-" + row.id)
+            if row.isNow {
+                HStack(spacing: 10) {
+                    Rectangle().fill(AriaTheme.mint.opacity(0.35)).frame(height: 1)
+                    Text("현재 시각")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(AriaTheme.mint)
+                        .fixedSize()
+                }
+                .frame(minHeight: 44)
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(row.entries) { stop in TimelineEntryCard(stop: stop) }
+                }
             }
-
-            // 이벤트/알림 라인
-            let bodyStops = stops.filter { $0.side == .left }.sorted { $0.y < $1.y }
-            let mindStops = stops.filter { $0.side == .right }.sorted { $0.y < $1.y }
-            drawLine(context: context, x: xBody, stops: bodyStops, color: AriaTheme.mint)
-            drawLine(context: context, x: xMind, stops: mindStops, color: AriaTheme.gold.opacity(0.9))
-
-            // NOW 라인
-            var now = Path()
-            now.move(to: CGPoint(x: 0, y: nowY))
-            now.addLine(to: CGPoint(x: size.width, y: nowY))
-            context.stroke(
-                now,
-                with: .color(AriaTheme.mint.opacity(0.35)),
-                style: StrokeStyle(lineWidth: 1, dash: [2, 3])
-            )
-            context.draw(
-                Text("NOW").font(AriaTheme.mono(10)).foregroundColor(AriaTheme.mint),
-                at: CGPoint(x: size.width - 38, y: nowY - 10)
-            )
         }
-    }
-
-    private func drawLine(context: GraphicsContext, x: CGFloat, stops: [LineStop], color: Color) {
-        guard let first = stops.first, let last = stops.last else { return }
-        var path = Path()
-        path.move(to: CGPoint(x: x, y: first.y))
-        path.addLine(to: CGPoint(x: x, y: last.y))
-        context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 2.8, lineCap: .round))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.bottom, 18)
+        .background(alignment: .leading) {
+            Rectangle()
+                .fill(AriaTheme.hairline)
+                .frame(width: 1)
+                .offset(x: timeColumnWidth + 12)
+        }
+        .overlay(alignment: .topLeading) {
+            Circle()
+                .fill(color)
+                .frame(width: 8, height: 8)
+                .offset(x: timeColumnWidth + 8, y: 18)
+                .accessibilityHidden(true)
+        }
     }
 }
 
-// MARK: - Stop View
-
-private struct LineStopView: View {
+private struct TimelineEntryCard: View {
     let stop: LineStop
 
-    private var lineXRatio: CGFloat { stop.side == .left ? 0.28 : 0.68 }
-
     var body: some View {
-        GeometryReader { proxy in
-            let w = proxy.size.width
-            let lineX = w * lineXRatio
-            let isLeft = stop.side == .left
-            // 텍스트 영역: 라인과 화면 엣지 사이 공간을 꽉 채움 (갭 8pt + 가장자리 여백 6pt)
-            let textWidth = isLeft ? lineX - 14 : w - lineX - 14
-            let textCenterX = isLeft ? (lineX - 14) / 2 : lineX + 14 + (w - lineX - 14) / 2
-
-            ZStack {
-                Circle()
-                    .fill(stop.highlight ? stop.color : AriaTheme.bg)
-                    .overlay(Circle().strokeBorder(stop.color, lineWidth: 2))
-                    .shadow(color: stop.color.opacity(stop.highlight ? 0.8 : 0.25), radius: stop.highlight ? 18 : 8)
-                    .frame(width: stop.highlight ? 14 : 8, height: stop.highlight ? 14 : 8)
-                    .position(x: lineX, y: stop.y)
-
-                VStack(alignment: isLeft ? .trailing : .leading, spacing: 2) {
-                    Text(stop.time)
-                        .font(AriaTheme.mono(10))
-                        .tracking(0.8)
-                        .foregroundColor(stop.color)
-                    Text(stop.title)
-                        .font(stop.soft
-                              ? AriaTheme.editorial(13)
-                              : .system(size: 13, weight: stop.highlight ? .medium : .regular))
-                        .foregroundColor(stop.soft ? AriaTheme.textDim : AriaTheme.textPrimary)
-                        .lineLimit(2)
-                    Text(stop.meta)
-                        .font(.system(size: 10))
-                        .foregroundColor(AriaTheme.textDim)
-                        .lineLimit(1)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(stop.kind.label)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(stop.color)
+                Spacer(minLength: 8)
+                if stop.minute == nil {
+                    Text(stop.time).font(.caption).foregroundStyle(AriaTheme.textSecondary)
                 }
-                .frame(width: max(textWidth, 0), alignment: isLeft ? .trailing : .leading)
-                .position(x: textCenterX, y: stop.y + 4)
+            }
+            Text(stop.title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(AriaTheme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            if !stop.meta.isEmpty && stop.meta != stop.kind.label {
+                Text(stop.meta)
+                    .font(.caption)
+                    .foregroundStyle(AriaTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .ariaSurface(radius: 12)
+        .overlay(alignment: .leading) {
+            Capsule().fill(stop.color.opacity(0.65)).frame(width: 2).padding(.vertical, 14)
+        }
+        .accessibilityIdentifier("timeline-card-" + stop.id)
     }
 }
 
-// MARK: - Data Model
+// MARK: - Data model
 
-private struct LineStop: Identifiable {
-    enum Side { case left, right }
-    let id = UUID()
+struct LineStop: Identifiable {
+    enum Kind {
+        case event, alarm, task, life
+
+        var label: String {
+            switch self {
+            case .event: return "일정"
+            case .alarm: return "알림"
+            case .task: return "할 일"
+            case .life: return "생활 기록"
+            }
+        }
+
+        var color: Color {
+            switch self {
+            case .event: return AriaTheme.gold
+            case .alarm: return AriaTheme.mint
+            case .task: return AriaTheme.sage
+            case .life: return AriaTheme.purple
+            }
+        }
+    }
+
+    let id: String
     let time: String
+    let minute: Int?
     let title: String
     let meta: String
-    let y: CGFloat
-    let side: Side
-    let color: Color
-    var highlight = false
-    var soft = false
+    let kind: Kind
+    var color: Color { kind.color }
 }
 
-// MARK: - Data Tools
+struct TimelineRow: Identifiable {
+    let id: String
+    let time: String
+    let minute: Int
+    let entries: [LineStop]
+    var isNow = false
+}
 
-private enum DayDataTools {
+// MARK: - Data tools
 
-    // hourGuides는 y(forMinutes:)와 동일한 공식 사용 — 하드코딩 금지
-    static var hourGuides: [(String, CGFloat)] {
-        [(6, "06:00"), (9, "09:00"), (12, "12:00"), (15, "15:00"), (18, "18:00"), (21, "21:00")]
-            .map { (hour, label) in (label, y(forMinutes: Double(hour * 60))) }
-    }
-
+enum DayDataTools {
     static func stops(events: [[String: Any]], summary: [String: Any]?, selectedDate: Date) -> [LineStop] {
         var result: [LineStop] = []
-
-        result += events.enumerated().map { index, event in
-            let time = shortTime(event["start_at"] as? String) ?? "종일"
-            return LineStop(
-                time: time,
-                title: title(event) ?? "일정",
-                meta: event["location"] as? String ?? "",
-                y: y(for: time, fallbackIndex: index),
-                side: .right,
-                color: index == 0 ? AriaTheme.gold : AriaTheme.textSecondary,
-                highlight: index == 0
-            )
+        for (index, event) in events.enumerated() {
+            let allDay = (event["is_all_day"] as? Int == 1) || (event["is_all_day"] as? Bool == true)
+            let time = allDay ? nil : shortTime(event["start_at"] as? String)
+            result.append(LineStop(
+                id: identity("event", row: event, index: index),
+                time: allDay ? "종일" : (time ?? "시간 미정"),
+                minute: minute(time), title: title(event) ?? "일정",
+                meta: event["location"] as? String ?? "", kind: .event
+            ))
         }
-
+        for (index, entry) in list(summary?["lifelog_entries"]).enumerated() {
+            guard let recordedAt = entry["recorded_at"] as? String,
+                  let recordedDate = ScheduleClock.parse(recordedAt),
+                  ScheduleClock.calendar.isDate(recordedDate, inSameDayAs: selectedDate),
+                  let title = entry["title"] as? String else { continue }
+            let time = entry["has_exact_time"] as? Bool == false ? nil : shortTime(recordedAt)
+            let duration = entry["duration_minutes"] as? Int
+            let meta = duration.map { "수면 " + ($0 == 0 ? "0분" : PersonalStatusViewModel.durationText($0)) } ?? "생활 기록"
+            result.append(LineStop(
+                id: identity("life", row: entry, index: index), time: time ?? "시각 미기록", minute: minute(time),
+                title: title, meta: meta, kind: .life
+            ))
+        }
         if ScheduleClock.calendar.isDateInToday(selectedDate) {
-            result += list(summary?["alarms"]).prefix(4).enumerated().map { index, alarm in
-                let time = shortTime(alarm["trigger_at"] as? String) ?? "알림"
-                return LineStop(
-                    time: time,
-                    title: title(alarm) ?? "알림",
-                    meta: "대기 중",
-                    y: y(for: time, fallbackIndex: index + 3),
-                    side: .left,
-                    color: AriaTheme.mint,
-                    highlight: index == 0
-                )
+            for (index, alarm) in ScheduleDisplayData.alarms(summary).enumerated() {
+                let time = shortTime(alarm["trigger_at"] as? String)
+                result.append(LineStop(
+                    id: identity("alarm", row: alarm, index: index), time: time ?? "시간 미정", minute: minute(time),
+                    title: title(alarm) ?? "알림", meta: "대기 중", kind: .alarm
+                ))
             }
-
-            result += list(summary?["tasks"]).prefix(5).enumerated().map { index, task in
-                LineStop(
-                    time: "할 일",
-                    title: title(task) ?? "미완료 항목",
-                    meta: "오늘 목록",
-                    y: 240 + CGFloat(index * 120),
-                    side: .left,
-                    color: AriaTheme.sage,
-                    soft: index > 1
-                )
+            for (index, task) in list(summary?["tasks"]).enumerated() {
+                let dueAt = task["due_at"] as? String
+                let dueToday = dueAt.flatMap { ScheduleClock.parse($0) }.map {
+                    ScheduleClock.calendar.isDate($0, inSameDayAs: selectedDate)
+                } ?? false
+                let time = dueToday ? shortTime(dueAt) : nil
+                result.append(LineStop(
+                    id: identity("task", row: task, index: index), time: time ?? "시간 미정", minute: minute(time),
+                    title: title(task) ?? "미완료 항목", meta: dueToday ? "마감" : "미완료 할 일", kind: .task
+                ))
             }
         }
-
-        return result.sorted { $0.y < $1.y }
+        return result.enumerated().sorted {
+            let left = $0.element.minute ?? 1440
+            let right = $1.element.minute ?? 1440
+            return left == right ? $0.offset < $1.offset : left < right
+        }.map(\.element)
     }
 
-    static func nowY(for date: Date) -> CGFloat {
-        guard ScheduleClock.calendar.isDateInToday(date) else { return 839 } // 18:00 기본값
-        let comps = ScheduleClock.calendar.dateComponents([.hour, .minute], from: Date())
-        return y(forMinutes: Double((comps.hour ?? 12) * 60 + (comps.minute ?? 0)))
+    static func rows(stops: [LineStop], selectedDate: Date, now: Date = Date()) -> [TimelineRow] {
+        let groups = Dictionary(grouping: stops.filter { $0.minute != nil }, by: { $0.minute! })
+        var rows = groups.map { minute, entries in
+            TimelineRow(id: "time:\(minute)", time: String(format: "%02d:%02d", minute / 60, minute % 60), minute: minute, entries: entries)
+        }
+        if ScheduleClock.calendar.isDate(selectedDate, inSameDayAs: now) {
+            let parts = ScheduleClock.calendar.dateComponents([.hour, .minute], from: now)
+            let minute = (parts.hour ?? 0) * 60 + (parts.minute ?? 0)
+            rows.append(TimelineRow(id: "now-anchor", time: String(format: "%02d:%02d", minute / 60, minute % 60), minute: minute, entries: [], isNow: true))
+        }
+        return rows.sorted { $0.minute == $1.minute ? $0.isNow && !$1.isNow : $0.minute < $1.minute }
     }
 
-    static func y(for time: String, fallbackIndex: Int) -> CGFloat {
-        let pieces = time.split(separator: ":").compactMap { Double($0) }
-        guard pieces.count == 2 else { return 160 + CGFloat(fallbackIndex * 128) }
-        return y(forMinutes: pieces[0] * 60 + pieces[1])
-    }
-
-    static func y(forMinutes minutes: Double) -> CGFloat {
-        let start = 6.0 * 60.0
-        let end   = 23.0 * 60.0
-        let clamped = min(max(minutes, start), end)
-        return 70 + CGFloat((clamped - start) / (end - start)) * 1090
+    static func minute(_ time: String?) -> Int? {
+        guard let time else { return nil }
+        let parts = time.split(separator: ":").compactMap { Int($0) }
+        guard parts.count == 2, (0..<24).contains(parts[0]), (0..<60).contains(parts[1]) else { return nil }
+        return parts[0] * 60 + parts[1]
     }
 
     static func dateTitle(_ date: Date) -> String {
@@ -422,22 +428,21 @@ private enum DayDataTools {
     }
 
     static func shortTime(_ iso: String?) -> String? {
-        guard let iso, iso.count >= 16 else { return nil }
-        let start = iso.index(iso.startIndex, offsetBy: 11)
-        let end   = iso.index(start, offsetBy: 5, limitedBy: iso.endIndex) ?? iso.endIndex
-        return String(iso[start..<end])
+        guard let date = iso.flatMap({ ScheduleClock.parse($0) }) else { return nil }
+        let parts = ScheduleClock.calendar.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+    }
+
+    static func identity(_ kind: String, row: [String: Any], index: Int) -> String {
+        kind + ":" + ((row["id"] as? String) ?? "\(index):\(title(row) ?? "")")
     }
 
     static func title(_ item: [String: Any]) -> String? {
         for key in ["title", "label", "name", "text"] {
-            if let v = item[key] as? String, !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return v
-            }
+            if let value = item[key] as? String, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return value }
         }
         return nil
     }
 
-    static func list(_ value: Any?) -> [[String: Any]] {
-        value as? [[String: Any]] ?? []
-    }
+    static func list(_ value: Any?) -> [[String: Any]] { value as? [[String: Any]] ?? [] }
 }

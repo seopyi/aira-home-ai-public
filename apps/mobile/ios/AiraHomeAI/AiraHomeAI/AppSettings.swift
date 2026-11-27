@@ -65,10 +65,9 @@ class AppSettings: ObservableObject {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.isEmpty { return defaultServerUrl }
         let lowercased = s.lowercased()
-        if !lowercased.hasPrefix("http://") && !lowercased.hasPrefix("https://") {
+        if !lowercased.contains("://") {
             let candidate = URLComponents(string: "http://" + s)?.host?.lowercased() ?? ""
-            let local = candidate == "localhost" || candidate == "::1" || candidate.contains(":") || candidate.hasSuffix(".local") || candidate.range(of: #"^\d{1,3}(\.\d{1,3}){3}$"#, options: .regularExpression) != nil
-            s = (local ? "http://" : "https://") + s
+            s = (isLocalServerHost(candidate) ? "http://" : "https://") + s
         }
         guard var components = URLComponents(string: s) else {
             return s.hasSuffix("/") ? s : s + "/"
@@ -86,14 +85,36 @@ class AppSettings: ObservableObject {
               scheme == "http" || scheme == "https",
               let host = components.host,
               !host.isEmpty,
+              scheme == "https" || isLocalServerHost(host),
+              components.port.map({ (1...65535).contains($0) }) ?? true,
               components.user == nil, components.password == nil,
               components.query == nil,
               components.fragment == nil else { return false }
         return true
     }
 
+    // Plain HTTP is reserved for a direct home LAN or simulator connection.
+    static func isLocalServerHost(_ raw: String) -> Bool {
+        let host = raw.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if host == "localhost" || host == "::1" || host.hasSuffix(".local") { return true }
+        if host.contains(":") {
+            guard let first = host.split(separator: ":").first.flatMap({ UInt16($0, radix: 16) }) else { return false }
+            return (0xfc00...0xfdff).contains(first) || (0xfe80...0xfebf).contains(first)
+        }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4,
+              parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy({ $0.isASCII && $0.isNumber }) }),
+              parts.compactMap({ Int($0) }).count == 4 else { return false }
+        let octets = parts.compactMap { Int($0) }
+        guard octets.allSatisfy({ (0...255).contains($0) }) else { return false }
+        return octets[0] == 10 || octets[0] == 127
+            || (octets[0] == 172 && (16...31).contains(octets[1]))
+            || (octets[0] == 192 && octets[1] == 168)
+            || (octets[0] == 169 && octets[1] == 254)
+    }
+
     static func isLocalhost(_ raw: String) -> Bool {
         guard let host = URL(string: normalize(raw))?.host?.lowercased() else { return false }
-        return host == "localhost" || host == "127.0.0.1" || host == "::1"
+        return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
     }
 }

@@ -27,17 +27,122 @@ final class AiraHomeAIUITests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
 
-        let goalsTab = app.buttons["목표"]
+        let goalsTab = app.buttons["꾸준히"]
         XCTAssertTrue(goalsTab.waitForExistence(timeout: 5))
         goalsTab.tap()
 
-        XCTAssertTrue(app.staticTexts["내가 정한 목표"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["밀어붙이지 않고, 부탁한 만큼만 함께 챙겨요."].exists)
+        XCTAssertTrue(app.staticTexts["오늘 챙길 것"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["내일 할 일은 미리 적고, 했을 때 가볍게 체크해요."].exists)
 
         let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         screenshot.name = "Goals tab"
         screenshot.lifetime = .keepAlways
         add(screenshot)
+    }
+
+    @MainActor
+    func testWakeReportAppearsOnTimelineWithoutBedtime() async throws {
+        let address = "http://127.0.0.1:8768"
+        do {
+            let (_, response) = try await URLSession.shared.data(from: URL(string: address + "/health")!)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.cannotConnectToHost) }
+        } catch { throw XCTSkip("Start a disposable ARIA backend on port 8768 for this integration test.") }
+
+        let app = XCUIApplication()
+        app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", "wake-ui-" + UUID().uuidString]
+        app.launch()
+        let input = app.textViews["assistant-input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 8))
+        input.tap()
+        input.typeText("내가 지금일어났어")
+        app.buttons["assistant-send"].tap()
+        let answer = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "기상으로 타임라인에 기록했어요")).firstMatch
+        XCTAssertTrue(answer.waitForExistence(timeout: 10))
+        app.buttons["타임라인"].tap()
+        XCTAssertTrue(app.staticTexts["기상"].waitForExistence(timeout: 10))
+        let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        screenshot.name = "Wake report on timeline"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        let visible = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true"), object: app.staticTexts["기상"])
+        XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 5), .completed)
+        XCTAssertTrue(app.staticTexts["생활 기록"].exists)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        let clock = app.staticTexts["timeline-time-now-anchor"]
+        XCTAssertTrue(clock.exists)
+        XCTAssertGreaterThanOrEqual(clock.frame.minX, 0)
+        XCTAssertLessThanOrEqual(clock.frame.maxX, app.frame.maxX)
+    }
+
+    @MainActor
+    func testTimelineDenseEntriesStaySeparate() async throws {
+        try await checkDenseTimeline(largeText: false)
+    }
+
+    @MainActor
+    func testTimelineLargeTextStaysInsideScreen() async throws {
+        try await checkDenseTimeline(largeText: true)
+    }
+
+    @MainActor
+    private func checkDenseTimeline(largeText: Bool) async throws {
+        let address = "http://127.0.0.1:8768"
+        do {
+            let (_, response) = try await URLSession.shared.data(from: URL(string: address + "/health")!)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.cannotConnectToHost) }
+        } catch { throw XCTSkip("Start a disposable ARIA backend on port 8768.") }
+        let user = try await seedTimeline(address: address)
+        let app = XCUIApplication()
+        app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", user]
+        if largeText { app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXXL"] }
+        app.launch()
+        app.buttons["타임라인"].tap()
+        let first = app.staticTexts["내일 준비물과 약 챙기기"]
+        let second = app.staticTexts["세탁물 정리하고 충전기 연결하기"]
+        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        XCTAssertTrue(second.exists)
+        let scroll = app.scrollViews["timeline-scroll"]
+        for _ in 0..<5 where !second.isHittable { scroll.swipeUp() }
+        let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        screenshot.name = largeText ? "Large text timeline" : "Dense timeline layout"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        XCTAssertFalse(first.frame.intersects(second.frame), "동시에 기록된 항목의 글자가 겹치면 안 됩니다.")
+        XCTAssertTrue(second.isHittable)
+        XCTAssertGreaterThanOrEqual(second.frame.minX, 0)
+        XCTAssertLessThanOrEqual(second.frame.maxX, app.frame.maxX)
+        XCTAssertTrue(app.staticTexts["종일 · 시간 미정"].exists)
+    }
+
+    private func seedTimeline(address: String) async throws -> String {
+        let user = "timeline-layout-" + UUID().uuidString
+        let formatter = DateFormatter()
+        formatter.timeZone = TimeZone(identifier: "Asia/Seoul")
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        let at = Date().addingTimeInterval(600)
+        let time = formatter.string(from: at)
+        func post(_ path: String, _ values: [String: Any]) async throws {
+            var body = values
+            body["user_id"] = user
+            var request = URLRequest(url: URL(string: address + path)!)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (_, response) = try await URLSession.shared.data(for: request)
+            XCTAssertTrue((200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0))
+        }
+        for title in ["저녁 운동과 스트레칭 마무리", "오늘 배운 내용 복습하고 정리하기", "내일 아침 일정과 준비물 확인하기"] {
+            try await post("/api/events", ["title": title, "start_at": time, "end_at": formatter.string(from: at.addingTimeInterval(1800)), "location": "집에서 오늘 하루 정리"])
+        }
+        for title in ["내일 준비물과 약 챙기기", "세탁물 정리하고 충전기 연결하기"] {
+            try await post("/api/alarms", ["title": title, "trigger_at": time])
+        }
+        try await post("/api/sleep/end", ["recorded_at": time])
+        try await post("/api/tasks", ["title": "정해진 시간 없이 책상 정리하고 쓰레기 분리수거하기"])
+        let day = String(time.prefix(10))
+        try await post("/api/events", ["title": "하루 동안 챙길 일", "start_at": day + "T00:00:00", "end_at": day + "T23:59:59", "is_all_day": 1])
+        return user
     }
 
     @MainActor
@@ -114,7 +219,7 @@ final class AiraHomeAIUITests: XCTestCase {
         app.buttons["다음 달"].tap()
         let selected = month.label
         XCTAssertNotEqual(initial, selected)
-        app.buttons["목표"].tap()
+        app.buttons["꾸준히"].tap()
         app.buttons["캘린더"].tap()
         XCTAssertTrue(month.waitForExistence(timeout: 5))
         XCTAssertEqual(month.label, selected)

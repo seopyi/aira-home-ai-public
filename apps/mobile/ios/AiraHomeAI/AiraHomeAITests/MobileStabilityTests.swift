@@ -14,6 +14,7 @@ struct MobileStabilityTests {
         #expect(throws: AriaError.self) { try broken.consume("data: not-json") }
         #expect(throws: AriaError.self) { try broken.consume(#"data: {"error":"실패"}"#) }
         #expect(throws: AriaError.self) { try broken.consume(#"data: {"delta":"확인 필요","intent":"request_unknown"}"#) }
+        #expect(throws: AriaError.self) { try broken.consume(#"data: {"delta":"저장 실패","intent":"life_error"}"#) }
     }
 
     @Test func pendingInputSurvivesRestartAndIsolatesServerAndUser() throws {
@@ -71,6 +72,48 @@ struct MobileStabilityTests {
         try ServerAccessStore.remove(for: address)
         #expect(ServerAccessStore.load(for: address) == nil)
     }
+
+    @Test func serverAddressRequiresHTTPSOutsideLocalNetwork() {
+        for address in ["http://aria.example", "http://8.8.8.8", "http://192.168.0.1.evil.example", "http://[2001:4860:4860::8888]", "ftp://aria.example", "https://aria.example:0"] {
+            #expect(!AppSettings.isValidServerURL(address))
+        }
+        for address in ["http://192.168.0.10:8000", "http://10.0.2.2:8000", "http://172.16.0.1", "http://[::1]:8000", "http://[fd00::1]:8000", "https://aria.example"] {
+            #expect(AppSettings.isValidServerURL(address))
+        }
+        #expect(AppSettings.normalize("8.8.8.8:8000") == "https://8.8.8.8:8000/")
+        #expect(AppSettings.isLocalhost("http://[::1]:8000"))
+    }
+
+    @Test func connectionKeysRejectAllHeaderControlCharacters() {
+        for value in ["test\u{0}secret", "test\tsecret", "test secret", "test\u{7f}"] {
+            #expect(throws: AriaError.self) { try ServerAccessStore.validate(clientId: "valid", clientSecret: value) }
+        }
+    }
+
+    @Test func APIUsesQueryForMemoryKeysAndScopesCreationToSelectedUser() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [EchoRequestProtocol.self]
+        let session = makeServerSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let api = AriaAPI(baseUrl: "https://aria.example/", userId: "selected owner", session: session)
+        for key in ["테스트/한글", ".", "..", "a?user_id=other&key=keep#part", "percent%2Fkey"] {
+            let result = try await api.forgetMemory(key: key)
+            #expect(result["path"] as? String == "/api/memory/entry/by-key")
+            #expect(result["query_key"] as? String == key)
+            #expect(result["user"] as? String == "selected owner")
+        }
+        let goal = try await api.createGoal(["title": "독서", "user_id": "wrong owner"])
+        let task = try await api.createTask(["title": "운동"])
+        #expect(goal["user_id"] as? String == "selected owner")
+        #expect(task["user_id"] as? String == "selected owner")
+        let update = try await api.updateGoal("goal/한글?x=1", body: ["title": "독서"])
+        #expect((update["path"] as? String)?.hasPrefix("/api/goals/goal%2F") == true)
+        #expect(update["user"] as? String == "selected owner")
+        do {
+            _ = try await api.archiveGoal("..")
+            Issue.record("Dot segments must be rejected before sending a request")
+        } catch AriaError.invalidURL { }
+    }
 }
 
 private final class EchoRequestProtocol: URLProtocol {
@@ -91,6 +134,7 @@ private final class EchoRequestProtocol: URLProtocol {
         }
         var body = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         body["user"] = components.queryItems?.first(where: { $0.name == "user_id" })?.value ?? ""
+        body["query_key"] = components.queryItems?.first(where: { $0.name == "key" })?.value ?? ""
         body["method"] = request.httpMethod
         body["path"] = components.percentEncodedPath
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!

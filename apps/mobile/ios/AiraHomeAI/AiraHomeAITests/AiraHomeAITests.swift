@@ -80,11 +80,111 @@ struct AiraHomeAITests {
         #expect(PersonalStatusViewModel.durationText(nil) == "기록 없음")
     }
 
+    @Test func olderHealthRefreshCannotOverwriteNewerCollectedRecords() async {
+        var firstResponse: CheckedContinuation<TodayStatusResponse, Never>?
+        var calls = 0
+        let model = PersonalStatusViewModel(loadToday: {
+            calls += 1
+            if calls == 1 { return await withCheckedContinuation { firstResponse = $0 } }
+            return Self.healthSnapshot(waterMl: 1000)
+        }, loadSleep: { ActiveSleepResponse(active: false, session: nil) })
+
+        let oldRefresh = Task { await model.refreshAndWait() }
+        while firstResponse == nil { await Task.yield() }
+        await model.refreshAndWait()
+        #expect(model.snapshot?.waterMl == 1000)
+        firstResponse?.resume(returning: Self.healthSnapshot(waterMl: 500))
+        await oldRefresh.value
+        #expect(model.snapshot?.waterMl == 1000)
+        #expect(!model.isLoading)
+    }
+
+    @Test func partialHealthRefreshFailurePreservesRecordsAndBlocksUnverifiedSleepWrites() async {
+        var offline = false
+        let model = PersonalStatusViewModel(loadToday: { Self.healthSnapshot(waterMl: 1000) }, loadSleep: {
+            if offline { throw URLError(.notConnectedToInternet) }
+            return ActiveSleepResponse(active: true, session: nil)
+        })
+        await model.refreshAndWait()
+        #expect(model.sleepStateIsCurrent)
+        #expect(model.isSleeping)
+        offline = true
+        await model.refreshAndWait()
+        #expect(model.snapshot?.waterMl == 1000)
+        #expect(model.isSleeping)
+        #expect(!model.sleepStateIsCurrent)
+        #expect(model.errorMessage?.contains("수면 상태") == true)
+        #expect(await model.toggleSleep() == false)
+        offline = false
+        await model.refreshAndWait()
+        #expect(model.sleepStateIsCurrent)
+        #expect(model.errorMessage == nil)
+    }
+
+    private static func healthSnapshot(waterMl: Int) -> TodayStatusResponse {
+        TodayStatusResponse(date: "2026-11-03", condition: nil, selfReportedCondition: nil,
+                            waterCups: 0, waterMl: waterMl, legacyWaterCups: 0,
+                            lastSleep: nil, latestWeight: nil)
+    }
+
     @Test func scheduleClockKeepsKoreanWallTimeAndUTCConsistent() throws {
         let local = try #require(ScheduleClock.parse("2026-10-03T09:30:00"))
         let utc = try #require(ScheduleClock.parse("2026-10-03T00:30:00Z"))
         #expect(local == utc)
         #expect(ScheduleClock.string(local) == "2026-10-03T09:30:00")
+    }
+
+    @Test func timelineShowsWakeWithoutBedtimeAndKeepsPastDayIsolated() throws {
+        let day = try #require(ScheduleClock.parse("2026-10-03T12:00:00"))
+        let summary: [String: Any] = ["lifelog_entries": [
+            ["title": "기상", "recorded_at": "2026-10-03T05:20:00"],
+            ["title": "취침", "recorded_at": "2026-10-03T23:50:00"],
+            ["title": "기상", "recorded_at": "2026-10-04T08:00:00"]
+        ], "tasks": [["title": "오늘 할 일"]]]
+        let stops = DayDataTools.stops(events: [], summary: summary, selectedDate: day)
+        #expect(stops.map(\.title) == ["기상", "취침"])
+        #expect(stops.map(\.time) == ["05:20", "23:50"])
+        #expect(stops[0].meta == "생활 기록")
+        #expect(stops[0].minute == 5 * 60 + 20)
+        #expect(stops[1].minute == 23 * 60 + 50)
+    }
+
+    @Test func timelineWakeDisplaysKnownSleepDuration() throws {
+        let day = try #require(ScheduleClock.parse("2026-10-03T12:00:00"))
+        let summary: [String: Any] = ["lifelog_entries": [[
+            "title": "기상", "recorded_at": "2026-10-03T08:35:00", "duration_minutes": 560
+        ]]]
+        let stops = DayDataTools.stops(events: [], summary: summary, selectedDate: day)
+        #expect(stops.count == 1)
+        #expect(stops[0].meta == "수면 9시간 20분")
+    }
+
+    @Test func timelineGroupsSimultaneousRecordsAndKeepsStableIDs() throws {
+        let day = try #require(ScheduleClock.parse("2026-10-03T12:00:00"))
+        let events: [[String: Any]] = [
+            ["id": "first", "title": "운동", "start_at": "2026-10-03T08:35:00"],
+            ["id": "second", "title": "정리", "start_at": "2026-10-03T08:35:00"],
+            ["id": "all-day", "title": "하루 동안 챙길 일", "is_all_day": 1, "start_at": "2026-10-03T00:00:00"]
+        ]
+        let summary: [String: Any] = ["lifelog_entries": [["id": "wake", "title": "기상", "recorded_at": "2026-10-03T08:35:00"]]]
+        let stops = DayDataTools.stops(events: events, summary: summary, selectedDate: day)
+        #expect(stops.map(\.id) == DayDataTools.stops(events: events, summary: summary, selectedDate: day).map(\.id))
+        let rows = DayDataTools.rows(stops: stops, selectedDate: day, now: day)
+        #expect(rows.filter { !$0.isNow }.count == 1)
+        #expect(rows[0].entries.count == 3)
+        #expect(stops.last?.minute == nil)
+        #expect(stops.last?.time == "종일")
+        let nextDay = try #require(ScheduleClock.parse("2026-10-04T12:00:00"))
+        #expect(!DayDataTools.rows(stops: stops, selectedDate: day, now: nextDay).contains { $0.isNow })
+    }
+
+    @Test func timelineConvertsUTCAndSeparatesUntimedTasks() throws {
+        #expect(DayDataTools.shortTime("2026-10-03T00:30:00Z") == "09:30")
+        let today = Date()
+        let stops = DayDataTools.stops(events: [], summary: ["tasks": [["id": "task", "title": "정리하기"]]], selectedDate: today)
+        #expect(stops.count == 1)
+        #expect(stops[0].minute == nil)
+        #expect(stops[0].time == "시간 미정")
     }
 
     @Test func externalConnectionKeysStayOnTheirOwnHTTPSOrigin() {

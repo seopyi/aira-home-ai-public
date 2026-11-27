@@ -16,15 +16,19 @@ final class ConnectedSitesUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", "sites-ui-validation"]
         app.launch()
-        let tab = app.buttons["내 사이트"]
-        XCTAssertTrue(tab.waitForExistence(timeout: 8)); tab.tap()
+        let settings = app.buttons["open-settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 8)); settings.tap()
+        let sites = app.buttons["settings-open-sites"]
+        for _ in 0..<6 where !sites.isHittable { app.swipeUp() }
+        XCTAssertTrue(sites.isHittable); sites.tap()
         let site = app.buttons["open-site-my-website"]
         XCTAssertTrue(site.waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["일부 확인 필요"].exists)
         attach("내 사이트 요약")
         site.tap()
         XCTAssertTrue(app.staticTexts["앱 연동 확인 세미나"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["앞으로 30일의 행사"].exists)
+        XCTAssertTrue(app.staticTexts["관심 행사"].exists)
+        XCTAssertTrue(app.staticTexts["앞으로 30일"].exists)
         attach("사이트 상세와 예정 행사")
         try await setMode("error")
         app.buttons["refresh-site-detail"].tap()

@@ -4,7 +4,6 @@ import Combine
 enum PersonalStatusMutation: Equatable {
     case water
     case weight
-    case condition
     case sleep
 }
 
@@ -16,13 +15,20 @@ final class PersonalStatusViewModel: ObservableObject {
     @Published private(set) var mutation: PersonalStatusMutation?
     @Published private(set) var feedbackMessage: String?
     @Published private(set) var errorMessage: String?
+    @Published private(set) var sleepStateIsCurrent = false
 
-    private let settings: AppSettings
+    private let loadToday: @MainActor () async throws -> TodayStatusResponse
+    private let loadSleep: @MainActor () async throws -> ActiveSleepResponse
+    private var revision = 0
 
-    init(settings: AppSettings? = nil) {
+    init(settings: AppSettings? = nil,
+         loadToday: (@MainActor () async throws -> TodayStatusResponse)? = nil,
+         loadSleep: (@MainActor () async throws -> ActiveSleepResponse)? = nil) {
         let settings = settings ?? .shared
-        self.settings = settings
-        self.api = AriaAPI(baseUrl: settings.serverUrl, userId: settings.userId)
+        let api = AriaAPI(baseUrl: settings.serverUrl, userId: settings.userId)
+        self.api = api
+        self.loadToday = loadToday ?? { try await api.todayStatus() }
+        self.loadSleep = loadSleep ?? { try await api.activeSleep() }
     }
 
     private let api: AriaAPI
@@ -31,12 +37,17 @@ final class PersonalStatusViewModel: ObservableObject {
     var isMutating: Bool { mutation != nil }
 
     func refresh() {
-        Task { await reload(showLoading: snapshot == nil) }
+        Task { await refreshAndWait() }
+    }
+
+    func refreshAndWait() async {
+        guard mutation == nil else { return }
+        await reload(showLoading: snapshot == nil)
     }
 
     @discardableResult
     func addWater() async -> Bool {
-        await perform(.water, success: "물 한 잔을 기록했어요.") {
+        await perform(.water, success: "물 500mL를 기록했어요.") {
             _ = try await self.api.addWater()
         }
     }
@@ -48,25 +59,17 @@ final class PersonalStatusViewModel: ObservableObject {
             AriaHaptics.error()
             return false
         }
-        return await perform(.weight, success: "몸무게 (Self.weightText(weightKg))kg를 기록했어요.") {
+        return await perform(.weight, success: "몸무게 \(Self.weightText(weightKg))kg를 기록했어요.") {
             _ = try await self.api.addWeight(weightKg)
         }
     }
 
     @discardableResult
-    func recordCondition(_ score: Int, note: String?) async -> Bool {
-        guard 1...10 ~= score else {
-            errorMessage = "컨디션은 1점부터 10점 사이로 선택해 주세요."
-            AriaHaptics.error()
+    func toggleSleep() async -> Bool {
+        guard sleepStateIsCurrent else {
+            errorMessage = "현재 수면 상태를 먼저 새로고침해 주세요."
             return false
         }
-        return await perform(.condition, success: "오늘 컨디션을 (score)점으로 기록했어요.") {
-            _ = try await self.api.addCondition(score, note: note)
-        }
-    }
-
-    @discardableResult
-    func toggleSleep() async -> Bool {
         if isSleeping {
             return await perform(.sleep, success: "기상 시간과 수면 시간을 기록했어요.") {
                 _ = try await self.api.endSleep()
@@ -83,17 +86,25 @@ final class PersonalStatusViewModel: ObservableObject {
     }
 
     private func reload(showLoading: Bool) async {
+        revision += 1
+        let startingRevision = revision
+        sleepStateIsCurrent = false
         if showLoading { isLoading = true }
-        defer { isLoading = false }
+        defer { if revision == startingRevision { isLoading = false } }
 
-        async let today = try? await api.todayStatus()
-        async let sleep = try? await api.activeSleep()
+        async let today = try? await loadToday()
+        async let sleep = try? await loadSleep()
         let (loadedToday, loadedSleep) = await (today, sleep)
+        guard revision == startingRevision, !Task.isCancelled else { return }
 
         if let loadedToday { snapshot = loadedToday }
-        if let loadedSleep { activeSleep = loadedSleep }
+        if let loadedSleep { activeSleep = loadedSleep; sleepStateIsCurrent = true }
         if loadedToday == nil && loadedSleep == nil {
             errorMessage = "서버에서 오늘 상태를 불러오지 못했어요."
+        } else if loadedToday == nil {
+            errorMessage = "오늘 건강 기록을 갱신하지 못했어요. 표시된 기록은 마지막 확인 내용이에요."
+        } else if loadedSleep == nil {
+            errorMessage = "현재 수면 상태를 확인하지 못했어요. 새로고침 후 취침·기상을 기록해 주세요."
         } else {
             errorMessage = nil
         }
@@ -105,6 +116,9 @@ final class PersonalStatusViewModel: ObservableObject {
         operation: @escaping () async throws -> Void
     ) async -> Bool {
         guard mutation == nil else { return false }
+        // Reads started before this write must not replace its refreshed result.
+        revision += 1
+        isLoading = false
         mutation = nextMutation
         feedbackMessage = nil
         errorMessage = nil

@@ -3,10 +3,12 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var ariaVm = AriaViewModel()
     @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab = 0
     @State private var showCapture = false
     @State private var showBriefing = false
     @State private var showSettings = false
+    @State private var goalNotificationError: String?
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -23,18 +25,12 @@ struct ContentView: View {
                 RetainedTabPanel(isActive: selectedTab == 2) { DayView(isActive: selectedTab == 2) }
                 RetainedTabPanel(isActive: selectedTab == 3) { InsightView(isActive: selectedTab == 3) }
                 RetainedTabPanel(isActive: selectedTab == 4) { GoalsView(isActive: selectedTab == 4) }
-                RetainedTabPanel(isActive: selectedTab == 5) {
-                    SitesView(isActive: selectedTab == 5, canAsk: !ariaVm.isSending) {
-                        selectedTab = 0
-                        _ = ariaVm.send("My website 지금 현황 알려줘")
-                    }
-                }
+                RetainedTabPanel(isActive: selectedTab == 5) { MemoView(isActive: selectedTab == 5) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .id(settings.connectionScope)
-
-            AriaTabBar(selected: $selectedTab)
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) { AriaTabBar(selected: $selectedTab) }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showCapture) {
             CaptureView(vm: ariaVm)
@@ -42,17 +38,49 @@ struct ContentView: View {
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showBriefing) { BriefingView() }
-        .sheet(isPresented: $showSettings) { SettingsView() }
+        .sheet(isPresented: $showSettings) {
+            SettingsView(onAskSite: ariaVm.isSending ? nil : {
+                showSettings = false
+                selectedTab = 0
+                _ = ariaVm.send("My website 지금 현황 알려줘")
+            })
+        }
+        .alert("실천 기록 확인", isPresented: Binding(get: { goalNotificationError != nil }, set: { if !$0 { goalNotificationError = nil } })) {
+            Button("확인", role: .cancel) { goalNotificationError = nil }
+        } message: { Text(goalNotificationError ?? "") }
+        .onAppear {
+            if let request = PracticeNotificationRoute.shared.take() {
+                openNotification(request.action)
+                goalNotificationError = request.error
+            }
+        }
+        .task(id: settings.connectionScope + (scenePhase == .active ? ":active" : ":inactive")) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                await MobileReminderCoordinator.shared.refresh()
+                do { try await Task.sleep(for: .seconds(30)) } catch { break }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .ariaRemindersChanged)) { _ in
+            Task { await MobileReminderCoordinator.shared.refresh() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .ariaOpenDestination)) { notification in
             guard let action = notification.object as? String else { return }
-            switch action {
-            case "open_briefing": showBriefing = true
-            case "open_schedule": selectedTab = 1
-            case "open_today": selectedTab = 2
-            case "open_insight": selectedTab = 3
-            case "open_memory", "open_settings": showSettings = true
-            default: selectedTab = 0
-            }
+            let request = PracticeNotificationRoute.shared.take()
+            openNotification(action)
+            goalNotificationError = request?.error ?? notification.userInfo?["error"] as? String
+        }
+    }
+
+    private func openNotification(_ action: String) {
+        switch action {
+        case "open_briefing": showBriefing = true
+        case "open_schedule": selectedTab = 1
+        case "open_today": selectedTab = 2
+        case "open_insight": selectedTab = 3
+        case "open_goals": selectedTab = 4
+        case "open_memory", "open_settings": showSettings = true
+        default: selectedTab = 0
         }
     }
 }
@@ -82,11 +110,11 @@ private struct AriaTabBar: View {
 
     private let items: [(String, String, Int)] = [
         ("circle.grid.2x2", "ARIA", 0),
-        ("square.grid.3x3", "캘린더", 1),
+        ("calendar", "캘린더", 1),
         ("waveform.path.ecg", "타임라인", 2),
         ("chart.xyaxis.line", "인사이트", 3),
-        ("scope", "목표", 4),
-        ("globe", "내 사이트", 5)
+        ("leaf", "꾸준히", 4),
+        ("square.and.pencil", "메모", 5)
     ]
 
     var body: some View {
@@ -95,12 +123,12 @@ private struct AriaTabBar: View {
                 TabBarItem(icon: icon, label: label, tag: tag, selected: $selected)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.top, 10)
-        .padding(.bottom, 4)
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
         .background(
             Rectangle()
-                .fill(AriaTheme.bg.opacity(0.96))
+                .fill(AriaTheme.bg)
                 .ignoresSafeArea(edges: .bottom)
                 .overlay(Rectangle().fill(AriaTheme.hairline).frame(height: 1), alignment: .top)
         )
@@ -119,23 +147,22 @@ private struct TabBarItem: View {
         Button(action: { selected = tag }) {
             VStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.system(size: 20, weight: isSelected ? .semibold : .regular))
+                    .font(.system(size: 20, weight: .regular))
                     .foregroundColor(isSelected ? AriaTheme.mint : AriaTheme.textDim)
                     .frame(width: 26, height: 22)
                 Text(label)
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundColor(isSelected ? AriaTheme.mint : AriaTheme.textDim)
-                    .tracking(0.3)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 2)
+            .padding(.vertical, 7)
             .frame(maxWidth: .infinity)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isSelected ? AriaTheme.mint.opacity(0.08) : .clear)
-            )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
