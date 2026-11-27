@@ -45,6 +45,7 @@ class BriefingIntentContractTests(unittest.TestCase):
             patch.object(agenda_service, "now_iso", return_value="2026-09-28T09:00:00"),
             patch.object(agenda_service, "list_events", return_value=[]),
             patch.object(agenda_service, "list_tasks", return_value=[]),
+            patch.object(agenda_service, "daily_plan_briefing", return_value=""),
             patch.object(agenda_service, "list_alarms", return_value=[future_alarm]) as list_alarms,
             patch.object(agenda_service, "get_sleep_stats", return_value={}),
             patch.object(agenda_service, "get_weather_report", return_value=None),

@@ -123,9 +123,14 @@ class HomeModeGoalCheckinTests(unittest.TestCase):
 
     def test_mobile_delivery_does_not_speak_at_home_or_away(self):
         for presence in ("home","away"):
-            _,alarm=self.goal(mode="notification");home_mode.set_home_mode("default",presence)
+            identity,alarm=self.goal(mode="notification");home_mode.set_home_mode("default",presence)
             with patch.object(worker,"_deliver_alarm_audio") as audio,patch.object(worker,"_HAS_FCM",False):
+                self.assertFalse(worker.deliver_goal_checkin(alarm));audio.assert_not_called()
+            self.assertEqual(get_alarm(alarm["id"])["is_triggered"],0)
+            self.assertIsNone(goals.get_goal(identity)["last_reminded_at"])
+            with patch.object(worker,"_deliver_alarm_audio") as audio,patch.object(worker,"_send_alarm_push",return_value=True) as push:
                 self.assertTrue(worker.deliver_goal_checkin(alarm));audio.assert_not_called()
+                push.assert_called_once()
 
     def test_report_clears_request_preserves_progress_and_moves_next_check(self):
         identity,alarm=self.goal();home_mode.set_home_mode("default","away");worker.deliver_goal_checkin(alarm)

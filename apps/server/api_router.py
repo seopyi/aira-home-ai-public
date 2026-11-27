@@ -11,6 +11,7 @@ iOS/Android 및 웹 클라이언트 공용 REST API 라우터 (/api/*)
   DELETE     /api/alarms/{id}         알람 삭제
   GET        /api/memory              장기 기억 목록
   DELETE     /api/memory/{key}        특정 기억 삭제
+  DELETE     /api/memory/entry/by-key 특수 문자를 포함하는 기억 key 삭제 (query)
   DELETE     /api/memory              전체 기억 초기화
   GET        /api/sleep               최근 수면 기록
   GET        /api/sleep/stats         수면 통계
@@ -22,26 +23,29 @@ iOS/Android 및 웹 클라이언트 공용 REST API 라우터 (/api/*)
   POST       /api/lifelog/meal        식사 기록 추가
   GET/POST   /api/lifelog/journal     일기 조회 / 추가
   GET        /api/lifelog/summary     오늘 라이프로그 텍스트 요약
+  GET        /api/lifelog/timeline    선택 날짜의 취침·기상 기록
   POST       /api/health/weight       몸무게 기록
   GET        /api/health/weight/today 오늘 몸무게 기록
-  POST       /api/health/water        물 한 잔 기록
+  POST       /api/health/water        mL 수분 기록 (기존 잔 단위 호환)
   POST       /api/health/condition    주관적 컨디션 기록
   GET        /api/today               오늘 전체 데이터 집계 (앱 홈 화면용)
   GET        /api/report/weekly       주간 리포트 텍스트
+  GET        /api/report/summary      최근 N일 구조화 집계
   GET        /api/report/monthly      월간 리포트 텍스트
 
 사용: web_app.py에 include_router(api_router)로 마운트
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date as Date, datetime, timedelta
 from aria_core.time_utils import now_local, now_iso
 from aria_core.time_utils import APP_TIMEZONE
 from typing import Optional, Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 from .home_mode_api import router as home_mode_router
+from .mobile_reminders_api import router as mobile_reminders_router
 from .sites_api import router as sites_router
 
 from aria_core.db.calendar import (
@@ -65,6 +69,7 @@ from aria_core.db.calendar import (
     get_alarm,
     delete_alarm,
     get_today_water_count,
+    get_today_water_summary,
     get_today_weight_logs,
 )
 from aria_core.db.lifelog import (
@@ -78,10 +83,11 @@ from aria_core.db.lifelog import (
     list_meal_logs,
 )
 from aria_core.db.sleep_log import (
-    end_sleep,
     get_open_session,
     get_sleep_stats,
     list_sleep_logs,
+    list_sleep_timeline,
+    record_wake,
     start_sleep,
 )
 from aria_core.db.goals import (
@@ -102,9 +108,17 @@ from aria_core.db.chat_history import (
 
 api_router = APIRouter(prefix="/api", tags=["app-api"])
 api_router.include_router(home_mode_router)
+api_router.include_router(mobile_reminders_router)
 api_router.include_router(sites_router)
 
 DEFAULT_USER = "default"
+
+
+@api_router.get("/quotes/today")
+def api_daily_quote(user_id: str = DEFAULT_USER):
+    """한국 날짜별 명언. 하루 고정, 사용자별 재노출 금지, 소진 시 반복하지 않음."""
+    from aria_core.db.daily_quotes import get_daily_quote
+    return get_daily_quote(user_id)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -161,7 +175,7 @@ class AlarmIn(BaseModel):
     trigger_at: str
     title: str
     alarm_type: str = "custom"
-    delivery_mode: str = "notification"
+    delivery_mode: Literal["auto", "notification", "alarm"] = "auto"
     priority: int = 1
     reason: Optional[str] = None
     source_text: Optional[str] = None
@@ -216,20 +230,26 @@ class SleepIn(BaseModel):
 class GoalIn(BaseModel):
     title: str
     description: Optional[str] = None
+    supplement_names: Optional[list[str]] = Field(default=None, max_length=30)
     source: str = "api"
     source_ref: Optional[str] = None
     target_at: Optional[str] = None
     reminder_enabled: bool = False
     reminder_interval_days: int = Field(default=3,ge=1,le=30)
     preferred_time: str = Field(default="19:00",pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
-    reminder_delivery_mode: Literal["notification","home_voice","both"] = "notification"
+    reminder_delivery_mode: Literal["auto","notification","home_voice","both"] = "notification"
+    reminder_weekdays: list[int] = Field(default_factory=list, max_length=7)
     next_reminder_at: Optional[str] = None
+    starts_on: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    ends_on: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    reminder_kind: Literal["gentle", "scheduled"] = "gentle"
     user_id: str = DEFAULT_USER
 
 
 class GoalPatch(BaseModel):
     title: Optional[str] = None
     description: Optional[str] = None
+    supplement_names: Optional[list[str]] = Field(default=None, max_length=30)
     source_ref: Optional[str] = None
     target_at: Optional[str] = None
     status: Optional[str] = None
@@ -237,15 +257,20 @@ class GoalPatch(BaseModel):
     reminder_enabled: Optional[bool] = None
     reminder_interval_days: Optional[int] = Field(default=None,ge=1,le=30)
     preferred_time: Optional[str] = Field(default=None,pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
-    reminder_delivery_mode: Optional[Literal["notification","home_voice","both"]] = None
+    reminder_delivery_mode: Optional[Literal["auto","notification","home_voice","both"]] = None
+    reminder_weekdays: Optional[list[int]] = Field(default=None, max_length=7)
     next_reminder_at: Optional[str] = None
     paused_until: Optional[str] = None
+    starts_on: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    ends_on: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    reminder_kind: Optional[Literal["gentle", "scheduled"]] = None
 
 
 class GoalCheckinIn(BaseModel):
-    note: Optional[str] = None
+    note: Optional[str] = Field(default=None, max_length=1000)
     progress_percent: Optional[int] = None
-    event_type: str = "checkin"
+    event_type: Literal["practice", "rest", "checkin", "completed"] = "checkin"
+    recorded_on: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     user_id: str = DEFAULT_USER
 
 
@@ -446,15 +471,19 @@ def api_update_goal(goal_id: str, body: GoalPatch, user_id: str = DEFAULT_USER):
 
 @api_router.post("/goals/{goal_id}/checkins", status_code=201)
 def api_goal_checkin(goal_id: str, body: GoalCheckinIn):
-    goal = add_checkin(
-        goal_id,
-        user_id=body.user_id,
-        note=body.note,
-        progress_percent=body.progress_percent,
-        event_type=body.event_type,
-    )
+    try:
+        goal = add_checkin(
+            goal_id, user_id=body.user_id, note=body.note,
+            progress_percent=body.progress_percent, event_type=body.event_type,
+            recorded_on=body.recorded_on,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not goal:
         raise HTTPException(status_code=404, detail="목표를 찾을 수 없어요.")
+    if body.event_type == "practice" and goal.get("source_ref") == "daily-check:wake":
+        from .morning_tabs import open_after_wake
+        open_after_wake(body.user_id)
     return goal
 
 
@@ -507,7 +536,7 @@ def api_create_alarm(body: AlarmIn):
     """알람 추가"""
     aid = add_alarm(
         user_id=body.user_id,
-        trigger_at=body.trigger_at,
+        trigger_at=_local_datetime(body.trigger_at),
         title=body.title,
         alarm_type=body.alarm_type,
         delivery_mode=body.delivery_mode,
@@ -549,7 +578,7 @@ def api_update_alarm(alarm_id: str,body: AlarmPatch,user_id: str = DEFAULT_USER)
     if "title" in changes:
         if not changes["title"].strip():raise HTTPException(422,"알람 제목을 입력해 주세요.")
         changes["title"]=changes["title"].strip()
-    if "delivery_mode" in changes and changes["delivery_mode"] not in ("notification","alarm"):raise HTTPException(422,"알림 또는 소리 알람을 선택해 주세요.")
+    if "delivery_mode" in changes and changes["delivery_mode"] not in ("auto","notification","alarm"):raise HTTPException(422,"자동 전환, 알림 또는 소리 알람을 선택해 주세요.")
     if "trigger_at" in changes:
         changes["trigger_at"]=_local_datetime(changes["trigger_at"])
         if datetime.fromisoformat(changes["trigger_at"])<=now_local():raise HTTPException(422,"앞으로 울릴 시각을 입력해 주세요.")
@@ -589,7 +618,7 @@ def api_start_sleep(body: SleepIn):
         return {"ok": True, "already_active": True, "session": active}
     log_id = start_sleep(
         user_id=body.user_id,
-        sleep_at=body.recorded_at or now_local().isoformat(timespec="seconds"),
+        sleep_at=_local_datetime(body.recorded_at) if body.recorded_at else now_local().isoformat(timespec="seconds"),
         note=body.note or "모바일 수동 기록",
     )
     return {"ok": True, "already_active": False, "id": log_id}
@@ -597,15 +626,27 @@ def api_start_sleep(body: SleepIn):
 
 @api_router.post("/sleep/end")
 def api_end_sleep(body: SleepIn):
-    """진행 중인 수면 세션을 종료하고 수면 시간을 반환한다."""
-    active = get_open_session(user_id=body.user_id)
-    if not active:
-        raise HTTPException(status_code=409, detail="진행 중인 수면 기록이 없어요.")
-    duration = end_sleep(
-        active["id"],
-        wake_at=body.recorded_at or now_local().isoformat(timespec="seconds"),
-    )
-    return {"ok": True, "id": active["id"], "duration_minutes": duration}
+    """기상을 기록한다. 취침 기록이 있으면 수면 시간도 계산한다."""
+    try:
+        recorded = record_wake(
+            user_id=body.user_id,
+            wake_at=_local_datetime(body.recorded_at) if body.recorded_at else now_local().isoformat(timespec="seconds"),
+            note=body.note or "모바일 수동 기록",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if body.recorded_at is None:
+        from .morning_tabs import open_after_wake
+        open_after_wake(body.user_id)
+    return {"ok": True, **recorded}
+
+
+@api_router.get("/lifelog/timeline")
+def api_lifelog_timeline(user_id: str = DEFAULT_USER, date: Optional[Date] = None):
+    day = date or now_local().date()
+    from aria_core.db.life_observations import timeline
+    entries = list_sleep_timeline(user_id=user_id, day=day) + timeline(user_id, day.isoformat())
+    return {"date": day.isoformat(), "entries": sorted(entries, key=lambda row: (row['recorded_at'], row['id']))}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -615,21 +656,18 @@ def api_end_sleep(body: SleepIn):
 @api_router.get("/condition/today")
 def api_condition_today(user_id: str = DEFAULT_USER):
     """
-    오늘 컨디션 점수 (0~100).
-    수면·수분·일정 부하·안정성을 종합한 점수.
+    수면 기록 기반 추정 (0~100 또는 기록 없음 null). 7시간과의 차이는 분 단위.
     """
     try:
         from aria_core.insights.condition import get_today_score
         score = get_today_score(user_id=user_id)
         return {
-            "total": score.total,
-            "label": score.label,
-            "advice": score.advice,
+            **score.as_dict(),
             "sleep_score": score.sleep_score,
             "load_score": score.load_score,
             "water_score": score.water_score,
             "stability_score": score.stability_score,
-            "sleep_hours": score.sleep_hours,
+            "sleep_hours": score.sleep_hours if score.total is not None else None,
             "water_cups": score.water_cups,
             "focus_hours": score.focus_hours,
         }
@@ -735,19 +773,25 @@ def api_today_weight(user_id: str = DEFAULT_USER):
     return {"logs": logs, "latest": logs[0] if logs else None}
 
 
+class WaterIn(BaseModel):
+    amount_ml: Optional[int] = Field(default=None, ge=1, le=5000, strict=True)
+
+
 @api_router.post("/health/water", status_code=201)
-def api_add_water(user_id: str = DEFAULT_USER):
-    """물 한 잔 기록"""
-    wid = add_water_log(user_id=user_id)
+def api_add_water(user_id: str = DEFAULT_USER, body: Optional[WaterIn] = None):
+    """mL 수분 기록. 본문이 없는 기존 클라이언트는 잔 단위를 유지한다."""
+    wid = add_water_log(user_id=user_id, amount_ml=body.amount_ml if body else None)
     cups = get_today_water_count(user_id=user_id)
-    return {"id": wid, "today_cups": cups}
+    water = get_today_water_summary(user_id)
+    return {"id": wid, "today_cups": cups, "today_ml": water["total_ml"], "legacy_cups": water["legacy_cups"]}
 
 
 @api_router.get("/health/water/today")
 def api_today_water(user_id: str = DEFAULT_USER):
     """오늘 물 섭취 잔 수"""
     cups = get_today_water_count(user_id=user_id)
-    return {"today_cups": cups}
+    water = get_today_water_summary(user_id)
+    return {"today_cups": cups, "today_ml": water["total_ml"], "legacy_cups": water["legacy_cups"]}
 
 
 @api_router.post("/health/condition", status_code=201)
@@ -794,19 +838,16 @@ def api_today(user_id: str = DEFAULT_USER):
     alarms = list_alarms(user_id=user_id, start_date=current_iso, end_date=today_end)
 
     # 최근 수면
-    sleep_logs = list_sleep_logs(user_id=user_id, days=1)
-    last_sleep = sleep_logs[0] if sleep_logs else None
+    last_sleep = None
 
     # 컨디션
     condition = None
     try:
         from aria_core.insights.condition import get_today_score
         score = get_today_score(user_id=user_id)
-        condition = {
-            "total": score.total,
-            "label": score.label,
-            "advice": score.advice,
-        }
+        condition = score.as_dict()
+        # The four home metrics and the summary use the same completed sleep.
+        last_sleep = score.sleep_record
     except Exception:
         pass
 
@@ -824,6 +865,7 @@ def api_today(user_id: str = DEFAULT_USER):
 
     # 물 섭취
     water_cups = get_today_water_count(user_id=user_id)
+    water = get_today_water_summary(user_id)
 
     # 오늘 가장 최근 몸무게
     weight_logs = get_today_weight_logs(user_id=user_id)
@@ -835,9 +877,12 @@ def api_today(user_id: str = DEFAULT_USER):
         "tasks": tasks,
         "alarms": alarms,
         "last_sleep": last_sleep,
+        "wake_at": next((row["recorded_at"] for row in list_sleep_timeline(user_id, now.date()) if row["kind"] == "wake" and row["recorded_at"] <= current_iso), None),
         "condition": condition,
         "self_reported_condition": self_reported_condition,
         "water_cups": water_cups,
+        "water_ml": water["total_ml"],
+        "legacy_water_cups": water["legacy_cups"],
         "latest_weight": latest_weight,
     }
 
@@ -847,10 +892,10 @@ def api_today(user_id: str = DEFAULT_USER):
 # ─────────────────────────────────────────────────────────────────────────────
 
 class DeviceTokenIn(BaseModel):
-    token: str
-    platform: str = "android"   # "android" | "ios"
-    device_name: Optional[str] = None
-    user_id: str = DEFAULT_USER
+    token: str = Field(min_length=1, max_length=4096, pattern=r"^\S+$")
+    platform: Literal["android", "ios"] = "android"
+    device_name: Optional[str] = Field(default=None, max_length=120)
+    user_id: str = Field(default=DEFAULT_USER, min_length=1, max_length=128)
 
 
 @api_router.post("/device/register", status_code=201)
@@ -869,19 +914,20 @@ def api_register_device(body: DeviceTokenIn):
             device_name=body.device_name,
         )
         return {"ok": True, "id": rid}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise HTTPException(status_code=500, detail="기기 등록을 완료하지 못했어요.") from None
 
 
 @api_router.delete("/device/unregister")
-def api_unregister_device(token: str):
+def api_unregister_device(
+    token: str = Query(min_length=1, max_length=4096),
+    user_id: str = DEFAULT_USER,
+):
     """FCM 토큰 비활성화 (로그아웃 / 앱 삭제 시 호출)."""
-    try:
-        from aria_core.notifications.fcm import unregister_token
-        unregister_token(token)
-        return {"ok": True}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    from aria_core.notifications.fcm import unregister_token
+    if not unregister_token(token, user_id=user_id):
+        raise HTTPException(404, "등록된 기기를 찾을 수 없어요.")
+    return {"ok": True}
 
 
 @api_router.post("/device/test-push")
@@ -941,6 +987,15 @@ def api_clear_chat(user_id: str = DEFAULT_USER, date: Optional[str] = None):
 # 리포트 (Report)
 # ─────────────────────────────────────────────────────────────────────────────
 
+@api_router.get("/report/summary")
+def api_insight_summary(user_id: str = DEFAULT_USER, days: int = 7):
+    """한국 날짜 기준 오늘을 포함한 최근 N일의 구조화된 인사이트."""
+    if not 1 <= days <= 90:
+        raise HTTPException(status_code=422, detail="기간은 1일부터 90일 사이로 선택해 주세요.")
+    from aria_core.reports.insights import get_insight_summary
+    return get_insight_summary(user_id=user_id, days=days)
+
+
 @api_router.get("/report/weekly")
 def api_weekly_report(user_id: str = DEFAULT_USER, weeks_ago: int = 0):
     """
@@ -992,6 +1047,15 @@ def api_forget_memory(key: str, user_id: str = DEFAULT_USER):
     if not deleted:
         raise HTTPException(status_code=404, detail="기억을 찾을 수 없어요.")
     return {"deleted": True, "key": key}
+
+
+@api_router.delete("/memory/entry/by-key")
+def api_forget_memory_by_key(
+    key: str = Query(min_length=1),
+    user_id: str = DEFAULT_USER,
+):
+    """Query encoding preserves slash/dot keys; old servers return 404 safely."""
+    return api_forget_memory(key=key, user_id=user_id)
 
 
 @api_router.delete("/memory")

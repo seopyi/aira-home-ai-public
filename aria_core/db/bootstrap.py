@@ -36,8 +36,24 @@ def init_db():
                 conn = get_conn()
                 cur = conn.cursor()
         for stmt in [
+            "ALTER TABLE chat_history ADD COLUMN IF NOT EXISTS message_order BIGSERIAL",
+            "CREATE INDEX IF NOT EXISTS idx_chat_history_order ON chat_history(user_id, created_at, message_order)",
+            "ALTER TABLE water_logs ADD COLUMN IF NOT EXISTS amount_ml INTEGER",
+            "ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS updated_at TEXT",
+            "ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS english_content TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE tracked_goals ADD COLUMN IF NOT EXISTS reminder_delivery_mode TEXT NOT NULL DEFAULT 'notification'",
             "ALTER TABLE tracked_goals ADD COLUMN IF NOT EXISTS pending_checkin_at TEXT",
+            "ALTER TABLE tracked_goals ADD COLUMN IF NOT EXISTS reminder_weekdays TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE tracked_goals ADD COLUMN IF NOT EXISTS supplement_names TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE tracked_goals ADD COLUMN IF NOT EXISTS starts_on TEXT",
+            "ALTER TABLE tracked_goals ADD COLUMN IF NOT EXISTS ends_on TEXT",
+            "ALTER TABLE tracked_goals ADD COLUMN IF NOT EXISTS reminder_kind TEXT NOT NULL DEFAULT 'gentle'",
+            "ALTER TABLE goal_checkins ADD COLUMN IF NOT EXISTS recorded_on TEXT",
+            "ALTER TABLE goal_checkins ADD COLUMN IF NOT EXISTS checked_at TEXT",
+            "ALTER TABLE goal_checkins ADD COLUMN IF NOT EXISTS performed_at TEXT",
+            "ALTER TABLE daily_plan_items ADD COLUMN IF NOT EXISTS position INTEGER NOT NULL DEFAULT 0",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_goal_daily_record ON goal_checkins(goal_id, user_id, recorded_on) WHERE event_type IN ('practice', 'rest') AND recorded_on IS NOT NULL",
             "ALTER TABLE alarms ADD COLUMN IF NOT EXISTS delivery_mode TEXT DEFAULT 'notification'",
             "ALTER TABLE alarms ADD COLUMN IF NOT EXISTS reason TEXT",
             "ALTER TABLE alarms ADD COLUMN IF NOT EXISTS source_text TEXT",
@@ -73,15 +89,49 @@ def init_db():
         db_dir.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(db_path)
         conn.executescript(schema_sql)
+        journal_columns = {r[1] for r in conn.execute("PRAGMA table_info(journal_entries)")}
+        for column, definition in (
+            ("revision", "INTEGER NOT NULL DEFAULT 1"),
+            ("updated_at", "TEXT"),
+            ("english_content", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if column not in journal_columns:
+                conn.execute(f"ALTER TABLE journal_entries ADD COLUMN {column} {definition}")
+        chat_columns = {r[1] for r in conn.execute("PRAGMA table_info(chat_history)")}
+        if "message_order" not in chat_columns:
+            conn.execute("ALTER TABLE chat_history ADD COLUMN message_order INTEGER")
+        conn.execute("UPDATE chat_history SET message_order = rowid WHERE message_order IS NULL")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_history_order ON chat_history(user_id, created_at, message_order)")
         conn.execute(
             "INSERT OR IGNORE INTO users (id, name) VALUES (?, ?)",
             ("default", "사용자"),
         )
         # 알람 escalation 컬럼 마이그레이션
+        water_columns = {r[1] for r in conn.execute("PRAGMA table_info(water_logs)")}
+        if "amount_ml" not in water_columns:
+            conn.execute("ALTER TABLE water_logs ADD COLUMN amount_ml INTEGER")
         goal_columns={r[1] for r in conn.execute("PRAGMA table_info(tracked_goals)")}
         for column, definition in (("reminder_delivery_mode","TEXT NOT NULL DEFAULT 'notification'"),("pending_checkin_at","TEXT")):
             if column not in goal_columns:
                 conn.execute(f"ALTER TABLE tracked_goals ADD COLUMN {column} {definition}")
+        if "reminder_weekdays" not in goal_columns:
+            conn.execute("ALTER TABLE tracked_goals ADD COLUMN reminder_weekdays TEXT NOT NULL DEFAULT '[]'")
+        if "supplement_names" not in goal_columns:
+            conn.execute("ALTER TABLE tracked_goals ADD COLUMN supplement_names TEXT NOT NULL DEFAULT '[]'")
+        for column, definition in (("starts_on", "TEXT"), ("ends_on", "TEXT"), ("reminder_kind", "TEXT NOT NULL DEFAULT 'gentle'")):
+            if column not in goal_columns:
+                conn.execute(f"ALTER TABLE tracked_goals ADD COLUMN {column} {definition}")
+        checkin_columns = {row[1] for row in conn.execute("PRAGMA table_info(goal_checkins)")}
+        if "recorded_on" not in checkin_columns:
+            conn.execute("ALTER TABLE goal_checkins ADD COLUMN recorded_on TEXT")
+        if "checked_at" not in checkin_columns:
+            conn.execute("ALTER TABLE goal_checkins ADD COLUMN checked_at TEXT")
+        if "performed_at" not in checkin_columns:
+            conn.execute("ALTER TABLE goal_checkins ADD COLUMN performed_at TEXT")
+        plan_columns = {row[1] for row in conn.execute("PRAGMA table_info(daily_plan_items)")}
+        if "position" not in plan_columns:
+            conn.execute("ALTER TABLE daily_plan_items ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_goal_daily_record ON goal_checkins(goal_id, user_id, recorded_on) WHERE event_type IN ('practice', 'rest') AND recorded_on IS NOT NULL")
         cur = conn.cursor()
         cur.execute("PRAGMA table_info(alarms)")
         cols = [r[1] for r in cur.fetchall()]
@@ -111,6 +161,9 @@ def init_db():
         conn.commit()
         conn.close()
         print(f"DB init OK: {db_path}")
+
+    from aria_core.db.daily_quotes import seed_quotes
+    seed_quotes()
 
 
 if __name__ == "__main__":

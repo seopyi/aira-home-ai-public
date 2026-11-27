@@ -9,6 +9,10 @@ from aria_core.runtime_config import data_dir
 
 
 _PHRASE_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    # Confirmed from the user's microphone utterance. Match this whole short
+    # call only; "엄마를 불러 갔어" and quoted descriptions must stay literal.
+    (r"^((?:(?:헤이\s*|야\s*)?(?:아리아야|아리야|아리아|aria)(?:[,.!?]+\s*|\s+))?"
+     r"그냥\s*불러)\s*갔(어|어요)([\s,.!?~…]*)$", r"\1봤\2\3"),
     (r"\baria\b", "아리아"),
     (r"아리아\s*(야|아|야아)\s*", ""),
     (r"해\s*조\b", "해줘"),

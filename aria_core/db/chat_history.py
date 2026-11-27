@@ -22,13 +22,14 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from aria_core.db.connection import get_conn, Q, fetchall, now_iso as _now_iso
+from aria_core.db.connection import get_conn, Q, fetchall, now_iso as _now_iso, is_postgres, transactional
+from aria_core.time_utils import now_local
 
 DEFAULT_USER = "default"
 
 
 def _today() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
+    return now_local().strftime("%Y-%m-%d")
 
 
 def save_message(
@@ -47,11 +48,14 @@ def save_message(
              VALUES (?, ?, ?, ?, ?, ?)"""),
         (mid, user_id, date, role, content, _now_iso()),
     )
+    if not is_postgres():
+        cur.execute("UPDATE chat_history SET message_order = rowid WHERE id = ?", (mid,))
     conn.commit()
     conn.close()
     return mid
 
 
+@transactional
 def save_turn(
     user_text: str,
     assistant_text: str,
@@ -81,7 +85,7 @@ def load_history(
     cur.execute(
         Q("""SELECT role, content FROM chat_history
              WHERE user_id = ? AND session_date = ?
-             ORDER BY created_at DESC
+             ORDER BY created_at DESC, message_order DESC
              LIMIT ?"""),
         (user_id, date, limit),
     )
@@ -100,13 +104,13 @@ def load_recent_history(
     """
     from datetime import timedelta
     limit = max_pairs * 2
-    since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    since = (now_local() - timedelta(days=days)).strftime("%Y-%m-%d")
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
         Q("""SELECT role, content FROM chat_history
              WHERE user_id = ? AND session_date >= ?
-             ORDER BY created_at DESC
+             ORDER BY created_at DESC, message_order DESC
              LIMIT ?"""),
         (user_id, since, limit),
     )
@@ -123,13 +127,13 @@ def load_recent_with_timestamps(
     """최근 N일 대화 기록 + created_at 포함. ConversationsView 등에서 사용."""
     from datetime import timedelta
     limit = max_rows
-    since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    since = (now_local() - timedelta(days=days)).strftime("%Y-%m-%d")
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
         Q("""SELECT role, content, created_at FROM chat_history
              WHERE user_id = ? AND session_date >= ?
-             ORDER BY created_at DESC
+             ORDER BY created_at DESC, message_order DESC
              LIMIT ?"""),
         (user_id, since, limit),
     )

@@ -6,9 +6,10 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import timedelta
 
-from aria_core.db.connection import Q, fetchall, get_conn
+from aria_core.db.connection import Q, atomic, fetchall, fetchone, get_conn
+from aria_core.time_utils import now_local
 
 _TABLE_READY = False
 
@@ -38,40 +39,62 @@ def add_items(user_id: str, items: list[str]) -> int:
     cleaned = [i.strip() for i in items if i and i.strip()]
     if not cleaned:
         return 0
-    conn = get_conn()
-    cur = conn.cursor()
-    existing = {
-        r["item"] for r in fetchall(cur.execute(
-            Q("SELECT item FROM shopping_items WHERE user_id=? AND done=0"), [user_id]
-        ))
-    }
-    added = 0
-    now = datetime.now().isoformat(timespec="seconds")
-    for item in cleaned:
-        if item in existing:
-            continue
-        cur.execute(
-            Q("INSERT INTO shopping_items (id, user_id, item, added_at) VALUES (?,?,?,?)"),
-            [str(uuid.uuid4()), user_id, item, now],
-        )
-        existing.add(item)
-        added += 1
-    conn.commit()
-    conn.close()
-    return added
+    with atomic() as conn:
+        cur = conn.cursor()
+        cur.execute(Q("SELECT item FROM shopping_items WHERE user_id=? AND done=0"), (user_id,))
+        existing = {row["item"] for row in fetchall(cur)}
+        new_items = [item for item in dict.fromkeys(cleaned) if item not in existing]
+        if new_items:
+            added_at = now_local()
+            cur.executemany(
+                Q("INSERT INTO shopping_items (id, user_id, item, added_at) VALUES (?,?,?,?)"),
+                [(str(uuid.uuid4()), user_id, item, (added_at + timedelta(microseconds=index)).isoformat(timespec="microseconds"))
+                 for index, item in enumerate(new_items)],
+            )
+        return len(new_items)
 
 
-def list_items(user_id: str) -> list[dict]:
+def list_items(user_id: str, *, include_completed: bool = False) -> list[dict]:
     """미완료 항목 목록 (추가순)."""
     _ensure_table()
     conn = get_conn()
-    rows = fetchall(conn.cursor().execute(
-        Q("SELECT id, item, added_at FROM shopping_items "
-          "WHERE user_id=? AND done=0 ORDER BY added_at"),
-        [user_id],
-    ))
-    conn.close()
-    return rows
+    try:
+        cur = conn.cursor()
+        cur.execute(Q("SELECT id, item, added_at FROM shopping_items WHERE user_id=? AND done=0 ORDER BY added_at, id"), (user_id,))
+        rows = fetchall(cur)
+        if not include_completed:
+            return rows
+        cur.execute(Q("SELECT id, item, added_at FROM shopping_items WHERE user_id=? AND done=1 ORDER BY added_at DESC, id LIMIT 30"), (user_id,))
+        return [dict(row, done=False) for row in rows] + [dict(row, done=True) for row in fetchall(cur)]
+    finally:
+        conn.close()
+
+
+def set_done(user_id: str, identity: str, done: bool) -> bool:
+    """Change exactly one item; undo cannot create duplicate active items."""
+    _ensure_table()
+    with atomic() as conn:
+        cur = conn.cursor()
+        cur.execute(Q("SELECT item, done FROM shopping_items WHERE user_id=? AND id=?"), (user_id, identity))
+        row = fetchone(cur)
+        if not row:
+            return False
+        if bool(row["done"]) == done:
+            return True
+        if not done:
+            cur.execute(Q("SELECT id FROM shopping_items WHERE user_id=? AND item=? AND done=0"), (user_id, row["item"]))
+            if cur.fetchone():
+                raise ValueError("같은 항목이 이미 장보기 목록에 있어요.")
+        cur.execute(Q("UPDATE shopping_items SET done=? WHERE user_id=? AND id=?"), (int(done), user_id, identity))
+        return True
+
+
+def delete_item(user_id: str, identity: str) -> bool:
+    _ensure_table()
+    with atomic() as conn:
+        cur = conn.cursor()
+        cur.execute(Q("DELETE FROM shopping_items WHERE user_id=? AND id=?"), (user_id, identity))
+        return cur.rowcount > 0
 
 
 def remove_item(user_id: str, hint: str) -> int:

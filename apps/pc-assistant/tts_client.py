@@ -29,6 +29,7 @@ def _strip_for_voice(text: str) -> str:
     text = re.sub(r"^[-*•]\s+", "", text, flags=re.MULTILINE)  # - 목록
     text = re.sub(r"^#+\s+", "", text, flags=re.MULTILINE)     # ## 제목
     text = re.sub(r"\[(.+?)\]\(.+?\)", r"\1", text)        # [링크](url)
+    text = re.sub(r"[\U0001f000-\U0001faff\u2600-\u27bf\ufe0e\ufe0f\u200d]", "", text)
     return text.strip()
 
 

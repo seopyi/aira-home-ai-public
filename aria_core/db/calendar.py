@@ -567,20 +567,43 @@ def get_today_weight_logs(user_id: str = DEFAULT_USER) -> list[dict]:
 
 # ========== 물 기록 (water_logs) ==========
 
-def add_water_log(user_id: str = DEFAULT_USER, recorded_at: str | None = None) -> str:
-    """물 한 잔 기록."""
+def add_water_log(user_id: str = DEFAULT_USER, recorded_at: str | None = None, amount_ml: int | None = None) -> str:
+    """수분 기록. 기존 잔 단위 기록은 용량을 추정하지 않고 NULL로 보존한다."""
+    if amount_ml is not None and (isinstance(amount_ml, bool) or not isinstance(amount_ml, int) or not 1 <= amount_ml <= 5000):
+        raise ValueError("물 용량은 1~5000mL 정수여야 합니다.")
     conn = _get_conn()
     cur = conn.cursor()
     wid = str(uuid.uuid4())
     now = _now_iso()
     at = recorded_at or now
     cur.execute(
-        Q("INSERT INTO water_logs (id, user_id, recorded_at, created_at) VALUES (?, ?, ?, ?)"),
-        (wid, user_id, at, now),
+        Q("INSERT INTO water_logs (id, user_id, recorded_at, amount_ml, created_at) VALUES (?, ?, ?, ?, ?)"),
+        (wid, user_id, at, amount_ml, now),
     )
     conn.commit()
     conn.close()
     return wid
+
+
+def get_water_summary(user_id: str, start: str, end: str) -> dict:
+    """[start, end) 범위의 실제 mL와 용량 없는 이전 잔 기록을 구분한다."""
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(Q("""SELECT COUNT(*) AS records,
+            COALESCE(SUM(amount_ml), 0) AS total_ml,
+            COALESCE(SUM(CASE WHEN amount_ml IS NULL THEN 1 ELSE 0 END), 0) AS legacy_cups
+            FROM water_logs WHERE user_id = ? AND recorded_at >= ? AND recorded_at < ?"""),
+            (user_id, start, end))
+        return fetchone(cur)
+    finally:
+        conn.close()
+
+
+def get_today_water_summary(user_id: str = DEFAULT_USER) -> dict:
+    from datetime import timedelta
+    today = now_local().date()
+    return get_water_summary(user_id, f"{today}T00:00:00", f"{today + timedelta(days=1)}T00:00:00")
 
 
 def get_today_water_count(user_id: str = DEFAULT_USER) -> int:

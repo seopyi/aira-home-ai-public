@@ -18,7 +18,7 @@ resemblyzer>=0.1.3
 # ?⑥씠?ъ썙??媛먯? + 濡쒖뺄 STT (鍮꾩슜 $0, faster-whisper base)
 faster-whisper>=1.0.0
 # 濡쒖뺄 TTS - Microsoft Azure ?뚯꽦 臾대즺 (?명꽣???꾩슂, API ??遺덊븘??
-edge-tts>=6.1.0
+edge-tts>=7.3.1
 # 濡쒖뺄 TTS ?대갚 - ?ㅽ봽?쇱씤 SAPI ?뚯꽦
 pyttsx3>=2.90
 # PostgreSQL ?쒕씪?대쾭 (Docker / 濡쒖뺄 PostgreSQL)

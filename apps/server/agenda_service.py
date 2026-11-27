@@ -6,6 +6,7 @@ from typing import Any
 
 from aria_core.db.calendar import list_alarms, list_events, list_tasks  # noqa: E402
 from aria_core.db.sleep_log import get_sleep_stats  # noqa: E402
+from aria_core.db.daily_plan import briefing as daily_plan_briefing
 from aria_core.location import describe_current_home_location
 from aria_core.time_utils import now_iso, now_local
 from aria_core.weather import get_weather_report
@@ -132,6 +133,7 @@ def build_today_schedule_snapshot(user_id: str = "default") -> dict[str, Any]:
     return {
         "generated_at": now_iso(),
         "date": now.strftime("%Y-%m-%d"),
+        "day_plan_briefing": daily_plan_briefing(user_id),
         "event_count": len(events),
         "task_count": len(tasks),
         "alarm_count": len(alarms),
@@ -156,6 +158,8 @@ def build_today_schedule_snapshot(user_id: str = "default") -> dict[str, Any]:
 def format_today_briefing(snapshot: dict[str, Any]) -> str:
     now = now_local()
     parts: list[str] = []
+    if plan := snapshot.get("day_plan_briefing"):
+        parts.append(str(plan))
 
     weather_now = snapshot.get("weather_now") if isinstance(snapshot, dict) else None
     if isinstance(weather_now, dict) and weather_now.get("summary"):

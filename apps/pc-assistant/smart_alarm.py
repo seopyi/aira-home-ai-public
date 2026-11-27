@@ -92,14 +92,14 @@ def _check_camera_state() -> str | None:
             analyzer.release()
 
 
-def _run_morning_briefing_async(client=None) -> None:
+def _run_morning_briefing_async(client=None, user_id: str = "default") -> None:
     """Run the morning briefing in a background thread."""
 
     def _briefing():
         try:
             from morning_briefing import run_morning_briefing
 
-            run_morning_briefing(client=client, use_tts=True)
+            run_morning_briefing(client=client, use_tts=True, user_id=user_id)
         except Exception as exc:
             logger.error("Morning briefing failed: %s", exc)
 
@@ -152,7 +152,7 @@ def _complete_wake_flow(alarm: dict, client=None) -> None:
         logger.warning("Failed to mark wake_up alarm %s as triggered: %s", alarm_id, exc)
 
     _clear_related_followups(alarm)
-    _run_morning_briefing_async(client)
+    _run_morning_briefing_async(client, user_id=str(alarm.get("user_id") or "default"))
 
 
 def _ensure_wake_watch_started(alarm: dict, client=None) -> None:
@@ -199,7 +199,7 @@ def handle_wake_up_alarm(alarm: dict, client=None) -> str:
 
         def _delayed_briefing():
             time.sleep(30)
-            _run_morning_briefing_async(client)
+            _run_morning_briefing_async(client, user_id=str(alarm.get("user_id") or "default"))
 
         threading.Thread(target=_delayed_briefing, daemon=True).start()
         return "no_camera"

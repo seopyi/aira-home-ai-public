@@ -54,7 +54,7 @@ def temporary_sqlite_database():
         usage_log._SCHEMA_READY = False
         try:
             with (
-                patch.dict(os.environ, {"DB_PATH": db_path, "DATABASE_URL": ""}),
+                patch.dict(os.environ, {"DB_PATH": db_path, "DATABASE_URL": "", "ARIA_SERVER_RUN_SQLITE_BACKUP": "false"}),
                 patch.object(config, "DB_PATH", db_path),
                 patch.object(connection, "_DATABASE_URL", ""),
             ):

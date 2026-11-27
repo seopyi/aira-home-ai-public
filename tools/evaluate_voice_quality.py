@@ -62,12 +62,18 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--modes", default="raw,pipeline")
     parser.add_argument("--short-replies", action="store_true", help="Evaluate brief/quiet confirmations separately")
+    parser.add_argument("--single-word-replies", action="store_true", help="Include individual affirmations and spoken menu choices")
     args = parser.parse_args(); args.audio_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic(); local_stt.preload()
     warmup = time.monotonic()-started; results = []
     rng = np.random.default_rng(20261004)
     phrases = {"confirm": "응 그렇게 해 줘", "decline": "아니 취소해 줘", "correction": "아니 오전 열 시로"} if args.short_replies else PHRASES
     keys = {"confirm": ("그렇게해",), "decline": ("아니", "취소"), "correction": ("아니", "오전10시")} if args.short_replies else KEYS
+    if args.single_word_replies:
+        if not args.short_replies:
+            parser.error("--single-word-replies requires --short-replies")
+        phrases = {**phrases, "yes": "응", "polite_yes": "네", "formal_yes": "예", "cancel": "취소", "choice": "두 번째 거"}
+        keys = {**keys, "yes": ("응",), "polite_yes": ("네",), "formal_yes": ("예",), "cancel": ("취소",), "choice": ("두번째",)}
     for name, phrase in phrases.items():
         source = args.audio_dir / (name+".aiff")
         if not source.exists():

@@ -33,6 +33,29 @@ class FreeLocalLanguageTests(unittest.TestCase):
         with patch.object(actions, "interpret", return_value=language.Proposal(intent, subject, reply)):
             return actions.handle(text, user)
 
+    def test_explicit_task_list_removal_keeps_named_and_spoken_number_choices(self):
+        for choice in ("이불 세탁", "두번째꺼", "2"):
+            with self.subTest(choice=choice), temporary_sqlite_database(), patch.object(actions, "interpret", side_effect=AssertionError("literal removal needed a model")):
+                add_task("default", "수건 세탁")
+                add_task("default", "이불 세탁")
+                add_task("guest", "이불 세탁")
+                intent, _, changed = actions.handle("세탁할 일은 목록에서 내려 줘", "default")
+                self.assertEqual(intent, "local_select")
+                self.assertFalse(changed)
+                self.assertTrue(actions.handle_pending(choice, "default")[2])
+                self.assertEqual([row["title"] for row in list_tasks(user_id="default")], ["수건 세탁"])
+                self.assertEqual(len(list_tasks(user_id="guest")), 1)
+
+    def test_yes_is_a_confirmation_and_never_a_guess_at_the_fourth_candidate(self):
+        with temporary_sqlite_database():
+            for index in range(4):
+                add_task("default", f"세탁 {index+1}")
+            actions.handle("세탁할 일은 목록에서 내려 줘", "default")
+            self.assertFalse(actions.handle_pending("네", "default")[2])
+            self.assertEqual(len(list_tasks()), 4)
+            self.assertTrue(actions.handle_pending("네 번째 거", "default")[2])
+            self.assertEqual(len(list_tasks()), 3)
+
     def test_paid_flags_keys_and_explicit_overrides_cannot_enable_cloud(self):
         with temporary_sqlite_database(), patch.dict(os.environ, {"ARIA_ALLOW_PAID_AI": "true", "OPENAI_API_KEY": "fake", "LOCAL_LLM_CHAT_MODEL": ""}), patch.object(service, "OpenAI") as api:
             self.assertFalse(ai_policy.paid_ai_allowed())

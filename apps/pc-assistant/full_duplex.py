@@ -101,6 +101,7 @@ class DuplexSpeaker:
         consecutive = 0
         noise_floor = 0.003
         started = time.time()
+        played_audio = False
 
         try:
             with sd.Stream(
@@ -115,6 +116,7 @@ class DuplexSpeaker:
                         return False,None
                     out_frame = padded[i * frame_size : (i + 1) * frame_size]
                     stream.write(out_frame.reshape(-1, 1))
+                    played_audio = True
                     in_frame, _overflow = stream.read(frame_size)
                     near = np.asarray(in_frame, dtype=np.float32).reshape(-1)
 
@@ -164,7 +166,9 @@ class DuplexSpeaker:
                         if near.size:
                             captured.append(near.copy())
         except Exception:
-            logger.exception("듀플렉스 스트림 오류 → 일반 재생으로 폴백해야 함")
+            if not played_audio:
+                raise
+            logger.exception("듀플렉스 재생 중 스트림이 끊겼습니다")
             return False, None
 
         if interrupted and captured:

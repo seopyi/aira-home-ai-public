@@ -85,6 +85,8 @@ _FUZZY_MATCH_THRESHOLD = 0.82
 _SHORT_COMMANDS = {
     "네",
     "응",
+    "예",
+    "어",
     "아니",
     "아냐",
     "안녕",
@@ -97,6 +99,9 @@ _SHORT_COMMANDS = {
     "다시",
     "계속",
     "잠깐",
+    "고마워",
+    "고맙습니다",
+    "감사합니다",
     "bye",
     "hi",
     "hey",
@@ -110,13 +115,41 @@ _COMMAND_HINT_RE = re.compile(
 )
 
 
+def extract_wake_phrase(text: str) -> tuple[str | None, str | None]:
+    """Split a leading call from its command without treating mentions as calls."""
+    normalized = re.sub(r"[^\w\u3131-\u318e\uac00-\ud7a3\s]", " ", (text or "").lower())
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    normalized = re.sub(
+        r"^(?:(?:야|헤이|하이|hey|hi|저기|어|아|음|요)\s+){1,2}"
+        r"(?=(?:아리아야|아리야|아리아|aria))", "", normalized,
+    )
+    for alias in sorted(WAKE_ALIASES, key=len, reverse=True):
+        pattern = r"\s*".join(re.escape(char) for char in alias if not char.isspace())
+        match = re.match(pattern, normalized)
+        if match is None:
+            continue
+        tail = normalized[match.end():]
+        command = tail.strip() or None
+        # Keep joined Korean commands (아리아내일일정알려줘), while rejecting
+        # unrelated names such as Ariadne/아리아드네 that share the prefix.
+        if tail and not tail[0].isspace():
+            compact = tail.replace(" ", "")
+            if not (_COMMAND_HINT_RE.search(tail) or compact in _SHORT_COMMANDS
+                    or re.match(r"(?:오늘|내일|모레|지금|[0-9])", tail)):
+                continue
+        return alias, command
+    return None, None
+
+
 class _SharedLocalWakeModel:
     """Reuse the command model already warmed on Apple Silicon, with CPU recovery."""
 
     def transcribe(self, audio, **kwargs):
         import local_stt
 
-        text = local_stt._transcribe_mlx(audio, kwargs.get("language", "ko"))
+        # Do not bias similar quiet names toward the trigger. Command decoding
+        # retains its existing prompt and shares the same loaded local model.
+        text = local_stt._transcribe_mlx(audio, kwargs.get("language", "ko"), initial_prompt="")
         if text is not None:
             return [SimpleNamespace(text=text)], None
         logger.warning("Wake MLX transcription failed; using local CPU speech model")
@@ -233,25 +266,7 @@ class WakeWordListener:
         return None
 
     def _extract_command_after_keyword(self, text: str) -> tuple[str | None, str | None]:
-        normalized = self._normalize_text(text)
-        compact = self._compact_text(text)
-
-        # 긴 별칭 먼저 — "아리아야"가 "아리아"보다 먼저 매칭되어야 꼬리 명령이 깨지지 않는다
-        for alias in sorted(WAKE_ALIASES, key=len, reverse=True):
-            norm_alias = self._normalize_text(alias)
-            alias_compact = norm_alias.replace(" ", "")
-
-            if normalized.startswith(norm_alias):
-                command = normalized[len(norm_alias):].strip(" ,.!?") or None
-                return alias, command
-
-            if not compact.startswith(alias_compact):
-                continue
-            tail = self._tail_after_compact_index(normalized, len(alias_compact))
-            if tail:
-                return alias, tail
-
-        return None, None
+        return extract_wake_phrase(text)
 
     def _looks_like_command_text(self, text: str | None, match_score: float = 0.0) -> bool:
         normalized = self._normalize_text(text or "")
@@ -273,6 +288,8 @@ class WakeWordListener:
         return match_score >= 0.92 and len(compact) >= 3
 
     def _has_direct_keyword_hit(self, text: str, keyword: str) -> bool:
+        if keyword in WAKE_ALIASES:
+            return extract_wake_phrase(text)[0] is not None
         normalized = self._normalize_text(text)
         compact_text = normalized.replace(" ", "")
         compact_keyword = self._normalize_text(keyword).replace(" ", "")
@@ -336,6 +353,9 @@ class WakeWordListener:
 
     def _match_keyword(self, text: str) -> tuple[str | None, float]:
         normalized = self._normalize_text(text)
+        alias, _ = extract_wake_phrase(normalized)
+        if alias:
+            return alias, 1.0
         candidates = list(dict.fromkeys(self._keywords + [self._normalize_text(x) for x in WAKE_ALIASES]))
         best_keyword = None
         best_score = 0.0
@@ -369,7 +389,7 @@ class WakeWordListener:
             return False
         compact = normalized.replace(" ", "")
         # 아리아(3) ~ 헤이아리아(5) 범위만 허용. 2자 이하는 노이즈, 8자 이상은 명령문
-        return 3 <= len(compact) <= 7
+        return bool(re.fullmatch(r"(?:(?:야|헤이|하이|hey|hi))?(?:아리아야|아리야|아리아|aria)[아야]?", compact))
 
     def _get_model(self):
         with self._model_lock:

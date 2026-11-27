@@ -59,20 +59,28 @@ def evaluate(model, audio: np.ndarray) -> dict:
     ):
         listener._run()
     return {"detected": bool(heard), "seconds": round(time.monotonic() - started, 3),
-            "transcripts": [payload["text"] for payload in heard]}
+            "transcripts": [payload["text"] for payload in heard],
+            "commands": [payload.get("command_text") for payload in heard]}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--extended", action="store_true", help="Include conversational calls and misleading name mentions")
     args = parser.parse_args()
     model = wake.WakeWordListener(lambda *_: None)._get_model()
     if model is None:
         raise RuntimeError("Local wake model is unavailable")
     rng = np.random.default_rng(20261005)
     rows = []
-    for phrase, expected in (("아리아", True), ("아리야", True),
-                             ("아리아 내일 일정 알려줘", True), ("마리아", False), ("말이야", False)):
+    phrases = [("아리아", True), ("아리야", True),
+               ("아리아 내일 일정 알려줘", True), ("마리아", False), ("말이야", False)]
+    if args.extended:
+        phrases += [("헤이 요 아리아", True), ("저기 아리아 내일 일정 알려줘", True),
+                    ("아리아 내일 할 일 좀 알려줘", True), ("아리아드네", False),
+                    ("그 사람이 아리아라고 불렀어", False), ("헤이 마리아", False),
+                    ("아리랑 노래", False), ("내일 일정은 없어요", False)]
+    for phrase, expected in phrases:
         pcm, sr = local_tts._synth_macos_pcm(phrase)
         pcm = resample_audio(pcm, sr, 16000)
         for variant in ("normal", "quiet", "keyboard_fan"):

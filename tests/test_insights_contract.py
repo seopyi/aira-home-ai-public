@@ -6,14 +6,14 @@ from tests.test_support import temporary_sqlite_database
 
 
 class InsightsContractTests(unittest.TestCase):
-    def test_condition_score_is_bounded_with_empty_data(self) -> None:
+    def test_condition_score_is_unknown_with_empty_data(self) -> None:
         with temporary_sqlite_database():
             from aria_core.insights.condition import get_today_score
 
             score = get_today_score("default")
 
-            self.assertGreaterEqual(score.total, 0)
-            self.assertLessEqual(score.total, 100)
+            self.assertIsNone(score.total)
+            self.assertIsNone(score.deficit_minutes)
             self.assertEqual(score.sleep_hours, 0.0)
             self.assertEqual(score.water_cups, 0)
 

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import unittest
 from datetime import datetime, timedelta
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
 
 from tests.test_support import temporary_sqlite_database
 
@@ -72,6 +75,26 @@ class ExtendedSQLiteContractTests(unittest.TestCase):
         self.assertEqual({row["item"] for row in before}, {"우유", "계란"})
         self.assertEqual(removed, 1)
         self.assertEqual([row["item"] for row in after], ["계란"])
+
+    def test_mobile_shopping_uses_the_same_items_as_voice_and_retries_safely(self) -> None:
+        from apps.server.main import app
+
+        owner = "shopping-mobile"
+        with temporary_sqlite_database():
+            client = TestClient(app)
+            add_items(owner, ["계란"])
+            body = {"user_id": owner, "item": "우유 1팩", "request_id": str(uuid4())}
+            added = client.post("/api/shopping/items", json=body)
+            self.assertEqual(added.status_code, 201)
+            self.assertEqual(client.post("/api/shopping/items", json=body).json(), added.json())
+            self.assertEqual([row["item"] for row in list_items(owner)], ["계란", "우유 1팩"])
+            milk = list_items(owner)[1]
+            path = f"/api/shopping/items/{milk['id']}/check"
+            self.assertEqual(client.put(path, json={"user_id": "other", "done": True}).status_code, 404)
+            self.assertEqual(client.put(path, json={"user_id": owner, "done": True}).status_code, 200)
+            self.assertEqual([row["item"] for row in list_items(owner)], ["계란"])
+            self.assertEqual(client.put(path, json={"user_id": owner, "done": False}).status_code, 200)
+            self.assertEqual([row["item"] for row in list_items(owner)], ["계란", "우유 1팩"])
 
 
 if __name__ == "__main__":

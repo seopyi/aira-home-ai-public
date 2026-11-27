@@ -52,6 +52,14 @@ def build_server_diagnostics() -> dict[str, Any]:
         issues.append("watchdog가 켜져 있지만 살아 있지 않아요.")
     if backup_config.get("engine") == "sqlite" and not backups:
         issues.append("최근 백업 파일이 아직 없어요.")
+    if backup_config.get("engine") == "sqlite" and latest_backup:
+        maximum_age = max(60, int(backup_config["interval_sec"])) * 2
+        if latest_backup.get("age_seconds", 0) > maximum_age:
+            issues.append("자동 백업 주기가 지났는데 새 백업이 없어요.")
+    if runtime.get("backup_enabled") and not runtime.get("backup_alive"):
+        issues.append("자동 백업이 켜져 있지만 실행 중이 아니에요.")
+    if runtime.get("backup_enabled") and runtime.get("backup_last_error"):
+        issues.append("최근 자동 백업에 실패했어요.")
 
     location = get_current_home_location()
     if not location:

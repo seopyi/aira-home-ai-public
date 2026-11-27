@@ -23,7 +23,7 @@ from aria_core.db.calendar import (
 )
 from aria_core.db.bootstrap import init_db
 from aria_core.runtime_config import data_dir
-from aria_core.time_utils import now_iso, now_local
+from aria_core.time_utils import APP_TIMEZONE, now_iso, now_local
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -49,7 +49,7 @@ def build_morning_wakeup_script(user_id: str = "default") -> str:
 
         return desktop_builder(user_id=user_id)
     except Exception:
-        return "좋은 아침이에요. 일어날 시간입니다."
+        return "좋은 아침이에요. 일어날 시간입니다. 좋은 하루 되세요."
 
 
 def get_wakeup_followup_scripts() -> list[str]:
@@ -188,7 +188,7 @@ def _build_alarm_message(alarm: dict) -> str:
         except (TypeError, ValueError, AttributeError):
             return f"{alarm.get('title') or '복용 기록'} 알림 시간이 되었어요."
     if atype == "wake_up":
-        return build_morning_wakeup_script(user_id="default")
+        return build_morning_wakeup_script(user_id=str(alarm.get("user_id") or "default"))
     if atype == "wake_up_follow":
         return random.choice(get_wakeup_followup_scripts())
     if atype == "relative":
@@ -198,8 +198,10 @@ def _build_alarm_message(alarm: dict) -> str:
     if atype == "sleep_briefing":
         return _build_sleep_briefing_message(alarm)
     if atype == "goal_nudge":
-        title = str(alarm.get("title") or "목표").removeprefix("목표 확인:").strip()
-        return f"'{title}' 목표는 오늘 얼마나 진행했나요? 목표 탭에서 진행 내용이나 오늘 쉼을 기록해 주세요."
+        from aria_core.goals.service import goal_id_from_alarm, goal_nudge_message
+        from aria_core.db.goals import get_goal
+        goal = get_goal(goal_id_from_alarm(alarm) or "", user_id=str(alarm.get("user_id") or "default"))
+        return goal_nudge_message(goal or {"title": str(alarm.get("title") or "나를 위한 일").removeprefix("목표 확인:").removeprefix("꾸준히:").strip()})
     title = alarm.get("title") or "알람 시간입니다."
     trigger_at = alarm.get("trigger_at") or ""
     try:
@@ -210,15 +212,30 @@ def _build_alarm_message(alarm: dict) -> str:
 
 
 def _should_deliver_alarm_audio(alarm: dict) -> bool:
+    from aria_core.notifications.routing import alarm_channels
     from aria_core.home_audio import home_audio_allowed
     if not home_audio_allowed(str(alarm.get("user_id") or "default")):return False
-    delivery_mode = (alarm.get("delivery_mode") or "").strip()
-    atype = (alarm.get("alarm_type") or "").strip()
-    if delivery_mode == "notification":
+    return alarm_channels(alarm, "home")[0]
+
+
+def _send_alarm_push(alarm: dict) -> bool:
+    if not _HAS_FCM:
         return False
-    if delivery_mode == "alarm":
-        return True
-    return atype in {"wake_up", "wake_up_follow"}
+    try:
+        return (_fcm.alarm_event(alarm) or 0) > 0
+    except Exception as exc:
+        logger.warning("Alarm push unavailable: %s", exc)
+        return False
+
+
+def deliver_alarm(alarm: dict, client=None) -> bool:
+    """Use one channel; failed home audio can fall back to the phone."""
+    from aria_core.home_audio import home_audio_allowed
+    if _should_deliver_alarm_audio(alarm):
+        if (_deliver_alarm_audio(client, _build_alarm_message(alarm))
+                and home_audio_allowed(str(alarm.get("user_id") or "default"))):
+            return True
+    return _send_alarm_push(alarm)
 
 
 def _deliver_via_tts_bridge(text: str) -> bool:
@@ -273,12 +290,26 @@ def _deliver_alarm_audio(client: OpenAI | None, text: str) -> bool:
 
 
 def deliver_goal_checkin(alarm: dict, client=None) -> bool:
+    from aria_core.db.goals import goal_delivery_slot
+    from aria_core.goals.service import goal_id_from_alarm
+    identity = goal_id_from_alarm(alarm)
+    if not identity:
+        return _deliver_goal_checkin(alarm, client)
+    with goal_delivery_slot(identity) as claimed:
+        return _deliver_goal_checkin(alarm, client) if claimed else False
+
+
+def _deliver_goal_checkin(alarm: dict, client=None) -> bool:
     """One due check, deferred while away/quiet; never report progress for users."""
     from aria_core.db.calendar import get_alarm
     from aria_core.db.goals import get_goal, request_checkin, mark_reminder_delivered
-    from aria_core.goals.service import goal_id_from_alarm
-    from aria_core.db.home_mode import claim_goal_voice
+    from aria_core.goals.service import goal_id_from_alarm, defer_goal_reminder
+    from aria_core.db.home_mode import claim_goal_voice, get_home_mode
+    from aria_core.notifications.routing import goal_channels
     from aria_core.db.connection import atomic
+    from aria_core.goals import wake
+    if wake.is_followup(alarm):
+        return deliver_wake_check(alarm, client)
     owner = str(alarm.get("user_id") or "default")
     identity = goal_id_from_alarm(alarm)
     current = get_alarm(alarm["id"])
@@ -290,26 +321,150 @@ def deliver_goal_checkin(alarm: dict, client=None) -> bool:
     if not goal or goal.get("status") != "active" or not goal.get("reminder_enabled"):
         mark_alarm_triggered(alarm["id"])
         return False
+    today = now_local().date()
+    scheduled = goal.get("reminder_kind") == "scheduled"
+    if goal.get("source_ref") == "daily-check:wake":
+        from aria_core.db.daily_plan import has_wake_override
+        if has_wake_override(owner, today.isoformat()):
+            defer_goal_reminder(goal)
+            return False
+    if ((goal.get("starts_on") and today.isoformat() < goal["starts_on"])
+            or (goal.get("ends_on") and today.isoformat() > goal["ends_on"])
+            or (scheduled and datetime.fromisoformat(current["trigger_at"]) < now_local() - timedelta(minutes=5))):
+        defer_goal_reminder(goal)
+        return False
+    weekdays = goal.get("reminder_weekdays") or []
+    if (goal["practice_summary"]["today_status"]
+            or str(goal.get("last_reminded_at") or "")[:10] == today.isoformat()
+            or (weekdays and today.weekday() not in weekdays)):
+        defer_goal_reminder(goal)
+        return False
     request_checkin(identity, user_id=owner, requested_at=str(current["trigger_at"]))
     mode = goal.get("reminder_delivery_mode") or "notification"
-    wants_voice = mode in {"home_voice", "both"}
-    voice_ready = claim_goal_voice(owner) if wants_voice else False
-    if mode == "home_voice" and not voice_ready:
+    presence = get_home_mode(owner)
+    if mode == "auto" and (
+        current["trigger_at"][:10] != today.isoformat()
+        or (presence["mode"] == "home" and str(presence.get("updated_at") or "") > current["trigger_at"])
+    ):
+        defer_goal_reminder(goal)
         return False
+    wants_voice, wants_push = goal_channels(goal, presence["mode"])
+    if scheduled and wants_voice:
+        from aria_core.home_audio import home_audio_allowed
+        voice_ready = home_audio_allowed(owner)
+    else:
+        voice_ready = claim_goal_voice(owner) if wants_voice else False
+    if (mode == "home_voice" or (mode == "auto" and wants_voice)) and not voice_ready:
+        return False
+    spoken = False
     if voice_ready:
         from aria_core.home_audio import home_audio_allowed
         spoken = _deliver_alarm_audio(client, _build_alarm_message(current))
         if mode == "home_voice" and (not spoken or not home_audio_allowed(owner)):
             return False
-    if mode in {"notification", "both"} and _HAS_FCM:
-        try:
-            _fcm.alarm_event(current)
-        except Exception:
-            logger.warning("Goal push unavailable; pending check remains in the mobile goal list")
+        if mode == "auto" and not home_audio_allowed(owner):
+            spoken = False
+            wants_push = True
+    pushed = False
+    if wants_push:
+        payload = json.loads(current.get("payload_json") or "{}")
+        payload["message"] = _build_alarm_message(current)
+        payload["recorded_on"] = today.isoformat()
+        current["payload_json"] = json.dumps(payload, ensure_ascii=False)
+        pushed = _send_alarm_push(current)
+    if not (spoken or pushed):
+        return False
     with atomic():
         mark_alarm_triggered(current["id"])
         mark_reminder_delivered(identity, delivered_at=now_iso())
+        if spoken and goal.get("source_ref") == "daily-check:wake":
+            wake.start(goal, current)
     return True
+
+
+def _play_wake_check_chime() -> bool:
+    try:
+        from config import OUTPUT_DEVICE
+        from desktop_platform import play_wake_ack
+        return bool(play_wake_ack("chime", "", output_device=OUTPUT_DEVICE))
+    except Exception:
+        logger.warning("Wake check chime unavailable", exc_info=True)
+        return False
+
+
+def deliver_wake_check(alarm: dict, client=None) -> bool:
+    """One gentle sentence; app check, voice check or snooze cancels playback."""
+    from aria_core.goals import wake
+    from aria_core.home_audio import playback_condition
+    if not wake.current(alarm):
+        wake.discard(alarm)
+        return False
+    if alarm["trigger_at"] > now_iso():
+        return False
+    if datetime.fromisoformat(alarm["trigger_at"]) < now_local() - timedelta(minutes=5):
+        wake.advance(alarm)
+        return False
+    if not TTS_ENABLED:
+        return False
+    with playback_condition(lambda: wake.current(alarm) is not None):
+        chimed = _play_wake_check_chime()
+        if not wake.current(alarm):
+            return False
+        message = "일어날 시간이에요. 천천히 몸을 일으켜 주세요."
+        spoken = _deliver_alarm_audio(client, message)
+        if not (chimed or spoken):
+            return False
+    wake.advance(alarm)
+    return True
+
+
+def deliver_day_plan_wake(alarm: dict, client=None) -> bool:
+    """Dated wake overrides share the checkbox cycle, without legacy escalation."""
+    from aria_core.goals import wake
+    from aria_core.db.goals import goal_delivery_slot
+    from aria_core.db.calendar import get_alarm
+    from aria_core.db.connection import atomic
+    from aria_core.db.home_mode import get_home_mode
+    from aria_core.home_audio import home_audio_allowed, playback_condition
+
+    owner = str(alarm.get("user_id") or "default")
+    goal = wake.wake_goal(owner)
+    # This key also serializes simultaneous worker ticks when no practice exists.
+    with goal_delivery_slot(str(goal["id"]) if goal else "day-plan-wake:" + owner) as claimed:
+        if not claimed:
+            return False
+
+        def valid():
+            row = get_alarm(alarm["id"])
+            return (row and not row.get("is_triggered") and row.get("trigger_at") == alarm["trigger_at"]
+                    and (not goal or not (wake.wake_goal(owner) or {}).get("practice_summary", {}).get("today_status")))
+
+        if not valid():
+            row = get_alarm(alarm["id"])
+            if row and row.get("trigger_at") == alarm["trigger_at"]:
+                mark_alarm_triggered(alarm["id"])
+            return False
+        if alarm["trigger_at"] > now_iso():
+            return False
+        presence = get_home_mode(owner)
+        if (alarm["trigger_at"][:10] != now_local().date().isoformat()
+                or datetime.fromisoformat(alarm["trigger_at"]) < now_local() - timedelta(minutes=5)
+                or (presence["mode"] == "home" and str(presence.get("updated_at") or "") > alarm["trigger_at"])):
+            mark_alarm_triggered(alarm["id"])
+            return False
+        spoken = False
+        with playback_condition(valid):
+            if _should_deliver_alarm_audio(alarm):
+                spoken = _deliver_alarm_audio(client, _build_alarm_message(alarm)) and home_audio_allowed(owner)
+        if not spoken and not _send_alarm_push(alarm):
+            return False
+        with atomic():
+            if not valid():
+                return False
+            mark_alarm_triggered(alarm["id"])
+            if spoken and goal:
+                wake.start(goal, alarm, dated=True)
+        return True
 
 
 def run_loop(poll_interval: int = 10):
@@ -318,8 +473,7 @@ def run_loop(poll_interval: int = 10):
     bridge_enabled = bool(ARIA_TTS_BRIDGE_URL)
 
     if TTS_ENABLED and not bridge_enabled and not USE_LOCAL_TTS and client is None:
-        logger.error("No local/bridge TTS is available and paid OpenAI TTS is disabled or unconfigured.")
-        return
+        logger.warning("Home TTS is unavailable; keeping the alarm worker running for mobile delivery.")
 
     init_db()
 
@@ -341,27 +495,37 @@ def run_loop(poll_interval: int = 10):
                 if alarm.get("alarm_type")=="goal_nudge":
                     deliver_goal_checkin(alarm,client)
                     continue
-                msg = _build_alarm_message(alarm)
+                if alarm.get("alarm_type") == "wake_up" and str(alarm.get("dedupe_key") or "").startswith("day-plan:wake:"):
+                    deliver_day_plan_wake(alarm, client)
+                    continue
                 atype = (alarm.get("alarm_type") or "").strip()
                 logger.info("Trigger alarm id=%s type=%r title=%r", alarm["id"], atype, alarm.get("title"))
-                if _should_deliver_alarm_audio(alarm):
-                    _deliver_alarm_audio(client, msg)
-                else:
-                    logger.info("Alarm id=%s is notification-only; skipping TTS audio.", alarm["id"])
-
-                if _HAS_FCM:
-                    try:
-                        if hasattr(_fcm, "alarm_event"):
-                            _fcm.alarm_event(alarm)
-                        elif atype == "wake_up":
-                            _fcm.wake_up_alarm(alarm_id=alarm["id"])
-                        else:
-                            _fcm.alarm(
-                                alarm_title=alarm.get("title") or "알람",
-                                alarm_id=alarm["id"],
-                            )
-                    except Exception as exc:
-                        logger.warning("FCM send failed: %s", exc)
+                try:
+                    trigger_time = datetime.fromisoformat(alarm["trigger_at"])
+                    if trigger_time.tzinfo is not None:
+                        trigger_time = trigger_time.astimezone(APP_TIMEZONE).replace(tzinfo=None)
+                except (ValueError, TypeError):
+                    logger.warning("Skipping alarm with invalid trigger time: %s", alarm["id"])
+                    mark_alarm_triggered(alarm["id"])
+                    continue
+                if (atype not in {"wake_up", "wake_up_follow"}
+                        and trigger_time < now_local() - timedelta(minutes=5)):
+                    mark_alarm_triggered(alarm["id"])
+                    continue
+                # A home switch must not replay reminders that became due outside.
+                from aria_core.db.home_mode import get_home_mode
+                presence = get_home_mode(str(alarm.get("user_id") or "default"))
+                if (alarm.get("delivery_mode") in {"auto", "alarm"}
+                        and presence["mode"] == "home"
+                        and str(presence.get("updated_at") or "") > alarm["trigger_at"]):
+                    mark_alarm_triggered(alarm["id"])
+                    continue
+                delivered = deliver_alarm(alarm, client)
+                if not delivered:
+                    # Keep transient failures retryable, but never dump stale alarms.
+                    if trigger_time < now_local() - timedelta(minutes=5):
+                        mark_alarm_triggered(alarm["id"])
+                    continue
 
                 if atype == "wake_up":
                     from aria_core.home_audio import home_audio_allowed

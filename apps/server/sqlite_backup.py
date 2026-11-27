@@ -79,6 +79,7 @@ def list_backups(limit: int = 20) -> list[dict[str, Any]]:
                 "path": str(path),
                 "size_bytes": stat.st_size,
                 "modified_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(stat.st_mtime)),
+                "age_seconds": max(0, time.time() - stat.st_mtime),
             }
         )
     return results

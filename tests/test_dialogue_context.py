@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from tests.test_support import temporary_sqlite_database
 from apps.server import assistant_service as service, local_actions as actions, local_language, schedule_commands as calendar
-from aria_core.db.calendar import add_event, add_task, delete_task, get_event, list_alarms, list_events, list_tasks, update_alarm, update_task
+from aria_core.db.calendar import add_event, add_task, delete_task, get_event, list_alarms, list_events, list_tasks, update_alarm, update_task, update_event
 
 
 class DialogueContextTests(unittest.TestCase):
@@ -54,6 +54,15 @@ class DialogueContextTests(unittest.TestCase):
             self.assertFalse(service.respond_to_user_text(text)["mutated"])
         self.assertEqual(len(list_events()), 1)
 
+    def test_hypothetical_cancellation_is_explained_without_claiming_it_happened(self):
+        self.event()
+        with patch.object(service, "_handle_general_chat", side_effect=AssertionError("supported hypothetical used a model")):
+            result = service.respond_to_user_text("도서관 약속 취소했으면 어떻게 되냐고 물어본 거야")
+        self.assertFalse(result["mutated"])
+        self.assertIn("취소하면", result["answer"])
+        self.assertIn("실제 기록을 바꾸지 않았", result["answer"])
+        self.assertEqual(len(list_events()), 1)
+
     def test_natural_confirmation_uses_validated_pending_proposal(self):
         self.event(); self.proposal("도서관 가는 건 없던 걸로 하자", "event_delete", "도서관")
         self.assertTrue(service.respond_to_user_text("그래 그렇게 해")["mutated"])
@@ -73,6 +82,28 @@ class DialogueContextTests(unittest.TestCase):
         self.assertEqual(list_events(), [])
         self.assertTrue(service.respond_to_user_text("응")["mutated"])
         self.assertEqual(list_events()[0]["start_at"], "2026-10-06T10:00:00")
+
+    def test_time_correction_after_saving_an_event_keeps_context_across_sessions(self):
+        result = service.respond_to_user_text("내일 오전 9시에 도서관 일정 등록해줘", session_id="first")
+        self.assertTrue(result["mutated"])
+        from apps.server import dialogue_state
+        dialogue_state.clear_memory()
+        preview = service.respond_to_user_text("아니 오전 10시로", session_id="second")
+        self.assertFalse(preview["mutated"])
+        self.assertEqual(list_events()[0]["start_at"], "2026-10-05T09:00:00")
+        self.assertIn("10:00", preview["answer"])
+        self.assertTrue(service.respond_to_user_text("네", session_id="third")["mutated"])
+        self.assertEqual(list_events()[0]["start_at"], "2026-10-05T10:00:00")
+
+    def test_time_correction_does_not_retarget_an_event_changed_on_another_device(self):
+        service.respond_to_user_text("내일 오전 9시에 도서관 일정 등록해줘")
+        row = list_events()[0]
+        update_event(row["id"], title="다른 기기에서 수정")
+        preview = service.respond_to_user_text("아니 오전 10시로")
+        self.assertFalse(preview["mutated"])
+        self.assertIn("변경", preview["answer"])
+        self.assertFalse(service.respond_to_user_text("응")["mutated"])
+        self.assertEqual(list_events()[0]["start_at"], "2026-10-05T09:00:00")
 
     def test_time_slot_is_not_filled_by_another_topic_with_date(self):
         add_task("default", "세탁")

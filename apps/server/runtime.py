@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import logging
 import threading
 import time
 from typing import Any
@@ -10,9 +11,13 @@ from aria_core.time_utils import now_iso
 _alarm_thread: threading.Thread | None = None
 _watchdog_thread: threading.Thread | None = None
 _proactive_thread: threading.Thread | None = None
+_backup_thread: threading.Thread | None = None
 _alarm_lock = threading.Lock()
 _watchdog_lock = threading.Lock()
 _proactive_lock = threading.Lock()
+_backup_lock = threading.Lock()
+_backup_stop = threading.Event()
+logger = logging.getLogger(__name__)
 
 _runtime_state: dict[str, Any] = {
     "alarm_restarts": 0,
@@ -28,6 +33,9 @@ _runtime_state: dict[str, Any] = {
     "goal_reminder_last_synced_count": 0,
     "proactive_runs": 0,
     "proactive_last_error": None,
+    "backup_last_attempt_at": None,
+    "backup_last_success_at": None,
+    "backup_last_error": None,
 }
 
 
@@ -40,6 +48,52 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 def _now_stamp() -> str:
     return now_iso()
+
+
+def _backup_enabled() -> bool:
+    from aria_core.db.connection import is_postgres
+
+    return not is_postgres() and _env_flag("ARIA_SERVER_RUN_SQLITE_BACKUP", default=True)
+
+
+def _backup_runner(interval_sec: int) -> None:
+    from .sqlite_backup import create_backup
+
+    while not _backup_stop.is_set():
+        _runtime_state["backup_last_attempt_at"] = _now_stamp()
+        try:
+            result = create_backup()
+            if not result.get("ok"):
+                raise RuntimeError(str(result.get("reason") or "backup failed"))
+            _runtime_state["backup_last_success_at"] = _now_stamp()
+            _runtime_state["backup_last_error"] = None
+        except Exception as exc:
+            _runtime_state["backup_last_error"] = repr(exc)
+            logger.exception("Scheduled SQLite backup failed")
+        _backup_stop.wait(interval_sec)
+
+
+def _ensure_backup_thread() -> None:
+    global _backup_thread
+    if _backup_stop.is_set():
+        return
+    if _backup_thread and _backup_thread.is_alive():
+        return
+    _backup_thread = threading.Thread(
+        target=_backup_runner,
+        kwargs={"interval_sec": max(60, int(os.getenv("SQLITE_BACKUP_INTERVAL_SEC", "1800")))},
+        daemon=True,
+        name="aria-sqlite-backup",
+    )
+    _backup_thread.start()
+
+
+def stop_backup_worker() -> None:
+    """Wake the backup worker on app shutdown; watchdog must not restart it."""
+    _backup_stop.set()
+    with _backup_lock:
+        if _backup_thread:
+            _backup_thread.join(timeout=5)
 
 
 def _alarm_worker_runner(poll_interval: int) -> None:
@@ -128,6 +182,10 @@ def _watchdog_loop() -> None:
                 if not (_proactive_thread and _proactive_thread.is_alive()):
                     _ensure_proactive_scheduler()
 
+        if _backup_enabled():
+            with _backup_lock:
+                _ensure_backup_thread()
+
         interval_sec = int(os.getenv("ARIA_SERVER_WATCHDOG_INTERVAL_SEC", "20"))
         time.sleep(max(5, interval_sec))
 
@@ -147,6 +205,11 @@ def _ensure_watchdog() -> None:
 
 def start_runtime_services() -> dict[str, Any]:
     start_alarm_worker_if_enabled()
+
+    _backup_stop.clear()
+    if _backup_enabled():
+        with _backup_lock:
+            _ensure_backup_thread()
 
     try:
         import threading as _t
@@ -207,6 +270,12 @@ def runtime_snapshot() -> dict[str, Any]:
         "watchdog_alive": bool(_watchdog_thread and _watchdog_thread.is_alive()),
         "watchdog_interval_sec": watchdog_interval,
         "watchdog_last_check_at": _runtime_state.get("watchdog_last_check_at"),
+        "backup_enabled": _backup_enabled(),
+        "backup_started": bool(_backup_thread),
+        "backup_alive": bool(_backup_thread and _backup_thread.is_alive()),
+        "backup_last_attempt_at": _runtime_state.get("backup_last_attempt_at"),
+        "backup_last_success_at": _runtime_state.get("backup_last_success_at"),
+        "backup_last_error": _runtime_state.get("backup_last_error"),
         "tts_bridge_configured": bool(os.getenv("ARIA_TTS_BRIDGE_URL", "").strip()),
         "tts_bridge_url": os.getenv("ARIA_TTS_BRIDGE_URL", "").strip() or None,
     }

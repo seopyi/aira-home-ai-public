@@ -47,8 +47,10 @@ def request(path: str, payload: dict | None = None, timeout: float = 20) -> dict
         return json.load(response)
 
 
-def generate(messages: list[dict], schema: dict | None = None, *, max_tokens: int = 320) -> dict:
-    model = model_name()
+def generate(messages: list[dict], schema: dict | None = None, *, max_tokens: int = 320,
+             presence_penalty: float | None = None, model_override: str | None = None,
+             timeout: float = 20) -> dict:
+    model = require_local_model(model_override) if model_override is not None else model_name()
     if not model:
         raise RuntimeError("로컬 모델이 설정되지 않았어요.")
     # Check actual installed model metadata on every call. Renamed cloud aliases
@@ -62,9 +64,11 @@ def generate(messages: list[dict], schema: dict | None = None, *, max_tokens: in
         payload = {"model": model, "messages": messages, "stream": False, "think": False,
                    "keep_alive": keep_alive(), "options": {"temperature": 0, "num_ctx": 4096,
                    "num_predict": max_tokens}}
+        if presence_penalty is not None:
+            payload["options"]["presence_penalty"] = presence_penalty
         if schema:
             payload["format"] = schema
-        return request("/api/chat", payload)
+        return request("/api/chat", payload, timeout=timeout)
     finally:
         _generation_lock.release()
 

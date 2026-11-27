@@ -74,6 +74,8 @@ def main() -> int:
     env.setdefault("ARIA_SERVER_TIMEOUT_SEC", "30")
     env.setdefault("USE_LOCAL_STT", "true")
     env.setdefault("USE_LOCAL_TTS", "true")
+    if sys.platform == "darwin":
+        env.setdefault("FULL_DUPLEX", "true")
     env.setdefault("ARIA_ALLOW_PAID_AI", "false")
     env.setdefault("ARIA_SERVER_RUN_ALARM_WORKER", "true")
     env.setdefault("ARIA_SERVER_ENABLE_WATCHDOG", "true")

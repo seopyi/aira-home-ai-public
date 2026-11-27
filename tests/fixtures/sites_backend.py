@@ -27,10 +27,10 @@ def read_fixture(_endpoint):
             {"name": "개발 소식", "state": "정상", "lastChecked": "오늘 09:00", "itemCount": 12},
             {"name": "행사 수집", "state": "설정 필요", "lastChecked": "오늘 08:30", "itemCount": 0},
         ],
-        "events": [{"name": "앱 연동 확인 세미나", "source": "테스트 행사 안내", "category": "세미나",
+        "events": [{"name": "앱 연동 확인 세미나", "source": "테스트 행사 안내", "category": "개발 세미나",
                     "dateLabel": (now_local().date() + timedelta(days=2)).strftime("%Y.%m.%d"),
                     "place": "온라인", "price": "무료", "officialUrl": "https://example.org/event"}],
-        "signals": [{"title": "사이트 연동 테스트 소식", "summary": "사이트에서 모은 정보를 아리아 앱에서도 확인할 수 있어요.",
+        "signals": [{"title": "사이트 연동 테스트 소식", "summary": "사이트에서 모은 개발 소식을 아리아 앱에서도 확인할 수 있어요.",
                      "updatedAt": "오늘 09:00"}],
     }
 

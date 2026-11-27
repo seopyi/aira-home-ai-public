@@ -38,11 +38,10 @@ _INITIAL_PROMPT = (
     "출발, 집, 오늘, 내일, 모레, 오전, 오후, 마이 웹사이트, My website, "
     "세미나, 메모, 목표, 몸무게, 물, 기록."
 )
+# Keep ordinary replies such as "감사합니다"; confidence/voice checks handle silence.
 _COMMON_FALSE_TRANSCRIPTS = {
     "시청해주셔서 감사합니다",
     "시청해 주셔서 감사합니다",
-    "감사합니다",
-    "고맙습니다",
 }
 
 
@@ -230,7 +229,7 @@ def _use_mlx() -> bool:
     return _mlx_ready
 
 
-def _transcribe_mlx(audio_data: np.ndarray, language: str) -> str | None:
+def _transcribe_mlx(audio_data: np.ndarray, language: str, *, initial_prompt: str = "아리아.") -> str | None:
     """mlx-whisper 전사. 실패 시 None (faster-whisper 폴백 신호)."""
     try:
         import mlx_whisper
@@ -243,7 +242,7 @@ def _transcribe_mlx(audio_data: np.ndarray, language: str) -> str | None:
                 audio_data,
                 path_or_hf_repo=_MLX_STT_MODEL,
                 language=language,
-                initial_prompt="아리아.",
+                initial_prompt=initial_prompt,
                 condition_on_previous_text=False,
                 temperature=0.0,
             )

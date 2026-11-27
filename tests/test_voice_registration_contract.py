@@ -30,7 +30,7 @@ class VoiceRegistrationTests(unittest.TestCase):
         service._session_last_entity.clear()
         self.env = patch.dict(os.environ, {
             "OPENAI_API_KEY": "", "ARIA_ALLOW_PAID_AI": "false",
-            "LOCAL_LLM_CHAT_MODEL": "", "KAKAO_REST_API_KEY": "",
+            "LOCAL_LLM_CHAT_MODEL": "", "LOCAL_LLM_CONVERSATION_MODEL": "", "KAKAO_REST_API_KEY": "",
         })
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -251,8 +251,11 @@ class VoiceRegistrationTests(unittest.TestCase):
     def test_web_and_manifest_are_served_by_same_server(self):
         page = self.client.get("/web")
         self.assertEqual(page.status_code, 200)
-        self.assertIn("/server/assistant/respond", page.text)
-        self.assertIn("textContent", page.text)
+        self.assertIn('src="/web-assets/app.js"', page.text)
+        script = self.client.get("/web-assets/app.js")
+        self.assertEqual(script.status_code, 200)
+        self.assertIn("/server/assistant/respond", script.text)
+        self.assertIn("textContent", script.text)
         self.assertEqual(self.client.get("/web-assets/manifest.json").json()["start_url"], "/web")
 
 

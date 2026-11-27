@@ -30,6 +30,7 @@ class WakeDetectionTests(unittest.TestCase):
             segments, _ = model.transcribe(np.zeros(3200), language="ko", beam_size=3)
         self.assertEqual(segments[0].text, "아리아")
         mlx.assert_called_once()
+        self.assertEqual(mlx.call_args.kwargs["initial_prompt"], "")
         cpu.assert_not_called()
 
     def test_mlx_error_recovers_with_local_cpu_model(self):

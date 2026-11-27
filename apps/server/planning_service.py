@@ -250,9 +250,9 @@ def _build_departure_plan(snapshot: dict[str, Any], *, user_id: str, score) -> d
         weather_summary = str(weather.get("summary") or "")
         if any(token in weather_summary for token in ("비", "눈", "소나기")):
             prep_minutes += 8
-    if score.total < 55:
+    if (score.total is not None and score.total < 55):
         prep_minutes += 10
-    elif score.total < 70:
+    elif (score.total is not None and score.total < 70):
         prep_minutes += 5
 
     departure_iso, departure_label = calculate_departure_time(
@@ -408,12 +408,12 @@ def _build_load_guidance(snapshot: dict[str, Any], score) -> dict[str, Any]:
     conflict_count = int(snapshot.get("conflict_count") or 0)
     overdue_count = int(snapshot.get("overdue_task_count") or 0)
 
-    if score.total < 45 and (focus_hours >= 5 or conflict_count > 0):
+    if (score.total is not None and score.total < 45) and (focus_hours >= 5 or conflict_count > 0):
         return {
             "level": "high",
             "message": "오늘 컨디션이 많이 떨어져 있어서 중요한 일정 외에는 미루거나 강도를 낮추는 편이 좋아 보여요.",
         }
-    if score.total < 60 and focus_hours >= 6:
+    if (score.total is not None and score.total < 60) and focus_hours >= 6:
         return {
             "level": "medium",
             "message": "집중 작업 시간이 긴 편이라서, 오후에는 회복용 빈 시간을 하나 꼭 남겨 두는 게 좋아 보여요.",
@@ -452,10 +452,10 @@ def _build_sleep_plan(*, user_id: str, score) -> dict[str, Any] | None:
     route_times = get_route_times(origin=get_current_home_address(), destination=location)
     transport = _choose_transport(route_times)
     commute_minutes = int(route_times.get(transport) or 20)
-    prep_minutes = 20 if score.total < 55 else 15
+    prep_minutes = 20 if (score.total is not None and score.total < 55) else 15
     wake_dt = start_dt - timedelta(minutes=commute_minutes + prep_minutes)
 
-    sleep_hours = 8.0 if score.total < 55 else 7.5 if score.total < 75 else 7.0
+    sleep_hours = 8.0 if (score.total is not None and score.total < 55) else 7.5 if (score.total is not None and score.total < 75) else 7.0
     bedtime_dt = wake_dt - timedelta(hours=sleep_hours)
 
     tomorrow_start = start_dt.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -545,7 +545,7 @@ def build_today_intelligence(user_id: str = "default") -> dict[str, Any]:
                     "message": f"다음 일정은 {departure_plan['departure_label']}부터 준비를 시작하는 흐름이 좋아 보여요.",
                 }
             )
-    if score.total < 55 and (float(getattr(score, "focus_hours", 0.0) or 0.0) >= 5 or int(snapshot.get("event_count") or 0) >= 4):
+    if (score.total is not None and score.total < 55) and (float(getattr(score, "focus_hours", 0.0) or 0.0) >= 5 or int(snapshot.get("event_count") or 0) >= 4):
         signals.append(
             {
                 "kind": "low_condition_high_load",
@@ -569,7 +569,7 @@ def build_today_intelligence(user_id: str = "default") -> dict[str, Any]:
             "score": score.total,
             "label": score.label,
             "advice": score.advice,
-            "sleep_hours": float(getattr(score, "sleep_hours", 0.0) or 0.0),
+            "sleep_hours": score.sleep_hours if score.total is not None else None,
             "focus_hours": float(getattr(score, "focus_hours", 0.0) or 0.0),
             "water_cups": int(getattr(score, "water_cups", 0) or 0),
         },
@@ -704,7 +704,7 @@ def ensure_proactive_alarms(user_id: str = "default") -> dict[str, Any]:
                     trigger_at=reminder_dt.isoformat(timespec="seconds"),
                     title=f"출발 준비: {departure_plan['event_title']}",
                     alarm_type="departure_reminder",
-                    delivery_mode="notification",
+                    delivery_mode="auto",
                     priority=3,
                     reason=f"{departure_plan['event_title']} 출발 10분 전 준비 알림",
                     source_text="proactive_departure_plan",
@@ -741,7 +741,7 @@ def ensure_proactive_alarms(user_id: str = "default") -> dict[str, Any]:
                 trigger_at=bedtime_dt.isoformat(timespec="seconds"),
                 title="취침 브리핑",
                 alarm_type="sleep_briefing",
-                delivery_mode="notification",
+                delivery_mode="auto",
                 priority=2,
                 reason="내일 일정과 수면 계획을 위한 취침 전 브리핑",
                 source_text="proactive_sleep_plan",

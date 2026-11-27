@@ -30,7 +30,7 @@ class ExternalAccessSecurityTests(unittest.TestCase):
 
     def test_empty_forwarding_headers_cannot_claim_local_privileges(self):
         local = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45678))
-        for name in ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "CF-Connecting-IP", "CF-Access-Jwt-Assertion"):
+        for name in ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP", "CF-Connecting-IP", "CF-Access-Jwt-Assertion"):
             with self.subTest(header=name):
                 self.assertEqual(local.get("/openapi.json", headers={name: ""}).status_code, 403)
                 self.assertEqual(local.get("/api/finance/summary", headers={name: ""}).status_code, 403)

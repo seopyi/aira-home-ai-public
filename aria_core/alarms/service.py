@@ -168,7 +168,7 @@ def sync_schedule_reminders_for_event(
             trigger_at=trigger_dt.isoformat(timespec="seconds"),
             title=f"{title} {minutes}분 전",
             alarm_type="schedule_reminder",
-            delivery_mode=existing["delivery_mode"] if explicit_delivery else "notification",
+            delivery_mode=existing["delivery_mode"] if explicit_delivery else "auto",
             priority=max(1, int(event.get("priority") or 1)),
             reason=f"{title} 일정 {minutes}분 전 알림",
             source_text=existing.get("source_text") if explicit_delivery else "schedule_reminder_sync",

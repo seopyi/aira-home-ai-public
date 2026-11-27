@@ -19,13 +19,15 @@ _depth = threading.local()
 
 
 def bindings():
-    from . import assistant_service as service, local_actions, schedule_commands, command_plan
+    from . import assistant_service as service, local_actions, schedule_commands, command_plan, sleep_conversation, life_conversation
     rows = []
     for name in ("_session_saveable", "_pending_place_resolution", "_pending_schedule_decision", "_session_last_entity", "_session_pending"):
         rows.append(("service."+name, getattr(service,name), True))
     for prefix, module, names in (("local",local_actions,("_pending","_recent_tasks","_recent_alarms","_task_undo")),
                                   ("calendar",schedule_commands,("_pending","_recent","_undo")),
-                                  ("plan",command_plan,("_pending","_recent","_undo"))):
+                                  ("plan",command_plan,("_pending","_recent","_undo")),
+                                  ("sleep",sleep_conversation,("_pending",)),
+                                  ("life",life_conversation,("_pending", "_recent"))):
         rows.extend((prefix+"."+name,getattr(module,name),False) for name in names)
     for prefix, module_name, names in (("alarm","apps.server.alarm_commands",("_pending","_recent","_undo")),
                                       ):
@@ -107,7 +109,7 @@ def restore(user_id: str, state: dict, *, replace: bool=False) -> None:
             store[user_id]=item["value"]
 
 
-def dismiss_pending(user_id: str) -> None:
+def dismiss_pending(user_id: str, *, keep: str | None = None) -> None:
     """Discard this owner's unconfirmed instructions while preserving saved records and undo."""
     from . import assistant_service as service
     legacy_pending = {
@@ -115,6 +117,8 @@ def dismiss_pending(user_id: str) -> None:
         "service._pending_schedule_decision", "service._session_last_entity", "service._session_pending",
     }
     for name, store, legacy in bindings():
+        if name == keep:
+            continue
         if name not in legacy_pending and not name.endswith("._pending"):
             continue
         if legacy:

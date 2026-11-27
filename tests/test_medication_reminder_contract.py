@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta
 import unittest
 from unittest.mock import patch
@@ -20,6 +21,7 @@ class MedicationReminderContractTests(unittest.TestCase):
         phrase = "방금 피부약 먹었어 기록해주고 6시간뒤에알려줘"
         with (
             temporary_sqlite_database(),
+            patch.dict(os.environ, {"ARIA_PRIMARY_USER_ID": "medicine-user"}),
             patch.object(assistant_service, "now_local", return_value=now),
             patch.object(assistant_service, "_handle_general_chat", side_effect=AssertionError("must stay local")),
         ):
@@ -62,7 +64,7 @@ class MedicationReminderContractTests(unittest.TestCase):
             "방금 비타민 먹었어 기록해주고 그리고 2시간 뒤에 알려줘",
         ]
         for phrase in phrases:
-            with self.subTest(phrase=phrase), temporary_sqlite_database(), patch.object(
+            with self.subTest(phrase=phrase), temporary_sqlite_database(), patch.dict(os.environ, {"ARIA_PRIMARY_USER_ID": "variant-user"}), patch.object(
                 assistant_service, "_handle_general_chat", side_effect=AssertionError("must stay local"),
             ):
                 result = assistant_service.respond_to_user_text(phrase, user_id="variant-user")
@@ -87,6 +89,7 @@ class MedicationReminderContractTests(unittest.TestCase):
         now = datetime(2026, 10, 1, 21)
         with (
             temporary_sqlite_database(),
+            patch.dict(os.environ, {"ARIA_PRIMARY_USER_ID": "worker-user"}),
             patch.object(assistant_service, "now_local", return_value=now),
             patch.object(assistant_service, "ensure_proactive_alarms", return_value={}),
         ):
@@ -95,6 +98,7 @@ class MedicationReminderContractTests(unittest.TestCase):
             )
             with (
                 patch.object(worker, "now_iso", return_value=(now + timedelta(hours=6)).isoformat()),
+                patch.object(worker, "now_local", return_value=now + timedelta(hours=6)),
                 patch.object(worker, "USE_LOCAL_TTS", True),
                 patch.object(worker, "ARIA_ALLOW_PAID_AI", False),
                 patch.object(worker, "_HAS_FCM", False),
@@ -132,7 +136,7 @@ class MedicationReminderContractTests(unittest.TestCase):
             self.assertEqual(list_alarms("failed-alarm-user"), [])
 
     def test_existing_relative_alarm_keeps_title_and_notification_default(self):
-        with temporary_sqlite_database():
+        with temporary_sqlite_database(), patch.dict(os.environ, {"ARIA_PRIMARY_USER_ID": "alarm-user"}):
             assistant_service.respond_to_user_text("6시간 뒤에 피부약 알람 맞춰줘", user_id="alarm-user")
             alarm = list_alarms("alarm-user")[0]
             self.assertEqual(alarm["title"], "피부약")

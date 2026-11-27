@@ -304,11 +304,17 @@ def _compose_forecast_summary(
     return sentence
 
 
-def get_weather_report(hours_ahead: int = 0, address: Optional[str] = None) -> Optional[dict[str, object]]:
+def get_weather_report(
+    hours_ahead: int = 0,
+    address: Optional[str] = None,
+    *,
+    location: Optional[HomeLocation] = None,
+) -> Optional[dict[str, object]]:
     reference_dt = now_local()
     safe_hours = max(0, int(hours_ahead))
     target_dt = reference_dt + dt.timedelta(hours=safe_hours)
-    location = _resolve_weather_location(address)
+    if location is None:
+        location = _resolve_weather_location(address)
     nx = location.nx or int(KMA_NX or 0)
     ny = location.ny or int(KMA_NY or 0)
     if not nx or not ny:
@@ -377,9 +383,14 @@ def get_weather_report(hours_ahead: int = 0, address: Optional[str] = None) -> O
     }
 
 
-def get_weather_brief(hours_ahead: int = 0, address: Optional[str] = None) -> Optional[str]:
+def get_weather_brief(
+    hours_ahead: int = 0,
+    address: Optional[str] = None,
+    *,
+    location: Optional[HomeLocation] = None,
+) -> Optional[str]:
     """기존 호출부 호환용 간단 문자열 응답."""
-    report = get_weather_report(hours_ahead=hours_ahead, address=address)
+    report = get_weather_report(hours_ahead=hours_ahead, address=address, location=location)
     if not report:
         return None
     return str(report.get("summary") or "").strip() or None

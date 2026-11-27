@@ -20,6 +20,28 @@ from wake_word_listener import WakeWordListener
 
 
 class VoiceQualityTests(unittest.TestCase):
+    def test_away_wake_confirmation_is_logged_as_skipped_without_playback(self):
+        with patch("aria_core.home_audio.home_audio_allowed", return_value=False), patch.object(voice_assistant, "pause_media_for_wake") as pause, patch.object(voice_assistant, "play_wake_ack") as ack, self.assertLogs("assistant", level="INFO") as logs:
+            self.assertFalse(voice_assistant._acknowledge_wake())
+        pause.assert_not_called()
+        ack.assert_not_called()
+        self.assertTrue(any("skipped: away mode" in line for line in logs.output))
+
+    def test_wake_confirmation_reports_failed_audio_instead_of_completion(self):
+        with patch("aria_core.home_audio.home_audio_allowed", return_value=True), patch.object(voice_assistant, "pause_media_for_wake"), patch.object(voice_assistant, "play_wake_ack", return_value=False), self.assertLogs("assistant", level="INFO") as logs:
+            self.assertFalse(voice_assistant._acknowledge_wake())
+        self.assertTrue(any("played=False" in line for line in logs.output))
+
+    def test_wake_pauses_media_before_chime(self):
+        played = []
+        with (
+            patch("aria_core.home_audio.home_audio_allowed", return_value=True),
+            patch.object(voice_assistant, "pause_media_for_wake", side_effect=lambda: played.append("pause")),
+            patch.object(voice_assistant, "play_wake_ack", side_effect=lambda *args, **kwargs: played.append("chime") or True),
+        ):
+            self.assertTrue(voice_assistant._acknowledge_wake())
+        self.assertEqual(played, ["pause", "chime"])
+
     def test_repeated_model_setting_keeps_the_loaded_model(self):
         model = object()
         with patch.object(local_stt, "_MODEL_SIZE", "small"), patch.object(local_stt, "_MODEL", model):
@@ -80,7 +102,7 @@ class VoiceQualityTests(unittest.TestCase):
         process.assert_called_once()
         self.assertLess(len(process.call_args.args[1]), 30)
 
-    def _capture(self, frames, max_duration=4):
+    def _capture(self, frames, max_duration=4, *, silence_duration=0.75, semantic_enabled=False):
         now = [0.0]
         callback = [None]
         position = [0]
@@ -106,9 +128,9 @@ class VoiceQualityTests(unittest.TestCase):
             # Simulate a VAD that mistakes every click for speech.
             stack.enter_context(patch("voice_assistant.webrtcvad.Vad", return_value=SimpleNamespace(is_speech=lambda *_: True)))
             stack.enter_context(patch("voice_assistant.choose_input_stream_config", return_value=SimpleNamespace(device=0, samplerate=16000, channels=1)))
-            stack.enter_context(patch("config.SEMANTIC_ENDPOINTING", False))
+            stack.enter_context(patch("config.SEMANTIC_ENDPOINTING", semantic_enabled))
             stack.enter_context(patch("voice_assistant.COMMAND_MIN_SPEECH_SEC", 0.45))
-            return voice_assistant.record_audio_vad(max_duration=max_duration, silence_duration=0.75), now[0]
+            return voice_assistant.record_audio_vad(max_duration=max_duration, silence_duration=silence_duration), now[0]
 
     def test_clicks_alone_do_not_start_recording_or_create_a_wav(self):
         click = np.zeros(320, dtype=np.float32)
@@ -135,6 +157,56 @@ class VoiceQualityTests(unittest.TestCase):
         self.assertLess(stopped_at, 3.3)
         self.assertLess(audio.size / rate, stopped_at - 0.7)
         self.assertAlmostEqual(float(audio.max()), 0.4, places=3)
+
+    def test_brief_sustained_reply_ends_after_silence_instead_of_recording_to_cap(self):
+        speech = (0.08 * np.sin(2 * np.pi * 180 * np.arange(320) / 16000)).astype(np.float32)
+        with patch("voice_assistant.sf.write"):
+            path, stopped_at = self._capture([speech] * 10, max_duration=18)
+        self.assertIsNotNone(path)
+        self.assertGreater(stopped_at, 1.3)
+        self.assertLess(stopped_at, 2.0)
+
+    def test_short_reply_still_preserves_a_natural_pause_before_more_speech(self):
+        speech = (0.08 * np.sin(2 * np.pi * 180 * np.arange(320) / 16000)).astype(np.float32)
+        silence = np.zeros(320, dtype=np.float32)
+        with patch("voice_assistant.sf.write") as write:
+            _, stopped_at = self._capture([speech] * 10 + [silence] * 45 + [speech] * 15)
+        self.assertGreater(stopped_at, 2.6)
+        self.assertLess(stopped_at, 3.0)
+        self.assertGreater(len(write.call_args.args[1]), 320 * 70)
+
+    def test_short_vad_tail_avoids_a_duplicate_cpu_endpoint_decode(self):
+        speech = (0.08 * np.sin(2 * np.pi * 180 * np.arange(320) / 16000)).astype(np.float32)
+        with (
+            patch("voice_assistant.sf.write"),
+            patch("local_stt.transcribe_array_quick") as probe,
+            patch("config.ENDPOINT_EARLY_SILENCE_SEC", 0.9),
+        ):
+            path, stopped_at = self._capture([speech] * 40, silence_duration=1.2, semantic_enabled=True)
+        self.assertIsNotNone(path)
+        self.assertLess(stopped_at, 3.0)
+        probe.assert_not_called()
+
+    def test_long_pause_setting_still_uses_semantic_endpoint_for_a_complete_sentence(self):
+        speech = (0.08 * np.sin(2 * np.pi * 180 * np.arange(320) / 16000)).astype(np.float32)
+
+        class InlineProbe:
+            def __init__(self, target, args, **_kwargs):
+                self.run = lambda: target(*args)
+            def start(self):
+                self.run()
+
+        with (
+            patch("voice_assistant.sf.write"),
+            patch("local_stt.transcribe_array_quick", return_value="오늘 일정 알려줘") as probe,
+            patch("threading.Thread", InlineProbe),
+            patch("config.ENDPOINT_EARLY_SILENCE_SEC", 0.9),
+        ):
+            path, stopped_at = self._capture([speech] * 40, silence_duration=2.2, semantic_enabled=True)
+        self.assertIsNotNone(path)
+        self.assertGreater(stopped_at, 1.6)
+        self.assertLess(stopped_at, 2.0)
+        probe.assert_called_once()
 
     def test_normal_stt_receives_a_single_cleanup_pass(self):
         audio = np.ones(16000, dtype=np.float32) * 0.04

@@ -18,7 +18,6 @@ import argparse
 from datetime import datetime, timedelta
 from typing import Optional
 
-from aria_core.db.connection import get_sqlite_db_path
 
 
 def get_weekly_report_text(user_id: str = "default", weeks_ago: int = 0) -> str:
@@ -77,7 +76,7 @@ def get_weekly_report_text(user_id: str = "default", weeks_ago: int = 0) -> str:
     # ── 일정 완료율 ──────────────────────────────────────────────────────────
     try:
         from aria_core.db.calendar import list_events
-        events = list_events(user_id=user_id, start_date=start, end_date=end)
+        events = list_events(user_id=user_id, start_date=start, end_date=end, include_completed=True)
         total_ev = len(events)
         done_ev = sum(1 for e in events if e.get("is_completed"))
         if total_ev > 0:
@@ -90,19 +89,12 @@ def get_weekly_report_text(user_id: str = "default", weeks_ago: int = 0) -> str:
 
     # ── 물 섭취 ──────────────────────────────────────────────────────────────
     try:
-        import sqlite3
-        from pathlib import Path
-        db_path = get_sqlite_db_path()
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(db_path) as con:
-            row = con.execute(
-                """SELECT COUNT(*) FROM water_logs
-                   WHERE user_id=? AND recorded_at >= ? AND recorded_at <= ?""",
-                (user_id, start, end),
-            ).fetchone()
-        total_cups = row[0] if row else 0
-        avg_cups = total_cups / 7.0
-        sections.append(f"💧 물: 주간 {total_cups}잔 (하루 평균 {avg_cups:.1f}잔)")
+        from aria_core.db.calendar import get_water_summary
+        water = get_water_summary(user_id, start, (sunday + timedelta(seconds=1)).isoformat(timespec="seconds"))
+        line = f"💧 물: 총 {water['total_ml']}mL (하루 평균 {water['total_ml'] / 7:.0f}mL)"
+        if water['legacy_cups']:
+            line += f" · 용량 없는 이전 기록 {water['legacy_cups']}잔 별도"
+        sections.append(line)
     except Exception:
         sections.append("💧 물: 조회 실패")
 
@@ -110,7 +102,8 @@ def get_weekly_report_text(user_id: str = "default", weeks_ago: int = 0) -> str:
     try:
         from aria_core.insights.condition import get_today_score
         score = get_today_score(user_id)
-        sections.append(f"⚡ 현재 컨디션: {score.total}점 ({score.label}) {score.emoji}")
+        if score.total is not None:
+            sections.append(f"⚡ 현재 컨디션: {score.total}점 · 수면 기록 기반 추정")
     except Exception:
         pass
 

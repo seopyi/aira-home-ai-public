@@ -382,6 +382,7 @@ def handle(text, user_id, history=None, session_id=None):
             parts[i]=f"{dt.month}월 {dt.day}일 {dt.hour}시 {dt.minute}분 {rest}"
         elif kind=="select":
             choices=item["choices"];match=re.fullmatch(r"(첫|두|세|네|다섯|마지막|\d+)\s*(?:번째|번)?\s*(?:거|꺼|것)?[.!?]*",text.strip());named=[r for r in choices if _compact(r["title"])==_compact(text).strip(".!?")]
+            if actions._YES.fullmatch(text):match=None
             if match:
                 token=match[1];i={"첫":0,"두":1,"세":2,"네":3,"다섯":4,"마지막":len(choices)-1}.get(token,int(token)-1 if token.isdigit() else -1);named=choices[i:i+1] if i>=0 else []
             if len(named)==1:

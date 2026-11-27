@@ -19,10 +19,10 @@ def snapshot():
         ],
         "events": [
             {"name": "지난 행사", "dateLabel": "2026.10.17"},
-            {"name": "다음 행사", "dateLabel": "2026.10.20", "officialUrl": "https://example.org/event"},
+            {"name": "AI 개발 행사", "dateLabel": "2026.10.20", "officialUrl": "https://example.org/event"},
             {"name": "날짜 미확인 행사"},
         ],
-        "signals": [{"title": "수집 소식", "summary": "확인한 내용", "updatedAt": "10.18", "internal": "do-not-forward"}],
+        "signals": [{"title": "AI 개발 소식", "summary": "확인한 내용", "updatedAt": "10.18", "internal": "do-not-forward"}],
         "accounts": [{"secret": "do-not-forward"}], "internalUrl": "http://private-host/",
     }
 
@@ -46,12 +46,29 @@ class ConnectedSitesTests(unittest.TestCase):
         self.assertEqual(site["counts"], {"sources_total": 2, "sources_healthy": 1, "events_total": 3,
                                            "upcoming_events": 1, "signals_total": 1})
         self.assertEqual(site["sources"][0]["name"], "설정할 출처")
-        self.assertEqual(site["events"][0]["name"], "다음 행사")
+        self.assertEqual(site["events"][0]["name"], "AI 개발 행사")
         self.assertEqual(site["events"][0]["official_url"], "https://example.org/event")
         self.assertEqual(site["checked_at"], "2026-10-18T09:00:00+09:00")
         self.assertEqual(site["source_updated_at"], "2026-10-18T00:00:00+00:00")
         self.assertNotIn("do-not-forward", response.text)
         self.assertNotIn("private-host", response.text)
+
+    def test_personal_feed_excludes_weddings_and_unrelated_items_before_limit(self):
+        data = snapshot()
+        data["events"] = [
+            {"name": name, "dateLabel": "2026.10.20", "source": "AI 금융 소식"}
+            for name in ["웨딩박람회", "AI 웨딩 박람회", "가구 전시회"] * 20
+            + ["AI 개발 컨퍼런스", "청년 주거 지원 설명회", "금융 세미나"]
+        ]
+        data["signals"] = [{"title": title} for title in ["웨딩 할인", "가구 할인", "AI 기술 소식"]]
+        with patch.object(my_website, "_read", return_value=data):
+            site = self.client.get("/api/sites").json()["sites"][0]
+        self.assertEqual([e["name"] for e in site["events"]],
+                         ["AI 개발 컨퍼런스", "청년 주거 지원 설명회", "금융 세미나"])
+        self.assertEqual(site["counts"]["upcoming_events"], 3)
+        self.assertEqual([s["title"] for s in site["signals"]], ["AI 기술 소식"])
+        self.assertEqual(site["counts"]["signals_total"], 1)
+        self.assertNotIn("출처", site["message"])
 
     def test_upstream_outage_never_looks_like_zero_results_or_live_cached_content(self):
         for dashboard, status in [(None, "unavailable"), ({**snapshot(), "mode": "offline"}, "offline"),
@@ -94,8 +111,8 @@ class ConnectedSitesTests(unittest.TestCase):
     def test_response_is_bounded_and_endpoint_never_runs_mutations(self):
         data = snapshot()
         data["sources"] = [{"name": "출처", "state": "정상"}] * 150
-        data["events"] = [{"name": "행사", "dateLabel": "2026.10.20"}] * 50
-        data["signals"] = [{"title": "소식"}] * 50
+        data["events"] = [{"name": "AI 개발 행사", "dateLabel": "2026.10.20"}] * 50
+        data["signals"] = [{"title": "AI 소식"}] * 50
         with patch.object(my_website, "_read", return_value=data):
             site = self.client.get("/api/sites").json()["sites"][0]
         self.assertEqual((len(site["sources"]), len(site["events"]), len(site["signals"])), (100, 20, 8))

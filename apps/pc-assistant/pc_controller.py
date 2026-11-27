@@ -183,26 +183,35 @@ def handle_pc_command(text: str) -> tuple[bool, str] | None:
     """
     import re
 
-    # 1. 앱 실행
-    result = try_open_app(text)
-    if result is not None:
-        return result
+    if re.search(r'''["'“”‘’「」『』]''', text):
+        return None
+    from wake_word_listener import extract_wake_phrase
+    alias, command = extract_wake_phrase(text)
+    if alias and command:
+        text = command
+    text = text.strip()
+    opening = re.fullmatch(
+        r"(.+?)\s*(?:을|를)?\s*(?:좀\s*)?"
+        r"(?:열어|켜|띄워|보여|실행해|접속해?)\s*(?:줘(?:요)?|주세요|줄래(?:요)?)?[.!?]*", text,
+    )
+    if opening:
+        target = re.sub(r"\s+", "", opening[1]).lower()
+        if target in {re.sub(r"\s+", "", name).lower() for name in _APP_MAP}:
+            return try_open_app(opening[1])
+        if target in {re.sub(r"\s+", "", name).lower() for name in _SITE_MAP}:
+            return try_open_website(opening[1])
 
-    # 2. 웹사이트 열기 — "(사이트명) 열어줘 / 켜줘 / 보여줘"
-    if re.search(r"(열어줘|열어|켜줘|보여줘|띄워줘|접속|들어가)", text):
-        result = try_open_website(text)
-        if result is not None:
-            return result
-
-    # 3. PC 제어
-    t = text.replace(" ", "")
-    if any(k.replace(" ", "") in t for k in ["절전", "잠자기", "절전모드"]):
+    # A mention inside a schedule, question, quotation or compound instruction
+    # must never put the always-on assistant to sleep or shut down its host.
+    t = re.sub(r"\s+", "", text.lower())
+    ending = r"(?:줘(?:요)?|주세요|줄래(?:요)?)?[.!?]*"
+    if re.fullmatch(r"(?:컴퓨터|피씨|pc)?(?:절전모드|절전|잠자기모드|잠자기)(?:로)?(?:전환해|바꿔|해|들어가)?" + ending, t):
         return sleep_pc()
-    if any(k.replace(" ", "") in t for k in ["화면잠금", "잠가줘", "잠궈줘"]):
+    if re.fullmatch(r"(?:컴퓨터|피씨|pc)?(?:화면)?(?:잠가|잠궈|잠금해?)" + ending, t):
         return lock_pc()
-    if any(k.replace(" ", "") in t for k in ["종료취소", "shutdown취소"]):
+    if re.fullmatch(r"(?:컴퓨터|피씨|pc)?(?:종료|shutdown)(?:예약)?취소(?:해)?" + ending, t):
         return cancel_shutdown()
-    if any(k.replace(" ", "") in t for k in ["컴퓨터꺼줘", "피씨꺼줘", "pc꺼줘", "종료해줘", "시스템종료"]):
+    if re.fullmatch(r"(?:컴퓨터|피씨|pc|시스템)(?:꺼|종료(?:해)?)" + ending, t):
         return shutdown_pc()
 
     return None

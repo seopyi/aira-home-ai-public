@@ -7,13 +7,18 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 
-from config import HOME_ADDRESS
-from db.calendar import list_events
-from db.sleep_log import get_last_night_sleep_hours
-from route_calculator import get_route_times, calculate_departure_time
-from weather_client import get_weather_brief
+from aria_core.db.calendar import list_events
+from aria_core.db.sleep_log import get_last_night_sleep_hours
+from aria_core.location import HomeLocation
+from aria_core.time_utils import now_local
+from aria_core.weather import get_weather_brief
+
+
+_WONMI_WEATHER_LOCATION = HomeLocation(
+    address="부천시 원미구", lat=37.49660, lon=126.78702, nx=57, ny=125,
+)
 
 
 def _format_korean_time(dt: datetime) -> str:
@@ -32,7 +37,7 @@ def build_morning_wakeup_script(user_id: str = "default") -> str:
     """
     아침 기상 멘트 한 문단 (감성 한 줄 + 날씨 + 첫 일정, 짧게).
     """
-    now = datetime.now()
+    now = now_local()
     time_txt = _format_korean_time(now)
     parts = [f"좋은 아침이에요. 지금 {time_txt}예요."]
 
@@ -45,46 +50,31 @@ def build_morning_wakeup_script(user_id: str = "default") -> str:
             parts.insert(1, "잠이 조금 부족하니까 오늘은 무리하지 마세요.")
 
     # 날씨
-    weather = get_weather_brief(hours_ahead=0)
+    weather = get_weather_brief(location=_WONMI_WEATHER_LOCATION)
     if weather:
-        parts.append(weather)
+        parts.append(f"부천시 원미구 날씨예요. {weather}")
     else:
-        parts.append("오늘 날씨는 확인해 보시고요.")
+        parts.append("부천시 원미구 날씨를 확인하지 못했어요.")
 
     # 오늘 첫 일정
     today = now.strftime("%Y-%m-%d")
     start = today + "T00:00:00"
     end = today + "T23:59:59"
     events = list_events(user_id=user_id, start_date=start, end_date=end)
-    first_event = None
-    for e in events:
+    for event in events:
         try:
-            s = datetime.fromisoformat(e["start_at"])
-            if s >= now:
-                first_event = e
-                break
-        except Exception:
+            start_at = datetime.fromisoformat(event["start_at"])
+            if start_at < now:
+                continue
+        except (KeyError, TypeError, ValueError):
             continue
-
-    if first_event:
-        title = first_event.get("title") or "일정"
-        event_time = _format_korean_time(datetime.fromisoformat(first_event["start_at"]))
-        location = first_event.get("location") or ""
-        route = get_route_times(origin=HOME_ADDRESS, destination=location, user_text="")
-        commute = route.get("driving", 30)
-        _, dep_korean = calculate_departure_time(
-            first_event["start_at"],
-            commute_minutes=commute,
-            prep_minutes=10,
-        )
-        if dep_korean:
-            parts.append(f"첫 일정 {event_time} {title}니까 {dep_korean}쯤 나가시면 돼요.")
-        else:
-            parts.append(f"첫 일정 {event_time} {title}예요.")
+        title = event.get("title") or "일정"
+        parts.append(f"오늘 첫 일정은 {_format_korean_time(start_at)} {title}입니다.")
+        break
     else:
-        parts.append("오늘 일정은 비어 있어서 여유 있게 보내시면 돼요.")
+        parts.append("오늘 남은 일정은 없어요.")
 
-    parts.append("1분만 스트레칭해 보세요. 좋은 하루 되세요.")
+    parts.append("좋은 하루 되세요.")
     return " ".join(parts)
 
 

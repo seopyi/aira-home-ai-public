@@ -58,7 +58,7 @@ from aria_core.db.calendar import (  # noqa: E402
     list_alarms, list_events, list_tasks, update_event,
 )
 from aria_core.db.lifelog import add_journal  # noqa: E402
-from aria_core.db.sleep_log import end_sleep, get_open_session, start_sleep  # noqa: E402
+from aria_core.db.sleep_log import get_open_session, record_wake, start_sleep  # noqa: E402
 from aria_core.db.goals import add_checkin, add_goal, list_goals, update_goal  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -201,6 +201,8 @@ def _alarm_priority(text: str, wake: bool = False) -> int:
 
 
 def _alarm_delivery_mode(text: str, wake: bool = False) -> str:
+    if re.search(r"조용히|소리\s*없이|무음으로|알림만|푸시로", text):
+        return "notification"
     if wake:
         return "alarm"
     if _NOTIFICATION_HINT_RE.search(text) and not _AUDIBLE_HINT_RE.search(text):
@@ -218,9 +220,11 @@ def _strip_alarm_command_text(text: str) -> str:
         r"\d{1,2}\s*시\s*\d{1,2}\s*분",
         r"\d{1,2}\s*시\s*반",
         r"\d{1,2}\s*시(?!\s*간)",
+        r"\d{1,2}:\d{2}",
         r"오늘|내일|모레|오전|오후|아침|저녁|밤|새벽",
-        r"알람\s*맞춰줘|알람\s*맞춰|알람|알림|알려\s*(?:줘|주세요|줄래)?|깨워줘|깨워|리마인드\s*해줘|리마인드",
-        r"해줘|해주세요|해줄래|맞춰줘|맞춰|설정해줘|설정",
+        r"알람\s*맞춰(?:줄래|줘|주세요)?|알람|알림|알려\s*(?:줘|주세요|줄래)?|깨워줘|깨워|리마인드\s*해줘|리마인드",
+        r"해줘|해주세요|해줄래|맞춰(?:줄래|줘|주세요)?|설정해줘|설정|부탁해(?:요)?",
+        r"조용히|소리\s*없이|무음으로|알림만|푸시로",
         r"라고|라고\s*좀|좀",
     ]:
         result = re.sub(pattern, " ", result)
@@ -637,7 +641,7 @@ def _build_dynamic_context(user_id: str, query_text: str | None = None) -> str:
         active_goals = [goal for goal in goals if goal.get("status") in {"active", "paused"}]
         goal_line = "사용자가 등록한 목표: " + (
             ", ".join(
-                f"{goal.get('title', '')} ({int(goal.get('progress_percent') or 0)}%)"
+                f"{goal.get('title', '')} (이번 달 실천 {goal.get('practice_summary', {}).get('month_days', 0)}일)"
                 for goal in active_goals[:5]
             )
             if active_goals else "없음"
@@ -1132,13 +1136,78 @@ def _handle_general_chat(
     session_id: str | None = None, *, allow_paid_override: bool = False,
     force_paid: bool = False,
 ) -> tuple[str | None, bool]:
-    """Interpret with the installed local model and use verified local actions."""
-    from .local_actions import handle
-    result = handle(text, user_id, session_id)
-    if result is None:
-        return None, False
-    _intent, answer, changed = result
-    return answer, changed
+    """Answer ordinary conversation without proposing or executing tools."""
+    from .local_conversation import respond
+    return respond(text, user_id, session_id, speech_style=_speech_style()), False
+
+
+def _conversation_answer(text: str, user_id: str, session_id: str | None) -> str | None:
+    try:
+        answer, _ = _handle_general_chat(text, user_id, None, session_id)
+        return answer
+    except Exception:
+        logger.warning("Local conversation unavailable", exc_info=True)
+        return None
+
+
+def _conversation_payload(text: str, user_id: str, session_id: str | None, *, fallback: str | None = None) -> dict:
+    answer = _conversation_answer(text, user_id, session_id)
+    intent = "local_conversation" if answer else "local_conversation_unavailable"
+    answer = answer or fallback or "지금은 답변을 만들지 못했어요. 잠시 후 다시 말씀해 주세요."
+    _save_turn_safe(text, answer, user_id)
+    return {"handled": True, "intent": intent, "answer": answer, "mutated": False,
+            "checked_at": now_iso(), "session_id": session_id}
+
+
+def _has_local_action_cue(text: str) -> bool:
+    """Keep free-form action requests in the existing grounded interpreter."""
+    return bool(re.search(
+        r"추가|등록|저장|삭제|취소|지워|없애|바꿔|변경|수정|옮겨|미뤄|당겨|"
+        r"완료\s*(?:해|처리)|체크\s*(?:해|해줘)|예약|설정|맞춰|맞추|깨워|"
+        r"넣어|담아|빼\s*(?:줘|주세요)|복구|복원|되돌|원상태|없던\s*(?:걸|거)|"
+        r"잊지|기억\s*해|기억해|챙겨|남겨|해제|중지|재개|켜\s*줘|꺼\s*줘|"
+        r"(?:가|사|해|보내|내|먹어)야\s*(?:해|돼|되|겠|할)",
+        text,
+    ))
+
+
+def _ordinary_conversation_candidate(text: str, parsed_intent: str) -> bool:
+    # The rule handlers and pending-slot resolution run first. Uncertain domain
+    # requests still get structured interpretation; plain chat avoids paying the
+    # latency of a command-parser call followed by another conversation call.
+    if _has_local_action_cue(text):
+        return False
+    if re.search(r"서운|속상|마음|스트레스|기분|고민|걱정|무섭|긴장|심심|지루|뿌듯", text):
+        return True
+    if re.search(r"일정|약속|스케줄|할\s*일|알람|알림|타이머|메모|기록|목표|습관|실천", text):
+        return False
+    if parsed_intent in {NlpIntent.UNKNOWN, NlpIntent.QUERY}:
+        return True
+    if re.search(r"얘기|이야기|생각|기분|마음|심심|서운|궁금|나을까|좋을까|괜찮|"
+                 r"(?:했|봤|먹었|됐|지냈)(?:어|는데)|어떻게|왜|뭐라고", text):
+        return True
+    # The legacy classifier also labels plain "내 이야기 좀 들어줄래" as
+    # event_add and "이 정도면 괜찮나" as memo_save. Those labels alone are
+    # insufficient evidence of an action. Preserve terse dated requests for
+    # structured clarification, without turning undated conversation into tools.
+    from .nlp.date_parser import has_date_expression, has_time_expression
+    return not (has_date_expression(text) or has_time_expression(text))
+
+
+def _quoted_command_explanation(text: str) -> str | None:
+    """Explain a supported command's meaning without asserting stored state."""
+    if not re.search(r"(?:라고|라는?).*(?:말하면|하면|되는|가능)|명령.*(?:인가|이야)", text):
+        return None
+    domain = "일정" if re.search(r"일정|약속|스케줄", text) else "할일" if re.search(r"할\s*일", text) else "알람" if re.search(r"알람|알림|깨워", text) else None
+    action = next((label for pattern, label in (
+        (r"삭제|지워|지우|취소|없애", "삭제"),
+        (r"바꿔|변경|수정|옮겨|미뤄", "변경"),
+        (r"추가|등록|넣어|깨워|맞춰", "등록"),
+        (r"완료|끝냈|체크", "완료"),
+    ) if re.search(pattern, text)), None)
+    if domain and action:
+        return f"네, 그런 표현은 {domain} {action} 요청으로 이해해요. 지금은 말하는 방법을 물으신 것으로 보고 실행하지 않았어요."
+    return None
 
 
 def _handle_backup_status(_: str, user_id: str) -> tuple[str, bool]:
@@ -1598,8 +1667,7 @@ def _handle_condition_check(text: str, user_id: str) -> tuple[str, bool]:
     intelligence = build_today_intelligence(user_id=user_id)
     condition = intelligence.get("condition") or {}
     load_guidance = intelligence.get("load_guidance") or {}
-    score = int(condition.get("score") or 0)
-    label = str(condition.get("label") or "보통")
+    score = condition.get("score")
     focus_hours = float(condition.get("focus_hours") or 0.0)
 
     sleep_hours_hint: float | None = None
@@ -1613,7 +1681,12 @@ def _handle_condition_check(text: str, user_id: str) -> tuple[str, bool]:
     parts: list[str] = []
     if sleep_hours_hint is not None:
         parts.append(f"어제 {sleep_hours_hint:.1f}시간 정도 주무신 걸로 이해했어요.")
-    parts.append(f"지금 컨디션 흐름은 {score}점 정도로 {label} 쪽에 가깝고, 오늘 집중 가능 시간은 약 {focus_hours:.1f}시간으로 보여요.")
+    if score is None:
+        parts.append("오늘 완료된 수면 기록이 없어 컨디션을 계산할 수 없어요.")
+    else:
+        parts.append(f"컨디션은 {score}점으로 수면 기록 기반 추정이에요. {condition.get('advice') or ''}".strip())
+    if focus_hours > 0:
+        parts.append(f"오늘 등록된 집중 작업 일정은 약 {focus_hours:.1f}시간이에요.")
     guidance = str(load_guidance.get("message") or "").strip()
     if guidance:
         parts.append(guidance)
@@ -1725,27 +1798,15 @@ def _handle_relative_alarm(text: str, user_id: str) -> tuple[str, bool]:
 
 
 def _handle_explicit_alarm_or_reminder(text: str, user_id: str) -> tuple[str, bool]:
-    base = now_local()
-    if "모레" in text:
-        base = base + timedelta(days=2)
-    elif "내일" in text:
-        base = base + timedelta(days=1)
-
-    hour, minute, is_pm = _parse_explicit_time(text)
-    if hour is None:
-        return "몇 시에 맞출지 말해 주세요. 예를 들면 내일 오전 7시에 알람 맞춰줘처럼요.", False
-
-    if is_pm and 1 <= hour <= 11:
-        hour += 12
-    elif not is_pm and hour == 12:
-        hour = 0
-
-    trigger_dt = base.replace(hour=hour % 24, minute=minute, second=0, microsecond=0)
+    from .nlp.date_parser import parse_datetime, has_time_expression, _CLOCK
+    if len(list(re.finditer(_CLOCK, text))) > 1:
+        return "알람 시각이 여러 개예요. 각각의 시각과 용도를 나눠서 알려주세요.", False
     now = now_local()
-    if not is_pm and 1 <= hour <= 11 and trigger_dt <= now and base.date() == now.date():
-        trigger_dt = base.replace(hour=hour + 12, minute=minute, second=0, microsecond=0)
+    trigger_dt = parse_datetime(text, now=now) if has_time_expression(text) else None
+    if trigger_dt is None:
+        return "몇 시에 맞출지 말해 주세요. 예를 들면 내일 오전 7시에 알람 맞춰줘처럼요.", False
     if trigger_dt <= now:
-        trigger_dt = trigger_dt + timedelta(days=1)
+        return "말씀한 시각은 이미 지난 시간이에요. 내일 알람인지 다른 시각인지 알려주세요.", False
 
     wake = _is_wake_alarm_text(text)
     meta = _alarm_metadata(text, wake=wake, default_title="알림")
@@ -1765,16 +1826,6 @@ def _handle_explicit_alarm_or_reminder(text: str, user_id: str) -> tuple[str, bo
     remember_alarm(user_id, alarm_id)
     mode_label = "깨우는 알람" if wake else ("소리 알람" if meta["delivery_mode"] == "alarm" else "알림")
     reply = f"{_format_alarm_datetime(trigger_dt)}에 '{meta['title']}' {mode_label}으로 맞췄어."
-
-    if wake:
-        try:
-            sleep_hours = 7.5
-            bedtime_dt = trigger_dt - timedelta(hours=sleep_hours)
-            if bedtime_dt > now_local():
-                bedtime_label = _format_korean_time(bedtime_dt)
-                reply += f" {int(sleep_hours)}시간 반 자려면 오늘 {bedtime_label}쯤 자는 게 좋아."
-        except Exception:
-            pass
 
     return reply, True
 
@@ -1834,73 +1885,8 @@ def _handle_wake_recommend(text: str, user_id: str) -> tuple[str, bool]:
     return msg, True
 
 
-def _parse_explicit_time(text: str) -> tuple[int | None, int, bool]:
-    is_pm = bool(re.search(r"(오후|저녁|밤)", text))
-    half_match = re.search(r"(\d{1,2})\s*시\s*반", text)
-    if half_match:
-        return int(half_match.group(1)), 30, is_pm
-
-    minute_match = re.search(r"(\d{1,2})\s*시\s*(\d{1,2})\s*분", text)
-    if minute_match:
-        return int(minute_match.group(1)), int(minute_match.group(2)), is_pm
-
-    hour_match = re.search(r"(\d{1,2})\s*시", text)
-    if hour_match:
-        return int(hour_match.group(1)), 0, is_pm
-    return None, 0, is_pm
-
-
 def _handle_wake_up_at_time(text: str, user_id: str) -> tuple[str, bool]:
-    base = now_local()
-    if "모레" in text:
-        base = base + timedelta(days=2)
-    elif "내일" in text:
-        base = base + timedelta(days=1)
-
-    hour, minute, is_pm = _parse_explicit_time(text)
-    if hour is None:
-        return "몇 시에 깨울지 말해 주세요. 예를 들면 오전 7시에 깨워줘, 내일 6시 반에 깨워줘처럼요.", False
-
-    if is_pm and 1 <= hour <= 11:
-        hour += 12
-    elif not is_pm and hour == 12:
-        hour = 0
-
-    wake_dt = base.replace(hour=hour % 24, minute=minute, second=0, microsecond=0)
-    now = now_local()
-    if not is_pm and 1 <= hour <= 11 and wake_dt <= now and base.date() == now.date():
-        wake_dt = base.replace(hour=hour + 12, minute=minute, second=0, microsecond=0)
-    if wake_dt <= now:
-        wake_dt = wake_dt + timedelta(days=1)
-
-    meta = _alarm_metadata(text, wake=True, default_title="기상")
-    create_or_update_alarm(
-        user_id=user_id,
-        trigger_at=wake_dt.isoformat(timespec="seconds"),
-        title=meta["title"],
-        alarm_type="wake_up",
-        delivery_mode="alarm",
-        priority=meta["priority"],
-        reason=meta["reason"],
-        source_text=meta["source_text"],
-        dedupe_key=f"wake_up:{user_id}:{wake_dt.isoformat(timespec='minutes')}:{meta['title']}",
-        payload={"route": "aria", "kind": "wake_up_at_time"},
-    )
-
-    wake_label = _format_alarm_datetime(wake_dt)
-    reply = f"{wake_label}에 '{meta['title']}' 알람 맞췄어."
-
-    # 취침 권장 시간 추가 (7.5시간 기준)
-    try:
-        sleep_hours = 7.5
-        bedtime_dt = wake_dt - timedelta(hours=sleep_hours)
-        if bedtime_dt > now_local():
-            bedtime_label = _format_korean_time(bedtime_dt)
-            reply += f" {int(sleep_hours)}시간 반 자려면 오늘 {bedtime_label}쯤 자는 게 좋아."
-    except Exception:
-        pass
-
-    return reply, True
+    return _handle_explicit_alarm_or_reminder(text, user_id)
 
 
 def _handle_day_plan(text: str, user_id: str) -> tuple[str, bool]:
@@ -2888,9 +2874,24 @@ def _handle_condition_manual(text: str, user_id: str) -> tuple[str, bool]:
     return answer, True
 
 
+_WAKE_REPORT_RE = re.compile(
+    r"^(?:(?:나(?:는)?|내가|저(?:는)?|제가)\s*)?"
+    r"(?:오늘\s*)?"
+    r"(?:(?:지금|방금|막)\s*)?"
+    r"(?:"
+    r"(?:일어(?:났|낫)|잠\s*(?:에서\s*)?깼|깨어났|기상\s*했)"
+    r"(?:어(?:요)?|어요|습니다|다|음)?"
+    r"|일어남|기상\s*함"
+    r"|기상\s*완(?:료)?(?:했(?:어(?:요)?|어요|습니다|다|음)?|함|입니다|요)?"
+    r")"
+    r"(?:\s*[,!.~]*\s*(?:기록|저장)(?:해\s*줘|해\s*주세요|해줘요))?"
+    r"[\s.!~ㅋㅎㅠㅜ]*$"
+)
+
+
 def _handle_sleep_manual(text: str, user_id: str) -> tuple[str, bool]:
     is_sleep = re.search(r"(방금\s*잠들었|자러\s*갈|잘게요?|취침(?:했|할|기록)|지금\s*잔다)", text)
-    is_wake = re.search(r"(방금\s*일어났|지금\s*일어났|기상했|잠\s*깼|깨어났)", text)
+    is_wake = _WAKE_REPORT_RE.fullmatch(text)
 
     if is_sleep:
         if get_open_session(user_id=user_id):
@@ -2898,15 +2899,21 @@ def _handle_sleep_manual(text: str, user_id: str) -> tuple[str, bool]:
         start_sleep(user_id=user_id, sleep_at=now_local().isoformat(timespec="seconds"), note="수동 기록")
         return "취침 기록을 시작했어요. 푹 쉬어요.", True
     if is_wake:
-        session = get_open_session(user_id=user_id)
-        if not session:
-            return "진행 중인 수면 기록이 없어요. 다음에는 잘 때 먼저 말해 주세요.", False
-        minutes = end_sleep(session["id"], wake_at=now_local().isoformat(timespec="seconds"))
+        now = now_local()
+        from aria_core.goals.wake import confirm, wake_goal
+        from .morning_tabs import open_after_wake
+        recorded, changed = confirm(user_id, at=now, note=text)
+        open_after_wake(user_id)
+        if not changed:
+            checked_at = (wake_goal(user_id) or {}).get("practice_summary", {}).get("today_checked_at")
+            return (f"오늘 기상은 {checked_at[11:16]}에 체크되어 있어요." if checked_at else "오늘 기상은 이미 체크되어 있어요."), False
+        minutes = recorded["duration_minutes"]
+        answer = f"{recorded['wake_at'][11:16]} 기상으로 타임라인에 기록했어요."
         if minutes is None:
-            return "기상 시각은 기록했지만 수면 시간을 계산하지 못했어요.", True
+            return answer, True
         hours, remainder = divmod(minutes, 60)
         duration = f"{hours}시간 {remainder}분" if hours else f"{remainder}분"
-        return f"기상 기록했어요. 이번 수면은 {duration}이에요.", True
+        return f"{answer} 이번 수면은 {duration}이에요.", True
     return "잠들 때나 일어났을 때 다시 말해 주세요.", False
 
 
@@ -3047,10 +3054,43 @@ def _handle_goal_query(text: str, user_id: str) -> tuple[str, bool]:
         return "현재 추적 중인 목표가 없어요.", False
     lines = []
     for goal in goals[:8]:
-        status = "잠시 멈춤" if goal.get("status") == "paused" else f"{int(goal.get('progress_percent') or 0)}%"
+        status = "잠시 쉬는 중" if goal.get("status") == "paused" else f"이번 달 {goal.get('practice_summary', {}).get('month_days', 0)}일 실천"
         reminder = " · 상기 켜짐" if goal.get("reminder_enabled") else ""
         lines.append(f"• {goal.get('title', '목표')} — {status}{reminder}")
     return f"현재 목표 {len(goals)}개예요.\n" + "\n".join(lines), False
+
+
+def _practice_report(text: str, user_id: str) -> tuple[str, bool] | None:
+    """Accept explicit present-day reports about a registered practice only."""
+    if "목표" in text:
+        return None  # Explicit goal completion keeps its existing lifecycle.
+    if text.rstrip().endswith("?") or re.search(r"어제|그제|지난|내일|다음|안\s*(?:했|갔|다녀)|못\s*|않|취소|삭제|지워", text):
+        return None
+    rest = bool(re.search(r"(?:오늘은?\s*)?(?:쉴래|쉬었어|쉬었어요|쉬려고|쉬기로\s*했어)[.!?\s]*$", text))
+    done = bool(re.search(r"(?:다녀\s*왔(?:어|어요)|갔다\s*왔(?:어|어요)|(?:공부|운동|실천)\s*했(?:어|어요)|오늘\s*했(?:어|어요)|(?:다\s*)?(?:먹었|챙겼|복용했)(?:어|어요)|완료(?:했어|했어요)?)(?:\s*기록해\s*(?:줘|주세요))?[.!\s]*$", text))
+    if not rest and not done:
+        return None
+    candidates = []
+    for goal in _goal_candidates(user_id):
+        title = str(goal.get("title") or "")
+        alias = re.sub(r"(?:\s*꾸준(?:하게|히))?\s*(?:챙기기|하기|가기)$", "", title).strip()
+        if goal.get("source_ref") == "daily-check:supplements":
+            alias = "영양제"
+        compact_text = re.sub(r"\s+", "", text)
+        compact_alias = re.sub(r"\s+", "", alias)
+        if title in text or (len(compact_alias) >= 2 and compact_alias in compact_text):
+            candidates.append(goal)
+    if not candidates:
+        return None
+    if len(candidates) != 1:
+        return _goal_choice_message(user_id), False
+    goal = candidates[0]
+    if goal.get("source_ref") == "daily-check:supplements" or goal.get("supplement_names"):
+        from aria_core.goals.service import reports_full_supplement_bundle
+        if not rest and not reports_full_supplement_bundle(goal, text):
+            return "일부 영양제를 챙겼다는 내용으로 이해했어요. 전체 영양제를 완료한 것으로 체크하지 않았어요.", False
+    updated = add_checkin(str(goal["id"]), user_id=user_id, note=text, event_type="rest" if rest else "practice")
+    return str(updated["practice_summary"]["encouragement"]), True
 
 
 def _handle_goal_complete(text: str, user_id: str) -> tuple[str, bool]:
@@ -3132,6 +3172,16 @@ def _match_rule(text: str, user_id: str, session_id: str | None = None) -> tuple
         return "nlp_event_add", _handle_nlp_event_add(parsed, user_id, session_id=session_id)
     if _MEDICATION_RECORD_REMINDER_RE.fullmatch(text):
         return "medication_record_reminder", _handle_medication_record_reminder(text, user_id)
+    if _WAKE_REPORT_RE.fullmatch(text):
+        return "sleep_manual", _handle_sleep_manual(text, user_id)
+    practice = _practice_report(text, user_id)
+    if practice:
+        return "goal_practice", practice
+    from .daily_plan_conversation import handle as handle_daily_plan
+    if daily_plan_result := handle_daily_plan(text, user_id):
+        return "daily_checklist", daily_plan_result
+    if re.search(r"(?:습관|실천).*(?:등록|추가|챙겨)", text):
+        return "goal_add", _handle_goal_add(re.sub(r"습관|실천", "목표", text), user_id)
     from .finance_service import handle_finance_text, is_finance_request, is_personal_briefing, personal_finance_briefing
     if is_personal_briefing(text):
         briefing, _ = _handle_today_briefing(text, user_id)
@@ -3175,17 +3225,17 @@ def _match_rule(text: str, user_id: str, session_id: str | None = None) -> tuple
         ("water_query", r"(오늘\s*)?물\s*(몇\s*잔|얼마나)\s*(마셨어|마셨|먹었|기록)", _handle_water_query, ()),
         ("water_record", r"물\s*(?:한\s*잔\s*)?(마셨어|마셨|마셔|먹었어)", _handle_water_record, ("몇 잔", "얼마나")),
         ("condition_manual", r"(컨디션|기분|몸\s*상태).{0,10}\d+\s*점|\d+\s*점.{0,10}(컨디션|기분)", _handle_condition_manual, ("일정", "할일")),
-        ("sleep_manual", r"(방금\s*잠들었|자러\s*갈|잘게요?|취침(?:했|할|기록)|방금\s*일어났|지금\s*일어났|기상했|잠\s*깼|깨어났)", _handle_sleep_manual, ("브리핑", "정리", "체크")),
-        ("greeting", r"^(안녕|하이|헬로|반가워|뭐해|잘\s*지내|오랜만|좋은\s*아침|굿모닝)", _handle_greeting, ("일정", "할일", "스케줄", "약속", "미팅", "회의")),
-        ("thanks", r"(고마워|감사해|땡큐|thanks|감사합니다|고맙습니다|덕분)", _handle_thanks, ()),
-        ("bye", r"(잘\s*가|바이|종료|나갈게|다음에|끝낼게|그만할게|잘\s*자)", _handle_bye, ()),
+        ("sleep_manual", r"(방금\s*잠들었|자러\s*갈|잘게요?|취침(?:했|할|기록))", _handle_sleep_manual, ("브리핑", "정리", "체크")),
+        ("greeting", r"^(?:안녕(?:하세요)?|하이|헬로|반가워|뭐\s*해|잘\s*지내|오랜만이야|오랜만|좋은\s*아침|굿모닝)[\s.!?~]*$", _handle_greeting, ()),
+        ("thanks", r"^(?:(?:정말|너무)\s*)?(?:고마워(?:요)?|감사해(?:요)?|땡큐|thanks|감사합니다|고맙습니다)[\s.!?~]*$", _handle_thanks, ()),
+        ("bye", r"^(?:잘\s*가|바이|종료|나갈게|다음에\s*봐|끝낼게|그만할게|잘\s*자)[\s.!?~]*$", _handle_bye, ()),
         ("stressed", r"(짜증|빡쳐|열받|스트레스|미치겠|힘들어|지겨워|귀찮|싫어|짜증나|화나|답답)", _handle_stressed, ("일정", "할일", "스케줄")),
         ("happy", r"(기분\s*좋|신나|행복|좋은\s*일|잘\s*됐|성공했|합격|붙었|기쁘|최고야|대박)", _handle_happy, ("일정", "할일", "스케줄")),
         ("apologetic", r"(미안|죄송|잘못했|실수했|sorry|괜히)", _handle_apologetic, ("일정", "할일", "삭제")),
         ("confused", r"(모르겠|헷갈|어떻게\s*해야|뭘\s*해야|어디서부터|감이\s*안|뭐부터)", _handle_confused, ("일정", "할일", "날씨")),
         # ── 가격/장바구니 — "넣어줘"/"알려줘"가 일정/할일로 새지 않게 최상단
         ("shopping_price",  r"(장바구니|장보기\s*목록|쇼핑\s*목록).*(최저가|가격|얼마)", _handle_shopping_price, ()),
-        ("price_check",     r".+(최저가|얼마야|얼마예요|얼마임)\s*[?.!]*$|.+(최저가|가격)\s*(알려줘|찾아줘|검색해줘|확인해줘)", _handle_price_check, ("날씨", "기온", "온도", "시간", "몇 시")),
+        ("price_check",     r".+(최저가|얼마야|얼마예요|얼마임)\s*[?.!]*$|.+(최저가|가격)\s*(알려줘|찾아줘|검색해줘|확인해줘)", _handle_price_check, ("날씨", "기온", "온도", "시간", "몇 시", "더하기", "빼기", "곱하기", "나누기", "+", "×", "÷")),
         ("shopping_clear",  r"(장바구니|장보기\s*목록|쇼핑\s*목록).*(비워|초기화|다\s*지워|전부\s*지워)", _handle_shopping_clear, ()),
         ("shopping_remove", r"(장바구니|장보기\s*목록|쇼핑\s*목록)에서\s*.+(빼|삭제|지워)|(장바구니|장보기\s*목록).*샀어", _handle_shopping_remove, ()),
         ("shopping_query",  r"(장바구니|장보기\s*목록|쇼핑\s*목록|장볼\s*거).*(뭐|보여|알려|확인|있어|몇\s*개)", _handle_shopping_query, ()),
@@ -3229,7 +3279,7 @@ def _match_rule(text: str, user_id: str, session_id: str | None = None) -> tuple
         ("transport_selection", r"(차로|도보로|대중교통으로|지하철|버스).*(갈게|갈래|가|갈|타고)", _handle_transport_selection, ()),
         ("condition_check", r"(너무\s*피곤|컨디션이\s*안좋|기운이\s*없|지쳤어|잠을\s*못잤|잠을\s*\d+\s*시간)", _handle_condition_check, ()),
         ("relative_alarm", r"\d+\s*(분|시간)\s*(뒤|후|있다가|있다)", _handle_relative_alarm, ()),
-        ("explicit_alarm", r"(\d{1,2}\s*시(\s*\d{1,2}\s*분?|\s*반)?).*(알람|알림|알려|리마인드|깨워|일어나|기상)|(알람|알림|알려|리마인드|깨워|일어나|기상).*(\d{1,2}\s*시(\s*\d{1,2}\s*분?|\s*반)?)", _handle_explicit_alarm_or_reminder, ()),
+        ("explicit_alarm", r"(?:\d{1,2}\s*시(?:\s*\d{1,2}\s*분?|\s*반)?|\d{1,2}:\d{2}).*(알람|알림|알려|리마인드|깨워|일어나|기상)|(알람|알림|알려|리마인드|깨워|일어나|기상).*(?:\d{1,2}\s*시(?:\s*\d{1,2}\s*분?|\s*반)?|\d{1,2}:\d{2})", _handle_explicit_alarm_or_reminder, ()),
         ("wake_up_at_time", r"(\d{1,2})\s*시(\s*\d{1,2}\s*분?|\s*반)?\s*(에)?\s*깨워|깨워.*(\d{1,2})\s*시", _handle_wake_up_at_time, ()),
         ("wake_recommend", r"(오늘|내일|모레).*(몇\s*시|언제).*(깨워|기상|알람|일어나)|(깨워|기상|알람).*(추천|맞춰야|일어나야\s*해)", _handle_wake_recommend, ()),
     ]
@@ -3239,6 +3289,14 @@ def _match_rule(text: str, user_id: str, session_id: str | None = None) -> tuple
             continue
         if excludes and any(token in text for token in excludes):
             continue
+        if name == "explicit_alarm" and not re.search(r"알람|알림|깨워|알려|리마인드", text):
+            # A clock plus a life word is not sufficient authorization for an
+            # alarm. Compact reports/plans are handled by life_conversation.
+            return "life_clarify", ("실제로 일어난 시각인가요, 앞으로 기상할 계획인가요?", False)
+        if name in {"stressed", "happy", "apologetic", "confused"} and not _has_local_action_cue(text):
+            answer = _conversation_answer(text, user_id, session_id)
+            if answer:
+                return "local_conversation", (answer, False)
         return name, handler(text, user_id)
     return None, None
 
@@ -3253,8 +3311,10 @@ def respond_to_user_text(
     _no_split: bool = False,
     _skip_general_chat: bool = False,
 ) -> dict[str, Any]:
-    from .dialogue_state import turn
+    from .dialogue_state import dismiss_pending, turn
+    from .utterance_policy import asks_for_advice, clear_topic_references, non_execution_reason, text_request
     from aria_core.db import assistant_state
+    from aria_core.text.conversation import conversation_control, split_silent_reply
     with turn(user_id):
         if request_id:
             status, saved = assistant_state.claim_request(user_id,request_id,user_text)
@@ -3262,25 +3322,127 @@ def respond_to_user_text(
             if status in {"conflict","unknown"}:
                 return {"handled":True,"mutated":False,"intent":"request_"+status,
                         "answer":"같은 요청 번호에 다른 내용이 들어왔어요. 새 요청으로 보내 주세요." if status=="conflict" else "이 요청은 이미 접수됐지만 완료 여부를 확인해야 해요. 일정·할일·알람 목록을 확인해 주세요.","checked_at":now_iso()}
+        user_text, silent_reply = split_silent_reply(user_text)
         result = None
-        from aria_core.text.conversation import conversation_control
         control = conversation_control(user_text)
         if control:
-            if control in {"standby", "repair"}:
-                from .dialogue_state import dismiss_pending
+            if control in {"standby", "repair", "casual_call"}:
                 dismiss_pending(user_id)
             answer = {
                 "standby": "알겠어요. 대기할게요.",
+                "casual_call": "네, 여기 있어요.",
                 "repair": "다르게 알아들었네요. 하시려던 말씀을 다시 알려주세요.",
                 "listening": "네, 지금 듣고 있어요. 말씀하세요.",
             }[control]
             result = {"handled": True, "intent": "conversation_" + control, "answer": answer,
-                      "mutated": False, "end_conversation": control == "standby",
+                      "mutated": False, "end_conversation": control in {"standby", "casual_call"},
                       "checked_at": now_iso(), "session_id": session_id}
+            if control == "standby":
+                result["suppress_speech"] = True
             _save_turn_safe(normalize_domain_text(user_text), answer, user_id)
+        if result is None and text_request(user_text):
+            dismiss_pending(user_id)
+            clear_topic_references(user_id)
+            result = _conversation_payload(user_text, user_id, session_id)
+        if result is None and asks_for_advice(user_text):
+            # Advice about an example, hypothetical, or someone else's behavior
+            # must be answered before the life handlers can acknowledge it as a report.
+            reason = non_execution_reason(user_text)
+            if reason in {"third_party", "hypothetical", "question", "negative"}:
+                dismiss_pending(user_id)
+                clear_topic_references(user_id)
+                result = _conversation_payload(user_text, user_id, session_id)
+        if result is None:
+            from .life_conversation import handle as handle_life
+            try:
+                life_result = handle_life(user_text, user_id, now_local(), allow_model=not _skip_general_chat)
+            except Exception:
+                logger.exception("Life interpretation or storage failed")
+                life_result = {"intent": "life_error", "answer": "생활 기록을 저장하지 못했어요. 현재 기록을 확인한 뒤 다시 말씀해 주세요.", "mutated": False}
+            if life_result:
+                dismiss_pending(user_id, keep="life._pending")
+                clear_topic_references(user_id)
+                if life_result["intent"] == "life_story":
+                    result = _conversation_payload(user_text, user_id, session_id, fallback=life_result["answer"])
+                else:
+                    result = {"handled": True, **life_result, "checked_at": now_iso(), "session_id": session_id}
+                    _save_turn_safe(user_text, result["answer"], user_id)
+        if result is None:
+            from .sleep_conversation import handle as handle_sleep_conversation
+            text = normalize_domain_text(user_text)
+            # STT normalization drops trailing punctuation. Preserve the user's
+            # question mark when deciding whether this is an execution request.
+            reason = non_execution_reason(user_text) or non_execution_reason(text)
+            if reason:
+                from .dialogue_state import dismiss_pending
+                dismiss_pending(user_id)
+                clear_topic_references(user_id)
+                answer = {
+                    "third_party": "다른 사람에 대한 말씀으로 이해했어요. 내 실천·수면 기록으로 저장하지 않을게요.",
+                    "negative": "말씀한 행동을 한 것으로 기록하거나 알람을 만들지 않을게요.",
+                    "question": "어떤 상황을 말씀하시는지 조금 더 알려주세요.",
+                    "hypothetical": "가정이나 계획에 대한 질문으로 이해했어요. 실제 일정이나 알람은 변경하지 않았어요.",
+                    "quoted": "인용한 문장은 실행하지 않을게요. 문장에 대해 원하는 설명이나 번역을 알려주세요.",
+                    "plan": "앞으로의 계획으로 이해했어요. 실제 수면 기록은 남기지 않았어요. 알람이 필요하면 깨울 시각을 알려주세요.",
+                }[reason]
+                if reason == "question":
+                    from .utterance_policy import status_reply
+                    sleep_query = handle_sleep_conversation(text, user_id, now_local(), query_only=True)
+                    grounded_answer = sleep_query[1] if sleep_query else status_reply(text, user_id, now_local())
+                    if grounded_answer:
+                        answer = grounded_answer
+                    else:
+                        answer = _conversation_answer(user_text, user_id, session_id) or answer
+                elif reason in {"hypothetical", "quoted"}:
+                    # Talking about a decision or an example command still
+                    # deserves an answer. Generation here has no tool path.
+                    explanation = _quoted_command_explanation(text) if reason == "quoted" else None
+                    if reason == "hypothetical" and re.search(r"일정|약속", text) and re.search(r"취소|삭제", text) and re.search(r"어떻게|어떤|무슨|하면", text):
+                        explanation = "일정을 취소하면 해당 일정과 연결된 알람이 삭제돼요. 지금은 가정을 물으신 것으로 이해해서 실제 기록을 바꾸지 않았어요."
+                    answer = explanation or _conversation_answer(user_text, user_id, session_id) or answer
+                elif reason == "negative" and re.search(
+                    r"마음이|기분이|서운|속상|걱정|답답|힘들|스트레스|아쉽",
+                    user_text,
+                ):
+                    answer = _conversation_answer(user_text, user_id, session_id) or "어떤 점이 가장 마음에 걸려요?"
+                result = {"handled": True, "intent": "utterance_" + reason, "answer": answer,
+                          "mutated": False, "checked_at": now_iso(), "session_id": session_id}
+                _save_turn_safe(user_text, answer, user_id)
+            else:
+                try:
+                    from .wake_conversation import handle as handle_wake_conversation
+                    sleep_result = handle_wake_conversation(user_text, user_id) or handle_sleep_conversation(
+                        text, user_id, now_local(), source_text=user_text,
+                    )
+                except Exception:
+                    logger.exception("Sleep report storage failed")
+                    sleep_result = ("local_tool_error", "수면 기록을 저장하지 못했어요. 기록을 확인한 뒤 다시 말씀해 주세요.", False)
+                if sleep_result:
+                    from .dialogue_state import dismiss_pending
+                    intent, answer, mutated = sleep_result
+                    dismiss_pending(user_id, keep="sleep._pending" if intent == 'sleep_select' else None)
+                    clear_topic_references(user_id)
+                    result = {"handled": True, "intent": intent, "answer": answer, "mutated": mutated,
+                              "checked_at": now_iso(), "session_id": session_id}
+                    _save_turn_safe(text, answer, user_id)
+        if result is None:
+            from .daily_plan_conversation import handle as handle_daily_plan
+            daily_result = handle_daily_plan(normalize_domain_text(user_text), user_id)
+            if daily_result:
+                from .dialogue_state import dismiss_pending
+                from .utterance_policy import clear_topic_references
+                dismiss_pending(user_id)
+                clear_topic_references(user_id)
+                answer, mutated = daily_result
+                result = {"handled": True, "intent": "daily_checklist", "answer": answer,
+                          "mutated": mutated, "checked_at": now_iso(), "session_id": session_id}
+                _save_turn_safe(normalize_domain_text(user_text), answer, user_id)
         if result is None and not _no_split:
-            from .command_plan import handle as handle_plan
-            result=handle_plan(normalize_domain_text(user_text),user_id,history,session_id)
+            from . import command_plan
+            text = normalize_domain_text(user_text)
+            if (command_plan._pending.get(user_id) or _has_local_action_cue(text)
+                    or re.search(r"일정|약속|할\s*일|알람|알림|타이머", text)):
+                result=command_plan.handle(text,user_id,history,session_id)
         if result is None:
             from .command_plan import _snapshot, record_changes
             before = _snapshot(user_id)
@@ -3320,6 +3482,11 @@ def respond_to_user_text(
                 local_actions._recent_tasks.pop(user_id,None)
                 local_actions._recent_alarms.pop(user_id,None)
                 schedule_commands._recent.pop(user_id,None)
+        from .life_conversation import finish_turn
+        finish_turn(user_id, str(result.get("intent", "")), understood_life=bool(result.get("understanding")))
+        if silent_reply:
+            dismiss_pending(user_id)
+            result.update(suppress_speech=True, end_conversation=True)
         if request_id:assistant_state.finish_request(user_id,request_id,result)
         return result
 
@@ -3469,6 +3636,9 @@ def _respond_single(
     if temporal_followup(text):
         return {"handled":True,"intent":"missing_context","answer":"어떤 일정·할일·알람의 시간인가요? 이름과 함께 말씀해 주세요.","mutated":False,"checked_at":now_iso(),"session_id":session_id}
     from .local_actions import _YES, _NO
+    from .utterance_policy import is_acknowledgement
+    if is_acknowledgement(text):
+        return _conversation_payload(user_text, user_id, session_id, fallback="네.")
     if _YES.fullmatch(text) or _NO.fullmatch(text):
         return {"handled":True,"intent":"no_pending_action","answer":"현재 확인을 기다리는 변경 요청이 없어요. 필요한 일을 말씀해 주세요.","mutated":False,"checked_at":now_iso(),"session_id":session_id}
     keep_goal_request_together = bool("목표" in text and _GOAL_REMINDER_RE.search(text))
@@ -3478,7 +3648,8 @@ def _respond_single(
         and not re.search(r"할\s*일|메모|목표|몸무게|\d+\s*(?:분|시간)\s*(?:전|뒤|후)", text)
         and len(re.findall(r"\d{1,2}\s*시(?!간)", text)) <= 1
     )
-    if not _no_split and not keep_goal_request_together and not keep_medication_request_together and not keep_event_alarm_together:
+    if (not _no_split and not keep_goal_request_together and not keep_medication_request_together
+            and not keep_event_alarm_together and not _ordinary_conversation_candidate(text, NlpIntent.UNKNOWN)):
         parts = _split_multi_intents(text)
         if parts:
             answers: list[str] = []
@@ -3572,6 +3743,10 @@ def _respond_single(
         intent, result = _match_rule(text, user_id, session_id=session_id)
         if intent and result:
             answer, mutated = result
+            if intent == "local_conversation":
+                _save_turn_safe(user_text, answer, user_id)
+                return {"handled": True, "intent": intent, "answer": answer, "mutated": False,
+                        "checked_at": now_iso(), "session_id": session_id}
             answer = _apply_speech_style(answer, user_id=user_id)
             payload = {
                 "handled": True,
@@ -3656,6 +3831,7 @@ def _respond_single(
 
         from aria_core.local_ai import model_name
         from .local_actions import handle as handle_local_language
+        from .local_conversation import model_name as conversation_model_name
 
         def local_language_payload():
             try:
@@ -3679,6 +3855,8 @@ def _respond_single(
         dirty_title = bool(re.search(r"[,.?!]|가야|가는|해야|되는|거든|니까|건데|둘래|챙겨|없던|체크|올려|끝냈|낫겠|부탁", nlp_result.title or ""))
         mutations = {NlpIntent.EVENT_ADD, NlpIntent.EVENT_DELETE, NlpIntent.EVENT_UPDATE,
                      NlpIntent.TASK_ADD, NlpIntent.TASK_DONE, NlpIntent.TASK_DELETE, NlpIntent.REMINDER_SET}
+        if conversation_model_name() and _ordinary_conversation_candidate(text, nlp_result.intent):
+            return _conversation_payload(user_text, user_id, session_id)
         if model_name() and nlp_result.intent in mutations and (not direct_action or dirty_title):
             local_payload = local_language_payload()
             if local_payload:

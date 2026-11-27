@@ -76,8 +76,9 @@ from config import (
     VOICE_ACCESS_MODE,
 )
 from remote_server_client import RemoteServerClient
-from desktop_platform import get_desktop_platform_profile, play_wake_ack, poll_console_command, prepare_wake_ack
-from tts_client import speak_tts as shared_speak_tts
+from desktop_platform import get_desktop_platform_profile, pause_media_for_wake, play_wake_ack, poll_console_command, prepare_wake_ack
+from aria_core.text.conversation import conversation_control, split_silent_reply
+from tts_client import _strip_for_voice, speak_tts as shared_speak_tts
 try:
     from config import WAKE_ACK_MODE, WAKE_ACK_TEXT
 except ImportError:
@@ -179,17 +180,23 @@ if not logger.handlers: # 로그 핸들러가 없으면 생성
     error_logger.addHandler(eh) # 에러 로그 핸들러
 
 
-def _acknowledge_wake() -> None:
+def _acknowledge_wake() -> bool:
     """Give immediate feedback right after wake detection."""
+    from aria_core.home_audio import home_audio_allowed
+    if not home_audio_allowed():
+        logger.info("Wake acknowledgement skipped: away mode")
+        return False
     started = time.monotonic()
-    play_wake_ack(
+    pause_media_for_wake()
+    played = play_wake_ack(
         WAKE_ACK_MODE,
         WAKE_ACK_TEXT,
         output_device=OUTPUT_DEVICE,
         local_tts_voice=LOCAL_TTS_VOICE,
     )
-    logger.info("Wake acknowledgement complete: mode=%s elapsed_ms=%s", WAKE_ACK_MODE,
+    logger.info("Wake acknowledgement result: mode=%s played=%s elapsed_ms=%s", WAKE_ACK_MODE, played,
                 int((time.monotonic() - started) * 1000))
+    return bool(played)
 
 
 def _prepare_audio_for_stt(audio_data: np.ndarray, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
@@ -283,7 +290,9 @@ def record_audio_vad(
     audio_frames: list[bytes] = []
     silence_start: float | None = None
     last_speech_at: float | None = None
+    first_speech_at: float | None = None
     start_time = time.time()
+    capture_started = time.monotonic()
     speech_seen = False
     consecutive_speech = 0
     min_speech_frames = 5
@@ -295,6 +304,7 @@ def record_audio_vad(
     # 사용자가 lead-in 안에서 말을 끝냈어도 max_duration까지 기다리지 않게 한다.
     if lead_in_audio is not None and getattr(lead_in_audio, "size", 0):
         speech_seen = True
+        first_speech_at = start_time
         last_speech_at = start_time
         speech_frame_count = int((lead_in_audio.size / float(SAMPLE_RATE)) / 0.02)
 
@@ -311,7 +321,7 @@ def record_audio_vad(
     min_speech_seconds = max(COMMAND_MIN_SPEECH_SEC, min_speech_frames * frame_duration)
 
     def callback(indata, frames, time_info, status):
-        nonlocal audio_frames, silence_start, speech_seen, consecutive_speech, noise_floor, last_speech_at, speech_frame_count
+        nonlocal audio_frames, silence_start, speech_seen, consecutive_speech, noise_floor, last_speech_at, first_speech_at, speech_frame_count
         if status:
             print(status, file=sys.stderr)
         # int16 PCM으로 변환 후 VAD 적용
@@ -340,6 +350,7 @@ def record_audio_vad(
             if consecutive_speech >= min_speech_frames:
                 if not speech_seen:
                     audio_frames.extend(pre_roll)
+                    first_speech_at = now - min_speech_frames * frame_duration
                 speech_seen = True
                 last_speech_at = now
             silence_start = None
@@ -396,7 +407,11 @@ def record_audio_vad(
                     adaptive_silence = max(adaptive_silence, silence_duration + 0.25)
 
                 # ── 시맨틱 엔드포인팅: 문장이 끝났으면 침묵을 다 안 기다리고 종료 ──
-                if endpointing_enabled and speech_seen and silence_start is not None:
+                # The CPU probe is a second recognition pass. With a short VAD
+                # tail it can outlive capture and compete with final STT, so
+                # reserve it for settings with at least 1 s of possible savings.
+                endpoint_probe_worthwhile = adaptive_silence - ENDPOINT_EARLY_SILENCE_SEC >= 1.0
+                if endpointing_enabled and endpoint_probe_worthwhile and speech_seen and silence_start is not None:
                     silence_elapsed = now - silence_start
                     # 새 발화가 쌓였고 여유 침묵이 생기면 백그라운드 부분 전사
                     if (
@@ -432,12 +447,13 @@ def record_audio_vad(
                 ):
                     return None
 
-                # 최소 1초 이상은 들어보고 판단 (너무 빨리 끊기지 않도록)
+                # speech_seen already requires sustained VAD speech. Short replies
+                # may contain fewer than COMMAND_MIN_SPEECH_SEC voiced frames;
+                # they must still finish after silence instead of the 18 s cap.
                 if (
                     speech_seen
                     and silence_start is not None
                     and last_speech_at is not None
-                    and spoken_duration >= min_speech_seconds
                     and (now - silence_start) >= adaptive_silence
                     and (now - last_speech_at) >= adaptive_silence
                     and (now - start_time) > 1.1
@@ -450,7 +466,8 @@ def record_audio_vad(
         return record_audio(RECORD_SECONDS)
 
     if not speech_seen or not audio_frames:
-        logger.info("Command capture ended without sustained speech")
+        logger.info("Command capture ended without sustained speech: capture_ms=%s",
+                    int((time.monotonic() - capture_started) * 1000))
         return None
 
     # webrtcvad에 맞춰 쌓은 PCM16 바이트들을 하나의 스트림으로 합치고,
@@ -461,6 +478,14 @@ def record_audio_vad(
         audio_data = resample_audio(audio_data, actual_sample_rate, SAMPLE_RATE)
     if lead_in_audio is not None and getattr(lead_in_audio, "size", 0):
         audio_data = np.concatenate([np.asarray(lead_in_audio, dtype=np.float32), audio_data])
+    logger.info(
+        "Command capture completed: capture_ms=%s speech_wait_ms=%s voiced_ms=%s trailing_silence_ms=%s audio_seconds=%.2f",
+        int((time.monotonic() - capture_started) * 1000),
+        int(max(0.0, (first_speech_at if first_speech_at is not None else start_time) - start_time) * 1000),
+        int(speech_frame_count * frame_duration * 1000),
+        int(max(0.0, time.time() - (last_speech_at if last_speech_at is not None else start_time)) * 1000),
+        audio_data.size / float(SAMPLE_RATE),
+    )
     logger.info("Audio quality vad-record raw=%r", audio_quality_stats(audio_data, SAMPLE_RATE))
     print("   ✓ 녹음 종료. 처리 중...")
 
@@ -909,7 +934,7 @@ def _select_tools(user_text: str):
 # ── 텍스트 검증 / 오디오 분석 (메인 루프용) ──────────────────────────────────
 
 _VALID_SHORT_UTTERANCES = {
-    "네", "응", "아니", "아냐", "안녕", "잘자", "꺼", "켜",
+    "네", "응", "예", "어", "아니", "아냐", "안녕", "잘자", "꺼", "켜",
     "멈춰", "정지", "취소", "다시", "계속", "잠깐",
     "bye", "hi", "hey", "stop",
 }
@@ -932,7 +957,7 @@ def _looks_like_command_text(text: str) -> bool:
     if re.fullmatch(r"[ㄱ-ㅎㅏ-ㅣ\s]+", normalized):
         return False
     compact = normalized.replace(" ", "")
-    if compact in _VALID_SHORT_UTTERANCES or compact.lower() in _VALID_SHORT_UTTERANCES:
+    if compact.rstrip(".!?。！？").lower() in _VALID_SHORT_UTTERANCES:
         return True
     if re.search(r"\d", normalized):
         return True
@@ -948,11 +973,13 @@ def _is_valid_user_text(text: str) -> bool:
     t = _normalize_user_text(text)
     if not t:
         return False
+    compact = t.replace(" ", "")
+    if compact.rstrip(".!?。！？").lower() in _VALID_SHORT_UTTERANCES:
+        return True
+    if compact.isdecimal():
+        return True
     if len(t) < 2:
         return False
-    compact = t.replace(" ", "")
-    if compact in _VALID_SHORT_UTTERANCES or compact.lower() in _VALID_SHORT_UTTERANCES:
-        return True
     if re.fullmatch(r"[A-Za-z]+", compact):
         return len(compact) >= 4
     if re.fullmatch(r"[ㄱ-ㅎㅏ-ㅣ\s]+", t):
@@ -965,6 +992,8 @@ def _is_valid_user_text(text: str) -> bool:
 
 
 def _should_use_wake_carry_over(text: str, match_score: float = 0.0) -> bool:
+    if conversation_control(text) == "standby":
+        return True
     normalized = _normalize_user_text(text)
     if not _is_valid_user_text(normalized):
         return False
@@ -1225,7 +1254,7 @@ def _data_user_id_for_speaker(speaker_id: str, owner_id: str | None = "owner") -
 
 
 def _assistant_answer(user_text: str, history: list[dict], user_id: str,
-                      session_id: str | None) -> str:
+                      session_id: str | None, *, reply_cancelled=None) -> str:
     """All registrations use the central service; a failure never changes routes."""
     started = time.monotonic()
     try:
@@ -1249,7 +1278,8 @@ def _assistant_answer(user_text: str, history: list[dict], user_id: str,
         int((time.monotonic()-started)*1000),
     )
     if payload.get("handled") and str(payload.get("answer") or "").strip():
-        _handle_remote_client_action(payload.get("client_action"))
+        if reply_cancelled is None or not reply_cancelled():
+            _handle_remote_client_action(payload.get("client_action"))
         return str(payload["answer"]).strip()
     if payload.get("reason") == "server_fast_error":
         logger.error("Assistant processing failed: %s", payload.get("error"))
@@ -1269,16 +1299,43 @@ def _wait_for_tts_playback(tts_thread, watch_for_barge_in) -> tuple[bool, np.nda
     return watch_for_barge_in(tts_thread)
 
 
+def _wait_for_voice_result(fetch, watch):
+    """Keep listening during response generation and discard interrupted output."""
+    from threading import Event, Thread
+
+    cancelled = Event()
+    result = concurrent.futures.Future()
+
+    def run():
+        try:
+            result.set_result(fetch(cancelled.is_set))
+        except Exception as exc:
+            result.set_exception(exc)
+
+    worker = Thread(target=run, daemon=True)
+    worker.start()
+    if worker.is_alive():
+        try:
+            interrupted, audio = watch(worker, during_playback=False, on_interrupt=cancelled.set)
+            if interrupted:
+                return None, audio
+        except Exception:
+            logger.debug("Microphone unavailable during response preparation", exc_info=True)
+    return result.result(), None
+
+
 def get_gpt_response(
     client: OpenAI | None,
     history: list[dict],
     user_text: str,
     session_id: str | None = None,
     user_id: str = "default",
+    *,
+    reply_cancelled=None,
 ) -> tuple[str, list[dict]]:
     """Use the same server-owned data and paid-AI policy as mobile and web."""
     trimmed = history[-(MAX_HISTORY_PAIRS * 2):]
-    answer = _assistant_answer(user_text, trimmed, user_id, session_id)
+    answer = _assistant_answer(user_text, trimmed, user_id, session_id, reply_cancelled=reply_cancelled)
     return answer, trimmed + [
         {"role": "user", "content": user_text},
         {"role": "assistant", "content": answer},
@@ -1287,14 +1344,13 @@ def get_gpt_response(
 
 def _conversation_control_turn(client, history: list[dict], text: str, user_id: str,
                                session_id: str | None = None):
-    from aria_core.text.conversation import conversation_control
     control = conversation_control(text)
     if control is None:
         return None
     # Send dismissals to the central service too, so a previous confirmation
     # cannot remain live after the voice client has returned to standby.
     answer, updated = get_gpt_response(client, history, text, user_id=user_id, session_id=session_id)
-    return answer, updated, control != "standby"
+    return answer, updated, control not in {"standby", "casual_call"}
 
 
 
@@ -1359,10 +1415,13 @@ def get_gpt_response_streaming(
     session_id: str | None = None,
     on_sentence=None,
     user_id: str = "default",
+    *,
+    reply_cancelled=None,
 ) -> tuple[str, list[dict]]:
     """Deliver the central answer to the interruptible speech callback."""
     answer, new_history = get_gpt_response(
         client, history, user_text, session_id=session_id, user_id=user_id,
+        reply_cancelled=reply_cancelled,
     )
     if on_sentence and answer.strip():
         on_sentence(answer)
@@ -1593,7 +1652,7 @@ def main():
             pass
 
     @audio_device_session()
-    def _watch_for_barge_in(tts_thread) -> tuple[bool, np.ndarray | None]:
+    def _watch_for_barge_in(tts_thread, *, during_playback=True, on_interrupt=None) -> tuple[bool, np.ndarray | None]:
         """
         TTS 재생 중 끼어들기 감시.
         감지 시 즉시 TTS를 멈추고, 사용자가 말을 잇는 동안 최대 1.2초 이어서
@@ -1639,7 +1698,7 @@ def main():
                     is_speech = vad.is_speech(pcm16, actual_sample_rate) and rms >= speech_gate
 
                     if is_speech:
-                        if (time.time() - started_at) < 0.45:
+                        if during_playback and (time.time() - started_at) < 0.45:
                             continue
                         consecutive_speech += 1
                     else:
@@ -1648,9 +1707,11 @@ def main():
                     if consecutive_speech >= 9:
                         candidate = np.concatenate(list(recent_frames)) if recent_frames else frame
                         if _looks_like_barge_in_speech(candidate, sample_rate=actual_sample_rate):
-                            logger.info("Barge-in detected during TTS")
-                            # 즉시 TTS 중지 — 사용자가 말하는 동안 스피커를 멈춘다
-                            _stop_tts_playback()
+                            logger.info("Barge-in detected during %s", "TTS" if during_playback else "response preparation")
+                            if on_interrupt is not None:
+                                on_interrupt()
+                            if during_playback:
+                                _stop_tts_playback()
                             # 전환 구간 발화 이어서 캡처 (다음 녹음의 선두 버퍼가 됨)
                             captured: list[np.ndarray] = list(recent_frames)
                             deadline = time.time() + 1.2
@@ -1680,19 +1741,29 @@ def main():
         성공 시 interrupted 여부(bool), 사용 불가/실패 시 None (기존 경로 폴백).
         """
         try:
-            from config import FULL_DUPLEX
             if not FULL_DUPLEX or not USE_LOCAL_TTS:
                 return None
             import local_tts
             from full_duplex import DuplexSpeaker
             started = time.monotonic()
-            synth = local_tts.synth_pcm(text)
+            speech_text = _strip_for_voice(text)
+            if not speech_text:
+                return False
+            synth, captured = _wait_for_voice_result(lambda _: local_tts.synth_pcm(speech_text), _watch_for_barge_in)
+            if captured is not None:
+                _last_barge_in_audio[0] = captured
+                return True
             logger.info("TTS synthesized: latency_ms=%s text_chars=%s", int((time.monotonic()-started)*1000), len(text))
             if synth is None:
                 return None
             pcm, sr = synth
             spk = DuplexSpeaker(input_device=INPUT_DEVICE, output_device=OUTPUT_DEVICE)
-            interrupted, captured = spk.play_and_listen(pcm, sr)
+            try:
+                interrupted, captured = spk.play_and_listen(pcm, sr)
+            except Exception:
+                logger.warning("Duplex stream unavailable, using speaker playback", exc_info=True)
+                local_tts._play_pcm(pcm, sr, OUTPUT_DEVICE)
+                return False
             if interrupted:
                 _last_barge_in_audio[0] = captured
             return interrupted
@@ -1766,7 +1837,15 @@ def main():
             print("   음성이 감지되지 않았습니다.")
             return False
 
-        normalized_text = _normalize_domain_text(transcribed)
+        from wake_word_listener import extract_wake_phrase
+        alias, command = extract_wake_phrase(transcribed)
+        if alias and command is None:
+            _acknowledge_wake()
+            logger.info("Wake-only call during conversation; continuing to listen")
+            return True
+
+        command_text, silent_reply = split_silent_reply(transcribed)
+        normalized_text = _normalize_domain_text(command_text)
         data_user_id = _data_user_id_for_speaker(_current_user_id[0], _voice_profiles.owner_user_id)
         if history_user_id != data_user_id:
             history = load_history(user_id=data_user_id, max_pairs=MAX_HISTORY_PAIRS)
@@ -1774,11 +1853,16 @@ def main():
         print(f"\n   📝 인식된 말: {normalized_text}")
         logger.info("STT recognized text: raw=%r normalized=%r", transcribed, normalized_text)
 
-        controlled = _conversation_control_turn(client, history, normalized_text, data_user_id, session_id)
+        # The server must see quotation and question marks before its own
+        # normalization, or a question such as '일어났어?' becomes a report.
+        control = conversation_control(transcribed)
+        if control == "standby":
+            _stop_tts_playback()
+        controlled = _conversation_control_turn(client, history, transcribed, data_user_id, session_id)
         if controlled is not None:
             answer, history, keep_listening = controlled
             print(f"\n   🤖 AI 답변:\n   {answer}\n")
-            if TTS_ENABLED:
+            if TTS_ENABLED and control != "standby":
                 try:
                     _speak_tts_interruptible(answer, session_id=session_id)
                 except Exception:
@@ -1786,7 +1870,11 @@ def main():
             return keep_listening
 
         # 프로필이 없어도 음성만으로 최초 주인 등록을 시작할 수 있다.
-        if _OWNER_ENROLL_TRIGGER.search(normalized_text):
+        explicit_enrollment = not re.search(r'''["'“”‘’「」『』?？]''', transcribed)
+        explicit_enrollment = explicit_enrollment and not re.search(
+            r"(?:등록|기억|저장|학습)\s*(?:하지\s*마|하지\s*말|안\s*해)|방법|어떻게|라고\s*(?:말|했|하)", transcribed,
+        )
+        if not silent_reply and explicit_enrollment and _OWNER_ENROLL_TRIGGER.search(normalized_text):
             if (
                 _voice_profiles.has_profiles
                 and _current_user_id[0] != _voice_profiles.owner_user_id
@@ -1797,7 +1885,7 @@ def main():
             return True
 
         # ── 가족 목소리 등록 트리거 (주인만 새 사용자 등록 가능) ────────────
-        if _current_user_id[0] == _voice_profiles.owner_user_id:
+        if not silent_reply and explicit_enrollment and _current_user_id[0] == _voice_profiles.owner_user_id:
             enroll_match = _ENROLL_TRIGGER.search(normalized_text)
             if enroll_match:
                 relation = enroll_match.group(2)
@@ -1813,7 +1901,7 @@ def main():
             msg = _get_guard_response("noise")
             logger.info("User text filtered as noise. text=%r", normalized_text)
             print(f"\n   🤖 AI 응답:\n   {msg}\n")
-            if TTS_ENABLED:
+            if TTS_ENABLED and not silent_reply:
                 try:
                     _speak_tts_interruptible(msg, session_id=session_id)
                 except Exception as tts_err:
@@ -1840,11 +1928,11 @@ def main():
         # ── 로컬 PC 제어 (서버 왕복 없이 즉시 처리) ──────────────────────────
         try:
             from pc_controller import handle_pc_command
-            pc_result = handle_pc_command(normalized_text)
+            pc_result = handle_pc_command(command_text)
             if pc_result is not None:
                 _, pc_msg = pc_result
                 print(f'\n   🖥️  PC 제어:\n   {pc_msg}\n')
-                if TTS_ENABLED and pc_msg:
+                if TTS_ENABLED and pc_msg and not silent_reply:
                     try:
                         _speak_tts_interruptible(pc_msg, session_id=session_id)
                     except Exception:
@@ -1857,17 +1945,32 @@ def main():
                     save_turn(normalized_text, pc_msg, user_id=data_user_id)
                 except Exception:
                     pass
-                return True
+                return not silent_reply
         except Exception:
             pass
 
-        answer, history = get_gpt_response_streaming(
-            client, history, normalized_text,
-            session_id=session_id,
-            on_sentence=_on_sentence,
-            user_id=data_user_id,
-        )
-        print(f'\n   🤖 AI 답변:\n   {answer}\n')
+        if FULL_DUPLEX and TTS_ENABLED and not silent_reply:
+            def fetch(cancelled):
+                return get_gpt_response_streaming(
+                    client, history, transcribed.strip(), session_id=session_id,
+                    user_id=data_user_id, reply_cancelled=cancelled,
+                )
+
+            response, captured = _wait_for_voice_result(fetch, _watch_for_barge_in)
+            if response is None:
+                _interrupted[0] = True
+                _last_barge_in_audio[0] = captured
+            else:
+                answer, history = response
+                print(f'\n   🤖 AI 답변:\n   {answer}\n')
+                if answer.strip():
+                    _on_sentence(answer)
+        else:
+            answer, history = get_gpt_response_streaming(
+                client, history, transcribed.strip(), session_id=session_id,
+                on_sentence=None if silent_reply else _on_sentence, user_id=data_user_id,
+            )
+            print(f'\n   🤖 AI 답변:\n   {answer}\n')
 
         if _interrupted[0]:
             print('   목소리를 끊으셨군요. 계속 듣고 있어요.')
@@ -1876,7 +1979,7 @@ def main():
             _process_command(lead_in_audio=lead_in)
             return False  # 중첩 호출이 대화를 이어받음
 
-        return True
+        return not silent_reply
 
     def _process_command(
         prefilled_text: str | None = None,
@@ -1889,10 +1992,7 @@ def main():
             _wake_listener.stop()
         try:
             if wake_payload is not None:
-                if prefilled_text:
-                    play_wake_ack("beep", None, output_device=OUTPUT_DEVICE)
-                else:
-                    _acknowledge_wake()
+                _acknowledge_wake()
             return _process_command_impl(prefilled_text, wake_payload, lead_in_audio)
         finally:
             _wake_event.clear()
@@ -1914,6 +2014,9 @@ def main():
         if not home_audio_allowed():
             logger.info("Ignoring home wake command while away mode is active")
             return
+
+        from config import FOLLOW_UP_WINDOW_SEC
+        carry_over_handled = False
 
         # 웨이크워드 리스너가 같은 마이크를 쓰므로, 명령 녹음 중 일시 중단
         if _wake_listener:
@@ -1942,9 +2045,11 @@ def main():
                 refined_text = _refine_wake_command(client, wake_payload or {}, session_id)
                 if refined_text and _should_use_wake_carry_over(refined_text, match_score=carry_over_score):
                     logger.info("Using refined wake command: %r (wake model: %r)", refined_text, carry_over_text)
-                    _handle_transcribed_text(refined_text, session_id=session_id)
+                    keep_listening = _handle_transcribed_text(refined_text, session_id=session_id)
                     if _enrolling[0] is None:
-                        return
+                        if not keep_listening or FOLLOW_UP_WINDOW_SEC <= 0:
+                            return
+                        carry_over_handled = True
                 else:
                     logger.info("Wake command could not be verified; requesting live capture")
             else:
@@ -1953,16 +2058,12 @@ def main():
                     carry_over_text,
                     carry_over_score,
                 )
-            if _enrolling[0] is None:
-                _acknowledge_wake()
+            if _enrolling[0] is None and not carry_over_handled:
+                if wake_payload is None:
+                    _acknowledge_wake()
                 time.sleep(0.18)
 
-        try:
-            from config import FOLLOW_UP_WINDOW_SEC
-        except ImportError:
-            FOLLOW_UP_WINDOW_SEC = 0.0
-
-        first_turn = True
+        first_turn = not carry_over_handled
         while True:
             if first_turn:
                 first_turn = False

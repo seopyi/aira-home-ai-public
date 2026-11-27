@@ -16,10 +16,11 @@ format_sleep_for_gpt(logs)    → GPT에 전달할 텍스트 요약
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Optional
 
-from aria_core.db.connection import get_conn, Q, fetchall, fetchone, now_iso as _now_iso
+from aria_core.db.connection import get_conn, Q, fetchall, fetchone, now_iso as _now_iso, transactional
+from aria_core.time_utils import APP_TIMEZONE, now_local
 
 DEFAULT_USER = "default"
 
@@ -30,6 +31,13 @@ DEFAULT_USER = "default"
 
 def _conn():
     return get_conn()
+
+
+def _local_stamp(value: str) -> str:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo:
+        parsed = parsed.astimezone(APP_TIMEZONE).replace(tzinfo=None)
+    return parsed.isoformat(timespec="seconds")
 
 
 def _row_dict(cursor, row) -> dict:
@@ -66,7 +74,7 @@ def start_sleep(
     -------
     log_id : 생성된 수면 기록 ID (end_sleep에 필요)
     """
-    sleep_at = sleep_at or datetime.now().isoformat()
+    sleep_at = _local_stamp(sleep_at or now_local().isoformat())
     log_id = str(uuid.uuid4())
     stype = _sleep_type(sleep_at)
 
@@ -82,9 +90,12 @@ def start_sleep(
     return log_id
 
 
+@transactional
 def end_sleep(
     log_id: str,
     wake_at: Optional[str] = None,
+    *,
+    sync_wake: bool = True,
 ) -> Optional[int]:
     """
     기상 기록 및 수면 시간 계산.
@@ -98,11 +109,11 @@ def end_sleep(
     -------
     duration_minutes : 수면 시간(분), 계산 실패 시 None
     """
-    wake_at = wake_at or datetime.now().isoformat()
+    wake_at = _local_stamp(wake_at or now_local().isoformat())
 
     conn = _conn()
     cur = conn.cursor()
-    cur.execute(Q("SELECT sleep_at FROM sleep_logs WHERE id = ?"), (log_id,))
+    cur.execute(Q("SELECT sleep_at, user_id FROM sleep_logs WHERE id = ?"), (log_id,))
     row = fetchone(cur)
     conn.close()
 
@@ -124,6 +135,9 @@ def end_sleep(
     )
     conn.commit()
     conn.close()
+    if sync_wake:
+        from aria_core.goals.wake import sync_report
+        sync_report(row["user_id"], wake_at[:10])
     return duration
 
 
@@ -143,6 +157,188 @@ def get_open_session(user_id: str = DEFAULT_USER) -> Optional[dict]:
     row = fetchone(cur)
     conn.close()
     return row
+
+
+@transactional
+def record_wake(
+    user_id: str = DEFAULT_USER,
+    wake_at: Optional[str] = None,
+    note: Optional[str] = None,
+) -> dict:
+    """진행 중인 수면을 끝내거나, 취침 시각 없는 기상만 기록한다."""
+    wake_at = _local_stamp(wake_at or _now_iso())
+    session = get_open_session(user_id)
+    if session:
+        if datetime.fromisoformat(wake_at) < datetime.fromisoformat(_local_stamp(session["sleep_at"])):
+            raise ValueError("기상 시각은 취침 시각 이후여야 해요.")
+        duration = end_sleep(session["id"], wake_at=wake_at)
+        return {"id": session["id"], "wake_at": wake_at, "duration_minutes": duration}
+
+    existing = [row for row in list_sleep_timeline(user_id, datetime.fromisoformat(wake_at).date()) if row["kind"] == "wake"]
+    if existing:
+        from aria_core.goals.wake import sync_report
+        sync_report(user_id, wake_at[:10])
+        row = existing[0]
+        return {"id": row["id"].split(":", 1)[1], "wake_at": row["recorded_at"], "duration_minutes": row["duration_minutes"]}
+
+    log_id = str(uuid.uuid4())
+    conn = _conn()
+    cur = conn.cursor()
+    cur.execute(
+        Q("INSERT INTO wake_logs (id, user_id, wake_at, note) VALUES (?, ?, ?, ?)"),
+        (log_id, user_id, wake_at, note),
+    )
+    conn.commit()
+    conn.close()
+    from aria_core.goals.wake import sync_report
+    sync_report(user_id, wake_at[:10])
+    return {"id": log_id, "wake_at": wake_at, "duration_minutes": None}
+
+
+def list_sleep_timeline(user_id: str = DEFAULT_USER, day: Optional[date] = None) -> list[dict]:
+    """선택한 한국 날짜의 취침·기상 지점. 전날 취침한 기상도 포함한다."""
+    day = day or now_local().date()
+    start = f"{(day - timedelta(days=1)).isoformat()}T00:00:00"
+    end = f"{(day + timedelta(days=2)).isoformat()}T00:00:00"
+    conn = _conn()
+    cur = conn.cursor()
+    cur.execute(Q("""
+        SELECT 'sleep:' || id AS id, 'sleep' AS kind, '취침' AS title,
+               sleep_at AS recorded_at, NULL AS duration_minutes
+        FROM sleep_logs WHERE user_id = ? AND sleep_at >= ? AND sleep_at < ?
+        UNION ALL
+        SELECT 'wake:' || id AS id, 'wake' AS kind, '기상' AS title,
+               wake_at AS recorded_at, duration_minutes
+        FROM sleep_logs WHERE user_id = ? AND wake_at >= ? AND wake_at < ?
+        UNION ALL
+        SELECT 'wake:' || id AS id, 'wake' AS kind, '기상' AS title,
+               wake_at AS recorded_at, NULL AS duration_minutes
+        FROM wake_logs WHERE user_id = ? AND wake_at >= ? AND wake_at < ?
+        ORDER BY recorded_at, id
+    """), (user_id, start, end, user_id, start, end, user_id, start, end))
+    rows = fetchall(cur)
+    conn.close()
+    result = []
+    for row in rows:
+        try:
+            row["recorded_at"] = _local_stamp(row["recorded_at"])
+            if row["recorded_at"][:10] == day.isoformat():
+                result.append(row)
+        except (ValueError, TypeError):
+            continue
+    return sorted(result, key=lambda row: (row["recorded_at"], row["id"]))
+
+
+@transactional
+def save_reported_sleep(*, user_id: str, sleep_at: Optional[str], wake_at: Optional[str], edit: bool = False, note: str = "",
+                        target: Optional[dict] = None, sync_wake: bool = True) -> str:
+    """Record past clocks; correct only a unique session, never a guessed one."""
+    sleep_at = _local_stamp(sleep_at) if sleep_at else None
+    wake_at = _local_stamp(wake_at) if wake_at else None
+    start = datetime.fromisoformat(sleep_at) if sleep_at else None
+    end = datetime.fromisoformat(wake_at) if wake_at else None
+    if not (start or end) or (start and end and not timedelta(0) < end - start <= timedelta(days=1)):
+        raise ValueError("invalid sleep report")
+    day = (end or start).date()
+    first_day, next_day = day.isoformat() + "T00:00:00", (day + timedelta(days=1)).isoformat() + "T00:00:00"
+    conn = _conn(); cur = conn.cursor()
+    column = 'wake_at' if end else 'sleep_at'
+    cur.execute(Q(f"SELECT * FROM sleep_logs WHERE user_id = ? AND {column} >= ? AND {column} < ? ORDER BY sleep_at"), (user_id, first_day, next_day))
+    candidates = fetchall(cur)
+    if target:
+        selected = next((row for row in candidates if row['id'] == target['id']), None)
+        if selected != target:
+            conn.close(); return 'stale'
+        candidates = [selected]
+    for row in candidates:
+        if (not start or row['sleep_at'] == sleep_at) and (not end or row['wake_at'] == wake_at):
+            conn.close()
+            if end and sync_wake:
+                from aria_core.goals.wake import sync_report
+                return 'saved' if sync_report(user_id, day.isoformat()) else 'duplicate'
+            return 'duplicate'
+    if edit and len(candidates) > 1:
+        conn.close(); return 'ambiguous'
+    if edit and candidates:
+        target = candidates[0]
+        first = sleep_at or target['sleep_at']; last = wake_at or target['wake_at']
+        if first and last and not timedelta(0) < datetime.fromisoformat(last) - datetime.fromisoformat(first) <= timedelta(days=1):
+            raise ValueError("invalid corrected interval")
+        if first and last:
+            cur.execute(Q("SELECT id FROM sleep_logs WHERE user_id = ? AND id != ? AND sleep_at < ? AND (wake_at IS NULL OR wake_at > ?)"),
+                        (user_id, target['id'], last, first))
+            if cur.fetchone():
+                conn.close(); return 'overlap'
+        duration = int((datetime.fromisoformat(last) - datetime.fromisoformat(first)).total_seconds() // 60) if first and last else None
+        cur.execute(Q("UPDATE sleep_logs SET sleep_at = ?, wake_at = ?, duration_minutes = ?, sleep_type = ?, note = ? WHERE id = ? AND user_id = ?"),
+                    (first, last, duration, _sleep_type(first), note, target['id'], user_id))
+    elif start and end:
+        cur.execute(Q("SELECT id FROM sleep_logs WHERE user_id = ? AND sleep_at < ? AND (wake_at IS NULL OR wake_at > ?)"), (user_id, wake_at, sleep_at))
+        if cur.fetchone():
+            conn.close(); return 'ambiguous'
+        identity = start_sleep(user_id, sleep_at, note)
+        end_sleep(identity, wake_at, sync_wake=sync_wake)
+    elif end:
+        cur.execute(Q("SELECT * FROM wake_logs WHERE user_id = ? AND wake_at >= ? AND wake_at < ? ORDER BY wake_at"), (user_id, first_day, next_day))
+        wakes = fetchall(cur)
+        if any(row['wake_at'] == wake_at for row in wakes):
+            conn.close()
+            from aria_core.goals.wake import sync_report
+            return 'saved' if sync_report(user_id, day.isoformat()) else 'duplicate'
+        if edit and len(wakes) > 1:
+            conn.close(); return 'ambiguous'
+        if edit and wakes:
+            cur.execute(Q("UPDATE wake_logs SET wake_at = ?, note = ? WHERE id = ? AND user_id = ?"), (wake_at, note, wakes[0]['id'], user_id))
+            conn.commit(); conn.close()
+            from aria_core.goals.wake import sync_report
+            sync_report(user_id, day.isoformat())
+            return 'saved'
+        opened = get_open_session(user_id)
+        if opened:
+            delta = end - datetime.fromisoformat(opened['sleep_at'])
+            if not timedelta(0) < delta <= timedelta(days=1):
+                conn.close(); return 'ambiguous'
+            end_sleep(opened['id'], wake_at)
+        else:
+            cur.execute(Q("INSERT INTO wake_logs (id, user_id, wake_at, note) VALUES (?, ?, ?, ?)"), (str(uuid.uuid4()), user_id, wake_at, note))
+    else:
+        if get_open_session(user_id):
+            conn.close(); return 'ambiguous'
+        # A bedtime supplied after the wake completes that same record instead
+        # of leaving a new, incorrectly open sleep session.
+        cur.execute(Q("SELECT * FROM wake_logs WHERE user_id = ? AND wake_at > ? AND wake_at <= ? ORDER BY wake_at"),
+                    (user_id, sleep_at, (start + timedelta(days=1)).isoformat(timespec='seconds')))
+        wakes = fetchall(cur)
+        if len(wakes) > 1:
+            conn.close(); return 'ambiguous'
+        if wakes:
+            wake_at = wakes[0]['wake_at']
+            cur.execute(Q("SELECT id FROM sleep_logs WHERE user_id = ? AND sleep_at < ? AND (wake_at IS NULL OR wake_at > ?)"), (user_id, wake_at, sleep_at))
+            if cur.fetchone():
+                conn.close(); return 'overlap'
+        identity = start_sleep(user_id, sleep_at, note)
+        if wakes:
+            end_sleep(identity, wake_at)
+            cur.execute(Q("DELETE FROM wake_logs WHERE id = ? AND user_id = ?"), (wakes[0]['id'], user_id))
+    if start and end and sync_wake:
+        cur.execute(Q("DELETE FROM wake_logs WHERE user_id = ? AND wake_at = ?"), (user_id, wake_at))
+    conn.commit(); conn.close()
+    if end and sync_wake:
+        from aria_core.goals.wake import sync_report
+        sync_report(user_id, day.isoformat())
+    return 'saved'
+
+
+def reported_sleep_targets(user_id: str, sleep_at: Optional[str], wake_at: Optional[str]) -> list[dict]:
+    day = datetime.fromisoformat(wake_at or sleep_at).date()
+    first_day, next_day = day.isoformat() + 'T00:00:00', (day + timedelta(days=1)).isoformat() + 'T00:00:00'
+    column = 'wake_at' if wake_at else 'sleep_at'
+    conn = _conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(Q(f'SELECT * FROM sleep_logs WHERE user_id = ? AND {column} >= ? AND {column} < ? ORDER BY sleep_at'), (user_id, first_day, next_day))
+        return fetchall(cur)
+    finally: conn.close()
 
 
 def list_sleep_logs(

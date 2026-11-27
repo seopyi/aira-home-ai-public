@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import date
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -17,11 +18,14 @@ from .planning_service import (
     ensure_proactive_alarms,
 )
 from .maintenance_service import build_server_diagnostics
-from .runtime import runtime_snapshot, start_runtime_services
+from .runtime import runtime_snapshot, start_runtime_services, stop_backup_worker
 from .sqlite_backup import backup_runtime_config, create_backup, list_backups
 from .usage_service import build_usage_dashboard_html, get_usage_dashboard_data
 from .web_dashboard import WEB_DIR, dashboard_html
 from .security import is_direct_local_request, is_local_management_path
+from .daily_plan_api import router as daily_plan_router
+from .shopping_api import router as shopping_router
+from .reflections_api import router as reflections_router
 
 from .api_router import api_router  # noqa: E402
 from .finance_service import is_finance_request, require_finance_access, router as finance_router
@@ -38,7 +42,10 @@ async def lifespan(_: FastAPI):
     start_runtime_services()
     from .routine_scheduler import start as start_routine_scheduler
     start_routine_scheduler()
-    yield
+    try:
+        yield
+    finally:
+        stop_backup_worker()
 
 
 app = FastAPI(
@@ -62,6 +69,9 @@ async def private_uncached_responses(request, call_next):
 
 
 app.include_router(api_router)
+app.include_router(daily_plan_router)
+app.include_router(shopping_router)
+app.include_router(reflections_router)
 app.include_router(finance_router)
 app.mount("/web-assets", StaticFiles(directory=WEB_DIR), name="web-assets")
 
@@ -110,6 +120,9 @@ def capabilities() -> dict[str, object]:
             "alarm-storage",
             "sleep-and-lifelog",
             "chat-history",
+            "life-understanding",
+            "life-record-correction",
+            "personal-life-expressions",
             "usage-stats",
             "time-aware-planning",
             "background-alarm-runtime",
@@ -423,13 +436,28 @@ def server_capture(request: Request, payload: dict[str, object] = Body(...)) -> 
                         lambda: _capture_once(text, user_id, source))
 
 
+@app.post("/server/capture/recover-life")
+def server_recover_life_capture(payload: dict[str, object] = Body(...)) -> dict[str, object]:
+    from .life_recovery import recover_capture
+
+    try:
+        recorded_on = date.fromisoformat(str(payload.get("recorded_on") or ""))
+    except ValueError as exc:
+        raise HTTPException(422, "원래 입력 날짜를 YYYY-MM-DD로 보내 주세요.") from exc
+    return recover_capture(str(payload.get("user_id") or "default"),
+                           str(payload.get("text") or "").strip(), recorded_on)
+
+
 def _capture_once(text: str, user_id: str, source: str) -> dict:
 
     nlp = nlp_parse(text)
     result = respond_to_user_text(text, user_id=user_id)
     if result.get("reason") == "server_fast_error":
         raise HTTPException(status_code=500, detail="캡처를 저장하지 못했어요. 다시 시도해 주세요.")
-    if not result.get("mutated"):
+    intent = result.get("intent")
+    if intent in {"life_clarify", "sleep_clarify", "sleep_select", "life_error"}:
+        return {"ok": True, "saved": False, "intent": intent, "answer": result.get("answer")}
+    if not result.get("mutated") and intent != "sleep_record":
         from aria_core.db.calendar import add_task
 
         memo_id = add_task(user_id=user_id, title=f"[캡처] {text}")
@@ -481,16 +509,12 @@ def add_routine(payload: dict[str, object] = Body(...)) -> dict[str, object]:
 
 
 @app.delete("/server/routines/{routine_id}")
-def delete_routine(routine_id: str) -> dict[str, object]:
-    try:
-        from aria_core.db.connection import get_conn
-        conn = get_conn()
-        cur = conn.execute("DELETE FROM daily_routines WHERE id = ?", (routine_id,))
-        conn.commit()
-        conn.close()
-        return {"ok": cur.rowcount > 0}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
+def delete_routine(routine_id: str, user_id: str = "default") -> dict[str, object]:
+    from aria_core.db.routines import delete_routine as delete_owned_routine
+
+    if not delete_owned_routine(routine_id, user_id):
+        raise HTTPException(404, "루틴을 찾을 수 없어요.")
+    return {"ok": True}
 
 
 @app.get("/server/routines/scheduler/status")

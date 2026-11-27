@@ -11,6 +11,28 @@ CREATE TABLE IF NOT EXISTS users (
     created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
 );
 
+-- 출처를 확인한 명언과 사용자별 노출 이력. 앱 재설치와 서버 재시작에도 반복하지 않는다.
+CREATE TABLE IF NOT EXISTS daily_quotes (
+    id TEXT PRIMARY KEY,
+    text TEXT NOT NULL UNIQUE,
+    author TEXT NOT NULL,
+    work TEXT NOT NULL,
+    reference TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    original_text TEXT NOT NULL,
+    translation_note TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_quote_deliveries (
+    user_id TEXT NOT NULL,
+    delivery_date TEXT NOT NULL,
+    quote_id TEXT NOT NULL,
+    delivered_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, delivery_date),
+    UNIQUE (user_id, quote_id),
+    FOREIGN KEY (quote_id) REFERENCES daily_quotes(id)
+);
+
 -- 일정 (events)
 CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY,
@@ -57,12 +79,17 @@ CREATE TABLE IF NOT EXISTS tracked_goals (
     title TEXT NOT NULL,
     description TEXT,
     source TEXT DEFAULT 'conversation',
+    supplement_names TEXT NOT NULL DEFAULT '[]',
     source_ref TEXT,
     target_at TEXT,
     status TEXT NOT NULL DEFAULT 'active',
     progress_percent INTEGER DEFAULT 0,
     reminder_enabled INTEGER DEFAULT 0,
     reminder_interval_days INTEGER DEFAULT 3,
+    reminder_weekdays TEXT NOT NULL DEFAULT '[]',
+    starts_on TEXT,
+    ends_on TEXT,
+    reminder_kind TEXT NOT NULL DEFAULT 'gentle',
     preferred_time TEXT DEFAULT '19:00',
     next_reminder_at TEXT,
     reminder_delivery_mode TEXT NOT NULL DEFAULT 'notification',
@@ -88,6 +115,9 @@ CREATE TABLE IF NOT EXISTS goal_checkins (
     note TEXT,
     progress_percent INTEGER,
     event_type TEXT NOT NULL DEFAULT 'checkin',
+    recorded_on TEXT,
+    checked_at TEXT,
+    performed_at TEXT,
     created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
     FOREIGN KEY (goal_id) REFERENCES tracked_goals(id),
     FOREIGN KEY (user_id) REFERENCES users(id)
@@ -95,6 +125,25 @@ CREATE TABLE IF NOT EXISTS goal_checkins (
 
 CREATE INDEX IF NOT EXISTS idx_goal_checkins_goal_created
     ON goal_checkins(goal_id, created_at);
+
+-- Date-specific tasks, separate from recurring practices.
+CREATE TABLE IF NOT EXISTS daily_plan_items (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    planned_for TEXT NOT NULL,
+    title TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    completed_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_daily_plan_user_day ON daily_plan_items(user_id, planned_for);
+
+-- Short delivery lease prevents two alarm workers from nudging the same practice.
+CREATE TABLE IF NOT EXISTS goal_delivery_claims (
+    goal_id TEXT PRIMARY KEY,
+    token TEXT NOT NULL,
+    claimed_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS home_settings (
     user_id TEXT PRIMARY KEY,
@@ -147,6 +196,16 @@ CREATE INDEX IF NOT EXISTS idx_alarms_trigger ON alarms(trigger_at, is_triggered
 CREATE UNIQUE INDEX IF NOT EXISTS idx_alarms_user_dedupe
     ON alarms(user_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
 
+-- 취침 시각을 모르는 기상 기록 (수면 시간 통계와 분리)
+CREATE TABLE IF NOT EXISTS wake_logs (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    wake_at TEXT NOT NULL,
+    note TEXT,
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+CREATE INDEX IF NOT EXISTS idx_wake_logs_user ON wake_logs(user_id, wake_at);
+
 -- 수면 기록
 CREATE TABLE IF NOT EXISTS sleep_logs (
     id TEXT PRIMARY KEY,
@@ -180,11 +239,38 @@ CREATE TABLE IF NOT EXISTS water_logs (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
     recorded_at TEXT NOT NULL,
+    amount_ml INTEGER,
     created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
     FOREIGN KEY (user_id) REFERENCES users(id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_water_logs_user_recorded ON water_logs(user_id, recorded_at);
+
+-- Interpretation receipts reference the existing domain records. Plans and
+-- observations stay distinct and revisions retain the original user evidence.
+CREATE TABLE IF NOT EXISTS life_observations (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    title TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    reported_at TEXT NOT NULL,
+    source_text TEXT NOT NULL,
+    details_json TEXT NOT NULL,
+    refs_json TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_life_observations_day ON life_observations(user_id, occurred_at, kind);
+
+CREATE TABLE IF NOT EXISTS life_expression_aliases (
+    user_id TEXT NOT NULL,
+    expression TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    source_text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, expression)
+);
 
 -- 운동 기록
 CREATE TABLE IF NOT EXISTS exercise_logs (
@@ -220,9 +306,12 @@ CREATE TABLE IF NOT EXISTS journal_entries (
     user_id TEXT NOT NULL,
     entry_date TEXT NOT NULL,
     content TEXT NOT NULL,
+    english_content TEXT NOT NULL DEFAULT '',
     mood TEXT,
     mood_score INTEGER,
     tags TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT,
     created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
     FOREIGN KEY (user_id) REFERENCES users(id)
 );

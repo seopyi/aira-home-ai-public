@@ -277,16 +277,28 @@ def handle_pending(text: str, user_id: str) -> tuple[str, str, bool] | None:
         item = _pending.get(user_id)
         if not item:
             recent = _recent_alarms.get(user_id)
+            intent = "alarm_update"
+            if not recent:
+                from . import command_plan
+                context = command_plan._recent.get(user_id)
+                if context and context.get("domain") == "event" and len(context.get("rows", [])) == 1:
+                    recent = {"row": context["rows"][0], "expires": context["expires"]}
+                    intent = "event_update"
             if not recent or recent["expires"] <= time.monotonic() or not re.match(r"아니(?:요|야)?[,\s]", text) or not temporal_followup(text):
                 if not _YES.fullmatch(text):
                     _recent_alarms.pop(user_id, None)
                 return None
             row = recent["row"]
-            item = {"proposal": Proposal("alarm_update", row["title"], ""), "text": row["trigger_at"][:10] + " " + row["trigger_at"][11:16], "candidates": [row], "expires": time.monotonic()+600}
+            current_rows = list_events(user_id=user_id) if intent == "event_update" else list_alarms(user_id=user_id)
+            current = next((candidate for candidate in current_rows if candidate["id"] == row["id"]), None)
+            if not current or _version(current) != _version(row):
+                return "local_stale", "해당 항목이 이미 변경됐어요. 이름과 시간을 다시 말씀해 주세요.", False
+            stamp = row["start_at"] if intent == "event_update" else row["trigger_at"]
+            item = {"proposal": Proposal(intent, row["title"], ""), "text": stamp[:10] + " " + stamp[11:16], "candidates": [row], "expires": time.monotonic()+600}
             _pending[user_id] = item
             # ISO dates are parsed separately below; subsequent preview uses a
             # Korean date which the ordinary parser already understands.
-            old = datetime.fromisoformat(row["trigger_at"])
+            old = datetime.fromisoformat(stamp)
             item["text"] = f"{old.month}월 {old.day}일 {old.hour}시 {old.minute}분"
         if item["expires"] <= time.monotonic():
             _pending.pop(user_id, None)
@@ -312,6 +324,8 @@ def handle_pending(text: str, user_id: str) -> tuple[str, str, bool] | None:
                 item["text"] = f"{dt.month}월 {dt.day}일 {dt.hour}시 {dt.minute}분 {rest}{duration}"
                 return "local_confirm", f"'{item['proposal'].subject}' 요청을 {dt.month}월 {dt.day}일 {dt:%H:%M}로 정정했어요. 진행할까요?", False
         selection = re.fullmatch(r"(첫|두|세|네|다섯|마지막|\d+)\s*(?:번째|번)?\s*(?:거|꺼|것|할일|일정)?[.!?]*", text.strip())
+        if _YES.fullmatch(text):
+            selection = None
         name = re.sub(r"\s+", "", text).strip(".!?")
         named = [i for i,row in enumerate(item["candidates"]) if re.sub(r"\s+", "", row["title"]) == name]
         if not _YES.fullmatch(text) and not selection and len(named) != 1:
@@ -344,7 +358,12 @@ def handle_pending(text: str, user_id: str) -> tuple[str, str, bool] | None:
 
 
 def handle(text: str, user_id: str, session_id: str | None = None) -> tuple[str, str, bool] | None:
-    proposal = interpret(text, user_id, session_id)
+    list_removal = re.fullmatch(
+        r"(.+?)\s*할\s*일(?:은|는|을|를)?\s*(?:목록에서)\s*(?:좀\s*)?(?:내려|빼)\s*(?:줘|주세요|줄래)[.!?]*", text,
+    )
+    # This explicit, bounded phrase supplies both operation and literal subject.
+    # Keep the ordinary candidate selection/confirmation and version validation.
+    proposal = Proposal("task_delete", list_removal[1], "") if list_removal else interpret(text, user_id, session_id)
     if not proposal:
         return None
     # A copied clause can still contain conversational filler. Keep its literal

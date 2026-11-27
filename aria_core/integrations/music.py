@@ -99,10 +99,10 @@ def _send_ipc(command: dict) -> bool:
             win32file.WriteFile(handle, data)
             win32file.CloseHandle(handle)
         else:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.connect(_IPC_PATH)
-            sock.sendall((json.dumps(command) + "\n").encode())
-            sock.close()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.1)
+                sock.connect(_IPC_PATH)
+                sock.sendall((json.dumps(command) + "\n").encode())
         return True
     except Exception as e:
         logger.debug("IPC 명령 실패: %s", e)

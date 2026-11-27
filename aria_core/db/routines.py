@@ -60,6 +60,23 @@ def delete_routine_by_title(user_id: str, title_hint: str) -> int:
     return cur.rowcount
 
 
+def delete_routine(routine_id: str, user_id: str) -> bool:
+    """Delete only the requested user's routine, including disabled entries."""
+    from .connection import Q
+
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            Q("DELETE FROM daily_routines WHERE id = ? AND user_id = ?"),
+            (routine_id, user_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
 def disable_all_routines(user_id: str) -> int:
     conn = get_conn()
     cur = conn.execute(

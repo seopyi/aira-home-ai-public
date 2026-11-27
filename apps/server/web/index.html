@@ -2,117 +2,63 @@
 <html lang="ko">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#182841">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f5f4ef">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <link rel="manifest" href="/web-assets/manifest.json">
-  <link rel="icon" href="/web-assets/icon.svg">
+  <meta name="description" content="아리아와 함께 쌓아가는 나의 하루. 일기와 회고, 생활 기록을 한곳에서.">
   <title>ARIA · 나의 하루</title>
-  <style>
-    *{box-sizing:border-box}body{margin:0;background:#f4f5f8;color:#182841;font:16px/1.6 system-ui,-apple-system,sans-serif}
-    main{max-width:1060px;margin:auto;padding:36px 22px 70px}header{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:26px}
-    h1{font-size:32px;margin:0;letter-spacing:-1px}h2{font-size:19px;margin:0 0 14px}.eyebrow{font-size:12px;font-weight:700;letter-spacing:3px;color:#66778e}
-    .status{font-size:13px;color:#517160;text-align:right}.muted{color:#66778e;font-size:14px}.card{background:white;border:1px solid #e1e5ec;border-radius:20px;padding:24px}
-    .capture{margin-bottom:22px}label{display:block;font-weight:650;margin-bottom:9px}textarea,input{font:inherit;border:1px solid #d2d9e3;border-radius:12px;padding:13px;color:inherit;background:#fafbfd}
-    textarea{width:100%;resize:vertical;min-height:98px}textarea:focus,input:focus{outline:2px solid #75bfae;outline-offset:2px}
-    button{font:inherit;font-weight:650;cursor:pointer;border:0;border-radius:12px;padding:11px 18px;background:#182841;color:white}button.secondary{background:#eaf0f5;color:#182841}
-    button:disabled{opacity:.55;cursor:wait}.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px}.hint{margin:10px 0;color:#66778e;font-size:13px}
-    #answer{white-space:pre-wrap;margin-top:18px;padding:16px;border-radius:12px;background:#eef7f3;display:none}#answer.error{background:#fff0ec;color:#934938}
-    .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}.count{float:right;font-size:13px;background:#eef1f6;padding:2px 9px;border-radius:20px}
-    ul{list-style:none;padding:0;margin:0}li{border-top:1px solid #edf0f4;padding:13px 0;overflow-wrap:anywhere}.item-title{display:block;font-weight:600}.item-meta{display:block;font-size:13px;color:#66778e}
-    .task-row{display:flex;align-items:center;justify-content:space-between;gap:12px}.task-row button{font-size:12px;padding:7px 10px;flex-shrink:0}.empty{color:#8893a3;font-size:14px;padding:22px 0}
-    details{margin-top:24px;font-size:13px;color:#66778e}details input{width:180px;margin:12px 8px 0 0;padding:8px}summary{cursor:pointer}footer{margin-top:28px;color:#66778e;font-size:13px}
-    @media(max-width:740px){main{padding:24px 16px 48px}.grid{grid-template-columns:1fr}.card{padding:20px}h1{font-size:27px}header{align-items:flex-start}.status{max-width:150px}}
-  </style>
+  <link rel="icon" href="/web-assets/icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/web-assets/manifest.json">
+  <link rel="stylesheet" href="/web-assets/style.css">
+  <script type="module" src="/web-assets/app.js"></script>
 </head>
-<body><main>
-  <header><div><div class="eyebrow">ARIA HOME</div><h1>말로 기록하는 나의 하루</h1></div><div id="status" class="status" role="status">서버 연결 중…</div></header>
-  <section class="card capture">
-    <form id="command-form">
-      <label for="command">무엇을 기억할까요?</label>
-      <textarea id="command" placeholder="내일 오후 3시부터 4시까지 병원 일정 등록해줘" required maxlength="2000"></textarea>
-      <p class="hint">일정 · 할 일 · 알람 · 메모를 말하거나 입력하세요. 휴대폰 키보드의 마이크로도 입력할 수 있어요.</p>
-      <div class="actions"><button id="send" type="submit">ARIA에게 요청</button><button id="refresh" class="secondary" type="button">새로고침</button></div>
-    </form>
-    <div id="answer" role="status" aria-live="polite"></div>
+<body>
+<main>
+  <header class="site-header">
+    <a class="brand" href="#journal" aria-label="아리아 하루 기록"><span class="brand-mark" aria-hidden="true">a</span><span>ARIA<span class="brand-caption">나의 하루</span></span></a>
+    <nav aria-label="주요 메뉴"><a href="#journal" id="journal-nav" aria-current="page">하루 기록</a><a href="#schedule" id="schedule-nav">일정 · 할 일</a></nav>
+    <div id="status" class="connection" role="status">연결 확인 중</div>
+  </header>
+  <div id="auth-notice" class="notice" role="alert" hidden>로그인이 만료됐어요. 작성 중인 글의 임시 저장 상태를 확인해 주세요. <a href="/web#journal">다시 로그인</a></div>
+
+  <section id="journal-view" aria-labelledby="journal-heading">
+    <div class="page-heading"><div><p class="eyebrow">MY DAILY JOURNAL</p><h1 id="journal-heading">오늘의 나를 남기는 시간</h1><p class="intro">잘 쓴 글보다, 있는 그대로의 하루면 충분해요.</p></div><span class="quiet-note">하루 한 장, 나의 속도로</span></div>
+    <div class="date-toolbar" aria-label="기록 날짜 선택">
+      <div class="date-navigation"><button id="previous-day" class="icon-button" aria-label="이전 날짜">←</button><label for="journal-date" class="sr-only">기록 날짜</label><input type="date" id="journal-date"><button id="next-day" class="icon-button" aria-label="다음 날짜">→</button><span id="day-label"></span></div>
+      <div class="date-shortcuts"><button id="yesterday" class="subtle">어제</button><button id="today" class="subtle">오늘</button></div>
+    </div>
+    <div class="journal-layout">
+      <section class="card writing-card" aria-label="일기 작성">
+        <div class="paper-heading"><div><p class="eyebrow" id="paper-date"></p><h2>하루 기록</h2></div><span class="paper-symbol" aria-hidden="true">✦</span></div>
+        <div class="journal-editors">
+          <div class="journal-editor">
+            <label for="journal-content">한글 일기</label>
+            <textarea id="journal-content" maxlength="100000" disabled placeholder="오늘은 어떤 하루였나요?&#10;&#10;기억하고 싶은 순간이나 마음에 남은 생각부터 편하게 적어 보세요."></textarea>
+          </div>
+          <div class="journal-editor">
+            <label for="journal-english-content">영어 일기</label>
+            <textarea id="journal-english-content" lang="en" spellcheck="true" autocapitalize="sentences" maxlength="100000" disabled placeholder="Write about your day in English."></textarea>
+          </div>
+        </div>
+        <div class="prompts"><span>첫 문장이 어렵다면</span><button type="button" data-prompt="오늘 기억하고 싶은 순간">기억하고 싶은 순간</button><button type="button" data-prompt="오늘의 나에게 해주고 싶은 말">나에게 한마디</button><button type="button" data-prompt="내일은 이렇게 보내고 싶다">내일의 작은 바람</button></div>
+        <div id="conflict" class="notice conflict" hidden><p>다른 화면에서 이 날짜의 글이 바뀌었어요. 내용을 확인한 뒤 선택해 주세요.</p><details><summary>서버에 저장된 글 보기</summary><div class="journal-editors conflict-editors"><div><strong>한글 일기</strong><pre id="server-content"></pre></div><div><strong>영어 일기</strong><pre id="server-english-content" lang="en"></pre></div></div></details><div class="actions"><button id="keep-mine" class="secondary">현재 글로 저장</button><button id="use-server" class="secondary">서버 글 이어쓰기</button></div></div>
+        <div class="editor-footer"><div><span id="save-status" role="status" aria-live="polite">기록을 불러오고 있어요…</span><span id="character-count" class="character-count">0자</span></div><div class="actions"><button id="download-entry" class="subtle" disabled>글 내려받기</button><button id="save-entry" disabled>저장하기</button></div></div>
+        <p class="save-hint">입력을 멈추면 자동 저장돼요. 일기 본문은 그대로 보관하며 아리아 명령으로 실행하지 않아요.</p>
+      </section>
+      <aside>
+        <section class="card context-card" aria-labelledby="context-heading"><div class="section-heading"><h2 id="context-heading">하루의 발자취</h2><button id="refresh-context" class="subtle small">새로고침</button></div><p class="hint">아리아에 남긴 생활 기록을 돌아보세요.</p><ul id="day-context" class="activity-list"><li class="empty">기록을 확인하고 있어요…</li></ul></section>
+        <section class="card history-card" aria-labelledby="history-heading"><h2 id="history-heading">지난 기록</h2><ul id="journal-history" class="history-list"><li class="empty">지난 기록을 불러오는 중…</li></ul><button id="more-history" class="subtle full-width" hidden>이전 기록 더 보기</button></section>
+      </aside>
+    </div>
   </section>
-  <div class="grid">
-    <section class="card"><h2>다가오는 일정 <span id="event-count" class="count">0</span></h2><ul id="events"></ul></section>
-    <section class="card"><h2>할 일과 메모 <span id="task-count" class="count">0</span></h2><ul id="tasks"></ul></section>
-    <section class="card"><h2>예정 알람 <span id="alarm-count" class="count">0</span></h2><ul id="alarms"></ul></section>
-  </div>
-  <details><summary>사용자 설정</summary><label for="user-id" class="hint">PC 음성과 앱의 사용자 ID가 같아야 같은 기록이 보여요.</label><input id="user-id" value="default" autocomplete="off"><button id="apply-user" class="secondary">적용</button></details>
-  <footer>최근 30일의 일정과 알람을 표시하고 8초마다 갱신합니다. 홈 화면에 추가하면 바로 열 수 있어요.<br>서버가 실행 중일 때 등록과 조회가 가능합니다. 이 화면은 휴대폰의 백그라운드 알람을 울리지는 않아요.</footer>
+
+  <section id="schedule-view" aria-labelledby="schedule-heading" hidden>
+    <div class="page-heading"><div><p class="eyebrow">MY EVERYDAY</p><h1 id="schedule-heading">다가오는 나의 하루</h1><p class="intro">일정과 할 일을 아리아에게 이야기해 주세요.</p></div></div>
+    <section class="card capture"><form id="command-form"><label for="command">무엇을 기억할까요?</label><textarea id="command" placeholder="내일 오후 3시부터 4시까지 병원 일정 등록해줘" required maxlength="2000"></textarea><p class="hint">일정 · 할 일 · 알람 · 메모를 입력하세요.</p><div class="actions"><button id="send" type="submit">ARIA에게 요청</button><button id="refresh" class="secondary" type="button">새로고침</button></div></form><div id="answer" role="status" aria-live="polite" hidden></div></section>
+    <div class="schedule-grid"><section class="card"><h2>다가오는 일정 <span id="event-count" class="count">0</span></h2><ul id="events"></ul></section><section class="card"><h2>할 일과 메모 <span id="task-count" class="count">0</span></h2><ul id="tasks"></ul></section><section class="card"><h2>예정 알람 <span id="alarm-count" class="count">0</span></h2><ul id="alarms"></ul></section></div>
+    <p class="hint">최근 30일의 일정과 알람을 표시해요. 이 화면은 휴대폰의 백그라운드 알람을 울리지는 않아요.</p>
+  </section>
+  <footer><span>ARIA HOME · 차곡차곡 쌓이는 나의 하루</span><details><summary>사용자 설정</summary><label for="user-id" class="hint">PC 음성과 앱의 사용자 ID가 같아야 같은 기록이 보여요.</label><input id="user-id" value="default" maxlength="128" autocomplete="off"><button id="apply-user" class="secondary">적용</button><span id="user-message" role="status"></span></details></footer>
 </main>
-<script>
-  'use strict';
-  const $ = id => document.getElementById(id);
-  let userId = localStorage.getItem('aria-user') || 'default';
-  let sessionId = crypto.randomUUID ? crypto.randomUUID() : String(Date.now());
-  let busy = false, refreshing = false, pendingSubmission = null;
-  $('user-id').value = userId;
-  async function api(path, options = {}) {
-    const response = await fetch(path, {cache:'no-store', ...options});
-    if (!response.ok) throw new Error(`서버 응답 오류 (${response.status})`);
-    return response.json();
-  }
-  function say(text, error = false) {
-    $('answer').textContent = text; $('answer').style.display = 'block'; $('answer').classList.toggle('error', error);
-  }
-  function when(iso) {
-    if (!iso) return '';
-    // Stored dates use Korea local time even when the device is elsewhere.
-    const date = new Date(/[zZ]|[+-]\d\d:\d\d$/.test(iso) ? iso : iso + '+09:00');
-    return Number.isNaN(date.getTime()) ? iso : new Intl.DateTimeFormat('ko-KR', {timeZone:'Asia/Seoul',month:'short',day:'numeric',weekday:'short',hour:'numeric',minute:'2-digit'}).format(date);
-  }
-  function render(id, items, meta, empty) {
-    const list = $(id); list.replaceChildren();
-    $(id === 'events' ? 'event-count' : id === 'tasks' ? 'task-count' : 'alarm-count').textContent = items.length;
-    if (!items.length) { const row = document.createElement('li'); row.className = 'empty'; row.textContent = empty; list.append(row); return; }
-    items.forEach(item => {
-      const row = document.createElement('li'), content = document.createElement('div'), title = document.createElement('span'), detail = document.createElement('span');
-      title.className = 'item-title'; title.textContent = item.title;
-      detail.className = 'item-meta'; detail.textContent = meta(item);
-      content.append(title, detail); row.append(content);
-      if (id === 'tasks') {
-        row.className = 'task-row'; const done = document.createElement('button'); done.className = 'secondary'; done.textContent = '완료';
-        done.addEventListener('click', async () => {done.disabled = true; try {await api('/api/tasks/' + encodeURIComponent(item.id) + '/done', {method:'PATCH'}); await refresh();} catch(e) {say(e.message, true); done.disabled = false;}}); row.append(done);
-      }
-      list.append(row);
-    });
-  }
-  async function refresh() {
-    if (refreshing) return;
-    refreshing = true;
-    try {
-      const uid = encodeURIComponent(userId);
-      const [events, tasks, alarms] = await Promise.all([api('/api/events?days=30&user_id='+uid), api('/api/tasks?user_id='+uid), api('/api/alarms?days=30&user_id='+uid)]);
-      render('events', events, item => when(item.start_at) + (item.end_at ? ' → ' + when(item.end_at) : '') + (item.location ? ' · '+item.location : ''), '예정된 일정이 없어요.');
-      render('tasks', tasks, item => item.due_at ? '기한 '+when(item.due_at) : '기한 없음', '남은 할 일이 없어요.');
-      render('alarms', alarms, item => when(item.trigger_at) + (item.delivery_mode === 'alarm' ? ' · 소리 알람' : ' · 알림'), '예정된 알람이 없어요.');
-      $('status').textContent = '연결됨 · '+new Date().toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit'});
-    } catch(e) { $('status').textContent = '연결 끊김 · 다시 연결해 주세요'; }
-    finally { refreshing = false; }
-  }
-  $('command-form').addEventListener('submit', async event => {
-    event.preventDefault(); if (busy || !$('command').value.trim()) return;
-    busy = true; $('send').disabled = true; say('요청을 확인하고 있어요…');
-    const text = $('command').value.trim();
-    try {
-      if (!pendingSubmission || pendingSubmission.text !== text || pendingSubmission.owner !== userId) {
-        pendingSubmission = {text,owner:userId,id:globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`};
-      }
-      const result = await api('/server/assistant/respond', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user_text:text,user_id:userId,session_id:sessionId,request_id:pendingSubmission.id})});
-      pendingSubmission = null;
-      say(result.answer || '요청을 처리하지 못했어요. 내용을 다시 확인해 주세요.', !result.handled);
-      if (result.handled) $('command').value = '';
-      await refresh();
-    } catch(e) {say('응답을 확인하지 못했어요. 목록에서 저장 여부를 확인한 뒤 다시 요청해 주세요.', true);}
-    finally {busy = false; $('send').disabled = false;}
-  });
-  $('refresh').addEventListener('click', refresh);
-  $('apply-user').addEventListener('click', () => {userId = $('user-id').value.trim() || 'default'; localStorage.setItem('aria-user',userId); sessionId = String(Date.now()); refresh();});
-  document.addEventListener('visibilitychange', () => {if (!document.hidden) refresh();});
-  setInterval(() => {if (!document.hidden) refresh();},8000); refresh();
-</script>
-</body></html>
+</body>
+</html>

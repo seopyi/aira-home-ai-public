@@ -138,14 +138,22 @@ def register_token(
     return rid
 
 
-def unregister_token(token: str) -> None:
-    """토큰 비활성화 (디바이스 로그아웃 / 앱 삭제 시)"""
+def unregister_token(token: str, user_id: str | None = None) -> bool:
+    """Deactivate an owned token; internal invalid-token cleanup may omit user."""
     from aria_core.db.connection import get_conn, Q
     conn = get_conn()
-    cur = conn.cursor()
-    cur.execute(Q("UPDATE device_tokens SET is_active=0 WHERE token=?"), (token,))
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        sql = "UPDATE device_tokens SET is_active=0 WHERE token=?"
+        params = [token]
+        if user_id is not None:
+            sql += " AND user_id=?"
+            params.append(user_id)
+        cur.execute(Q(sql), params)
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
 
 
 def get_user_tokens(user_id: str = DEFAULT_USER) -> list[str]:
@@ -192,7 +200,8 @@ def send_push(
             ),
             apns=messaging.APNSConfig(
                 payload=messaging.APNSPayload(
-                    aps=messaging.Aps(sound=sound, badge=1)
+                    aps=messaging.Aps(sound=sound, badge=1,
+                                      category="ARIA_PRACTICE" if (data or {}).get("alarm_type") == "goal_nudge" else None)
                 )
             ),
             data={k: str(v) for k, v in (data or {}).items()},
@@ -258,7 +267,8 @@ def send_multicast(
             notification=messaging.Notification(title=title, body=body),
             android=messaging.AndroidConfig(priority="high"),
             apns=messaging.APNSConfig(
-                payload=messaging.APNSPayload(aps=messaging.Aps(sound="default", badge=1))
+                payload=messaging.APNSPayload(aps=messaging.Aps(sound="default", badge=1,
+                    category="ARIA_PRACTICE" if (data or {}).get("alarm_type") == "goal_nudge" else None))
             ),
             data={k: str(v) for k, v in (data or {}).items()},
             tokens=tokens,
@@ -355,6 +365,10 @@ class FCMSender:
             title = "🌙 취침 브리핑"
             body = str(alarm.get("title") or "자기 전 브리핑을 확인해 주세요.")
             route = route or "briefing"
+        elif alarm_type == "goal_nudge":
+            title = "오늘의 작은 실천"
+            body = str(extra.get("message") or "오늘도 나를 위한 시간을 잠깐 가져볼까요?")
+            route = "goals"
         else:
             title = "⏰ 알림" if delivery_mode == "notification" else "⏰ 알람"
             body = str(alarm.get("title") or "설정한 시간이 되었어요.")
@@ -370,6 +384,8 @@ class FCMSender:
             "task_id": task_id,
             "route": route,
             "trigger_at": str(alarm.get("trigger_at") or ""),
+            "user_id": str(alarm.get("user_id") or self.user_id),
+            "action": "open_" + route,
         }
         for key, value in extra.items():
             if key not in data and value is not None:

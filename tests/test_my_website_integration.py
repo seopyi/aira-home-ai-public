@@ -110,6 +110,7 @@ class MyWebsiteIntegrationTests(unittest.TestCase):
 
     def test_briefing_does_not_count_notes_as_unfinished_tasks(self):
         with (
+            patch.object(agenda_service, "daily_plan_briefing", return_value=""),
             patch.object(agenda_service, "list_events", return_value=[]),
             patch.object(agenda_service, "list_alarms", return_value=[]),
             patch.object(agenda_service, "get_sleep_stats", return_value={}),

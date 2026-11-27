@@ -12,7 +12,7 @@ from tests.test_support import ensure_test_import_paths
 
 ensure_test_import_paths()
 
-from voice_assistant import _OWNER_ENROLL_TRIGGER, _assistant_answer, _wait_for_tts_playback  # noqa: E402
+from voice_assistant import _OWNER_ENROLL_TRIGGER, _assistant_answer, _wait_for_tts_playback, _wait_for_voice_result  # noqa: E402
 from wake_word_listener import WakeWordListener  # noqa: E402
 from voice_profiles import VoiceProfileManager  # noqa: E402
 
@@ -52,6 +52,36 @@ class VoiceFlowContractTests(unittest.TestCase):
         self.assertTrue(result[0])
         self.assertIs(result[1], audio)
         stream.assert_called_once()
+
+    def test_interruption_discards_response_that_only_finishes_after_capture(self) -> None:
+        spoken = []
+        capture = np.ones(3200, dtype=np.float32)
+        started = threading.Event()
+        release = threading.Event()
+        worker_finished = threading.Event()
+
+        def fetch(cancelled):
+            started.set()
+            try:
+                release.wait(2)
+                if not cancelled():
+                    spoken.append("late client action")
+                return "늦은 답변"
+            finally:
+                worker_finished.set()
+
+        def watch(_worker, *, during_playback, on_interrupt):
+            self.assertFalse(during_playback)
+            self.assertTrue(started.wait(2))
+            on_interrupt()
+            return True, capture
+
+        result, audio = _wait_for_voice_result(fetch, watch)
+        self.assertIsNone(result)
+        self.assertIs(audio, capture)
+        release.set()
+        self.assertTrue(worker_finished.wait(2))
+        self.assertEqual(spoken, [])
 
     def test_owner_enrollment_phrases_are_recognized(self) -> None:
         phrases = [

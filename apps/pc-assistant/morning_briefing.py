@@ -45,18 +45,21 @@ def generate_briefing(user_id: str = "default") -> str:
     date_str = f"{now.month}월 {now.day}일 {weekday_ko[now.weekday()]}"
 
     parts: list[str] = [f"{greeting} {date_str}입니다."]
+    from aria_core.db.daily_plan import briefing as daily_plan_briefing
+    if plan := daily_plan_briefing(user_id):
+        parts.append(plan)
 
     # ── 컨디션 스코어 ───────────────────────────────────────────────────────
     try:
         from condition_score import get_today_score
         score = get_today_score(user_id)
-        if score.sleep_hours > 0:
+        if score.total is not None and score.sleep_hours > 0:
             parts.append(
                 f"어제 {score.sleep_hours:.1f}시간 주무셨고, "
                 f"오늘 컨디션은 {score.total}점({score.label})이에요. {score.emoji}"
             )
         else:
-            parts.append(f"오늘 컨디션 스코어는 {score.total}점이에요.")
+            parts.append("오늘 완료된 수면 기록이 없어 컨디션을 계산할 수 없어요.")
     except Exception:
         pass
 
@@ -131,7 +134,7 @@ def generate_briefing(user_id: str = "default") -> str:
     try:
         from condition_score import get_today_score
         score = get_today_score(user_id)
-        if score.total < 50:
+        if score.total is not None and score.total < 50:
             parts.append(score.advice)
         elif score.water_cups < 2:
             parts.append("오늘 물 아직 안 마셨죠? 일어나면 먼저 물 한 잔 마시는 거 추천해요.")

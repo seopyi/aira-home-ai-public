@@ -17,15 +17,15 @@ _cache: dict[tuple[str, str], tuple[float, dict]] = {}
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
-def _read(endpoint: str) -> dict | None:
-    base = os.getenv("MY_WEBSITE_URL", "http://127.0.0.1:3000").strip().rstrip("/")
+def website_url() -> str | None:
     if os.getenv("MY_WEBSITE_ENABLED", "true").lower() in {"false", "0", "off"}:
         return None
-    try:
-        valid_url = urlsplit(base).scheme in {"http", "https"}
-    except ValueError:
-        valid_url = False
-    if not valid_url:
+    return _public_link(os.getenv("MY_WEBSITE_URL", "http://127.0.0.1:3000").strip().rstrip("/"))
+
+
+def _read(endpoint: str) -> dict | None:
+    base = website_url()
+    if base is None:
         return None
     key = (base, endpoint)
     previous = _cache.get(key)
@@ -122,12 +122,33 @@ def _window(query: str) -> tuple[date, date]:
     return today, today + timedelta(days=30)
 
 
-def event_candidates(dashboard: dict, query: str) -> list[dict]:
+# Conservative interests for the personal feed. Unknown topics are omitted rather
+# than presented as personalized recommendations. No model calls are needed.
+_PERSONAL_TOPICS = re.compile(
+    r"인공지능|\bAI\b|개발|프로그래밍|소프트웨어|파이썬|python|코딩|로봇|반도체|"
+    r"테크|기술|IT\b|금융|투자|경제|주식|자본시장|핀테크|"
+    r"청년|주거|주택|임대|지원금|장려금|취업|채용|창업", re.I,
+)
+_EXCLUDED_TOPICS = re.compile(r"웨딩|결혼|혼수|신혼|wedding|bridal", re.I)
+
+
+def _personally_relevant(item: dict, *, signal: bool = False) -> bool:
+    # Match the item itself, not a broadly named source that may carry unrelated ads.
+    fields = ("title", "summary") if signal else ("name", "category")
+    text = " ".join(str(item.get(key) or "") for key in fields)
+    return not _EXCLUDED_TOPICS.search(text) and bool(_PERSONAL_TOPICS.search(text))
+
+
+def event_candidates(dashboard: dict, query: str, *, relevant_only: bool = False) -> list[dict]:
     start, end = _window(query)
     only_seminars = "세미나" in query
     only_free = "무료" in query
     results = []
     for event in _rows(dashboard, "events"):
+        if _EXCLUDED_TOPICS.search(str(event.get("name") or "") + " " + str(event.get("category") or "")):
+            continue
+        if relevant_only and not _personally_relevant(event):
+            continue
         dates = _event_dates(event)
         if not dates or dates[1] < start or dates[0] > end:
             continue
@@ -147,7 +168,7 @@ def events_text(query: str) -> str:
     dashboard = _read("/api/dashboard")
     if not dashboard or dashboard.get("mode") not in {"live", "partial"}:
         return "My website의 최신 행사 데이터를 조회하지 못했어요."
-    candidates = event_candidates(dashboard, query)
+    candidates = event_candidates(dashboard, query, relevant_only="추천" in query)
     label = "무료 세미나·컨퍼런스" if "무료" in query and "세미나" in query else "세미나·컨퍼런스" if "세미나" in query else "행사"
     if not candidates:
         return f"현재 My website에 수집된 정보에서는 요청한 기간에 해당하는 {label}를 확인하지 못했어요."
@@ -164,7 +185,7 @@ def briefing_addition() -> str:
     dashboard = _read("/api/dashboard")
     if not dashboard or dashboard.get("mode") not in {"live", "partial"}:
         return ""
-    candidates = event_candidates(dashboard, "이번 주 세미나")
+    candidates = event_candidates(dashboard, "이번 주 세미나", relevant_only=True)
     if not candidates:
         return ""
     event = candidates[0]
@@ -219,15 +240,15 @@ def site_snapshot() -> dict:
 
     sources = _rows(dashboard, "sources")
     events = _rows(dashboard, "events")
-    signals = _rows(dashboard, "signals")
-    upcoming = event_candidates(dashboard, "행사")
+    signals = [item for item in _rows(dashboard, "signals") if _personally_relevant(item, signal=True)]
+    upcoming = event_candidates(dashboard, "행사", relevant_only=True)
     healthy = sum(source.get("state") == "정상" for source in sources)
     partial = dashboard.get("mode") == "partial" or healthy < len(sources)
     result.update(
         status="partial" if partial else "connected",
-        message=(f"수집 출처 {len(sources) - healthy}개를 확인해 주세요." if healthy < len(sources)
+        message=("일부 소식은 갱신이 지연될 수 있어요." if healthy < len(sources)
                  else "일부 데이터가 아직 준비되지 않았어요." if partial
-                 else "사이트의 수집 현황을 확인했어요."),
+                 else "개발·AI·금융·주거 지원 관련 소식을 골랐어요."),
         counts={"sources_total": len(sources), "sources_healthy": healthy,
                 "events_total": len(events), "upcoming_events": len(upcoming), "signals_total": len(signals)},
     )

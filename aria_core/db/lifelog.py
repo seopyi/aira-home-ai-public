@@ -85,7 +85,7 @@ def get_today_exercise_minutes(user_id: str = DEFAULT_USER) -> int:
 
 # ── 식사 기록 ───────────────────────────────────────────────────────────────
 
-_MEAL_TYPES = {"breakfast": "아침", "lunch": "점심", "dinner": "저녁", "snack": "간식"}
+_MEAL_TYPES = {"breakfast": "아침", "lunch": "점심", "dinner": "저녁", "snack": "간식", "unspecified": "식사"}
 
 def add_meal(
     user_id: str = DEFAULT_USER,
@@ -125,6 +125,11 @@ def list_meal_logs(user_id: str = DEFAULT_USER, days: int = 7) -> list[dict]:
                WHERE user_id=? AND recorded_at >= ?
                ORDER BY recorded_at DESC"""), (user_id, since))
     rows = fetchall(cur); conn.close()
+    if rows:
+        from .life_observations import meal_details_since
+        evidence = meal_details_since(user_id, since)
+        for row in rows:
+            row.update(evidence.get(row['id'], {}))
     return rows
 
 

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import threading
 import unittest
-from unittest.mock import patch
+import asyncio
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 
@@ -11,10 +12,15 @@ from tests.test_support import ensure_test_import_paths
 ensure_test_import_paths()
 import local_tts
 import desktop_platform
+from tts_client import _strip_for_voice
 from desktop_platform import play_wake_ack, prepare_wake_ack
 
 
 class LocalTTSRuntimeTests(unittest.TestCase):
+    def test_spoken_answers_drop_visual_decoration_but_keep_words_numbers_and_link_labels(self):
+        self.assertEqual(_strip_for_voice("**오전 9시**에 [도서관](https://example.com) 일정이 있어요. 😊"), "오전 9시에 도서관 일정이 있어요.")
+        self.assertEqual(_strip_for_voice("✓ 책 20쪽 읽었어요. ✅"), "책 20쪽 읽었어요.")
+
     def setUp(self):
         desktop_platform._wake_ack_pcm.cache_clear()
         self.addCleanup(desktop_platform._wake_ack_pcm.cache_clear)
@@ -34,6 +40,71 @@ class LocalTTSRuntimeTests(unittest.TestCase):
         playback.assert_called_once_with(audio, 22050, "Anker PowerConf")
         self.assertIs(pcm, audio)
         self.assertEqual(rate, 22050)
+
+    def test_online_failure_falls_back_to_macos_on_the_selected_speaker(self):
+        audio = np.ones(1600, dtype=np.float32)
+        with (
+            patch.object(local_tts, "LOCAL_TTS_ENGINE", "edge"),
+            patch.object(local_tts.sys, "platform", "darwin"),
+            patch.object(local_tts, "_edge_tts_bytes", new=AsyncMock(side_effect=OSError("offline"))),
+            patch.object(local_tts, "_synth_macos_pcm", return_value=(audio, 16000)),
+            patch.object(local_tts, "_play_pcm", return_value=True) as playback,
+            patch.object(local_tts, "_speak_pyttsx3", side_effect=AssertionError("uninstalled fallback used")),
+        ):
+            self.assertTrue(local_tts.speak("네, 말씀하세요.", output_device="PowerConf"))
+        playback.assert_called_once_with(audio, 16000, "PowerConf")
+
+    def test_online_timeout_also_produces_offline_pcm_for_cached_wake_and_duplex(self):
+        audio = np.ones(1600, dtype=np.float32)
+
+        async def stalled(*_args):
+            await asyncio.sleep(10)
+
+        with (
+            patch.object(local_tts, "LOCAL_TTS_ENGINE", "edge"),
+            patch.object(local_tts.sys, "platform", "darwin"),
+            patch.object(local_tts, "_edge_tts_bytes", side_effect=stalled),
+            patch.object(local_tts, "_synth_macos_pcm", return_value=(audio, 16000)) as offline,
+        ):
+            pcm, rate = local_tts.synth_pcm("네, 말씀하세요.", timeout=.01)
+        self.assertIs(pcm, audio)
+        self.assertEqual(rate, 16000)
+        offline.assert_called_once_with("네, 말씀하세요.", timeout=.01)
+
+    def test_online_voice_and_rate_are_used_without_an_offline_synthesis(self):
+        audio = np.ones(2400, dtype=np.float32)
+        with (
+            patch.object(local_tts, "LOCAL_TTS_ENGINE", "edge"),
+            patch.object(local_tts, "_edge_tts_bytes", new=AsyncMock(return_value=b"mp3")) as online,
+            patch("soundfile.read", return_value=(audio, 24000)),
+            patch.object(local_tts, "_synth_macos_pcm", side_effect=AssertionError("fallback used")),
+            patch.object(local_tts, "_play_pcm", return_value=True) as playback,
+        ):
+            self.assertTrue(local_tts.speak("안녕하세요", voice="ko-KR-SunHiNeural", output_device="PowerConf"))
+        online.assert_awaited_once_with("안녕하세요", "ko-KR-SunHiNeural")
+        playback.assert_called_once_with(audio, 24000, "PowerConf")
+
+    def test_online_request_preserves_the_selected_speech_rate(self):
+        class Stream:
+            async def stream(self):
+                yield {"type": "WordBoundary"}
+                yield {"type": "audio", "data": b"mp3"}
+
+        with patch.object(local_tts, "LOCAL_TTS_RATE", "-5%"), patch("edge_tts.Communicate", return_value=Stream()) as request:
+            result = asyncio.run(local_tts._edge_tts_bytes("안녕하세요", "ko-KR-SunHiNeural"))
+        self.assertEqual(result, b"mp3")
+        request.assert_called_once_with("안녕하세요", "ko-KR-SunHiNeural", rate="-5%")
+
+    def test_missing_both_online_and_offline_audio_reports_failure(self):
+        with (
+            patch.object(local_tts, "LOCAL_TTS_ENGINE", "edge"),
+            patch.object(local_tts.sys, "platform", "darwin"),
+            patch.object(local_tts, "_edge_tts_bytes", new=AsyncMock(return_value=b"")),
+            patch.object(local_tts, "_synth_macos_pcm", side_effect=OSError("say failed")),
+            patch.object(local_tts, "_play_pcm") as playback,
+        ):
+            self.assertFalse(local_tts.speak("안녕하세요"))
+        playback.assert_not_called()
 
     def test_bluetooth_playback_preserves_pitch_and_duration_at_16khz(self):
         audio = np.sin(2 * np.pi * 440 * np.arange(2205) / 22050).astype(np.float32)
@@ -57,8 +128,17 @@ class LocalTTSRuntimeTests(unittest.TestCase):
             patch.object(local_tts, "synth_pcm", return_value=(np.zeros(1600), 16000)),
             patch.object(local_tts, "_play_pcm", side_effect=lambda *_args, **_kwargs: called_from.append(threading.get_ident()) or True),
         ):
-            play_wake_ack("tts", "네?", output_device="Anker PowerConf")
+            self.assertTrue(play_wake_ack("tts", "네?", output_device="Anker PowerConf"))
         self.assertEqual(called_from, [threading.get_ident()])
+
+    def test_away_ack_does_not_claim_speech_playback(self):
+        with patch("aria_core.home_audio.home_audio_allowed", return_value=False), patch.object(local_tts, "_play_pcm") as playback:
+            self.assertFalse(play_wake_ack("tts", "네?"))
+        playback.assert_not_called()
+
+    def test_failed_speech_and_tone_do_not_claim_success(self):
+        with patch.object(local_tts, "synth_pcm", return_value=None), patch("desktop_platform.play_beep", return_value=False):
+            self.assertFalse(play_wake_ack("tts", "네?"))
 
     def test_failed_ack_uses_beep_fallback(self):
         with patch.object(local_tts, "synth_pcm", return_value=None), patch("desktop_platform.play_beep") as beep:
@@ -105,6 +185,27 @@ class LocalTTSRuntimeTests(unittest.TestCase):
         self.assertGreater(float(np.max(np.abs(pcm))), .15)
         self.assertAlmostEqual(float(pcm[-1]), 0)
         bell.assert_not_called()
+
+    def test_chime_is_prepared_locally_and_replayed_on_the_selected_speaker(self):
+        with patch.object(local_tts, "synth_pcm", side_effect=AssertionError("network or speech used for chime")), patch.object(local_tts, "_play_pcm", return_value=True) as playback:
+            prepare_wake_ack("chime", None)
+            for _ in range(2):
+                self.assertTrue(play_wake_ack("chime", None, output_device="PowerConf"))
+        pcm, rate, device = playback.call_args.args
+        self.assertEqual(device, "PowerConf")
+        self.assertAlmostEqual(len(pcm) / rate, .55)
+        self.assertTrue(np.isfinite(pcm).all())
+        self.assertAlmostEqual(float(pcm[0]), 0)
+        self.assertAlmostEqual(float(pcm[-1]), 0)
+        self.assertLessEqual(float(np.max(np.abs(pcm))), .241)
+        self.assertIs(playback.call_args_list[0].args[0], playback.call_args_list[1].args[0])
+
+    def test_chime_respects_away_mode_and_does_not_claim_failed_playback(self):
+        with patch("aria_core.home_audio.home_audio_allowed", return_value=False), patch.object(local_tts, "_play_pcm") as playback:
+            self.assertFalse(play_wake_ack("chime", None))
+        playback.assert_not_called()
+        with patch.object(local_tts, "_play_pcm", return_value=False):
+            self.assertFalse(play_wake_ack("chime", None))
 
 
 if __name__ == "__main__":
