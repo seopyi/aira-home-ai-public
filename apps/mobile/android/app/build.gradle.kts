@@ -14,11 +14,8 @@ val ariaServerUrl =
     (
         providers.gradleProperty("ARIA_SERVER_URL").orNull
             ?: providers.environmentVariable("ARIA_SERVER_URL").orNull
-            ?: "http://10.0.2.2:8000/"
     )
-        .trim()
-        .removeSuffix("/")
-        .plus("/")
+        ?.trim()
 
 android {
     namespace = "ai.aria.mobile"
@@ -30,17 +27,15 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "1.0"
-        buildConfigField(
-            "String",
-            "ARIA_SERVER_URL",
-            "\"${escapeBuildConfigString(ariaServerUrl)}\"",
-        )
-
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
+        debug {
+            buildConfigField("String", "ARIA_SERVER_URL", "\"${escapeBuildConfigString(ariaServerUrl ?: "http://10.0.2.2:8000/")}\"")
+        }
         release {
+            buildConfigField("String", "ARIA_SERVER_URL", "\"${escapeBuildConfigString(ariaServerUrl ?: "https://aria.hoseop.dev/")}\"")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

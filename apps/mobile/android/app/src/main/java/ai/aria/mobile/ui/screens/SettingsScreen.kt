@@ -105,7 +105,7 @@ fun SettingsScreen(
         )
 
         Text(
-            text = "에뮬레이터는 보통 http://10.0.2.2:8000/, 실제 기기는 같은 Wi-Fi의 서버 IP 예: http://192.168.0.10:8000/ 를 사용하면 됩니다.",
+            text = "외부 연결은 HTTPS 주소를 사용해 주세요. 디버그 앱은 에뮬레이터 http://10.0.2.2:8000/ 또는 같은 Wi-Fi의 로컬 IP로 연결할 수 있어요.",
             modifier = Modifier.padding(top = 16.dp),
         )
     }

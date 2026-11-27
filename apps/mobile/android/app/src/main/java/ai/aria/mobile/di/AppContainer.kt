@@ -24,11 +24,14 @@ object AppContainer {
     private var currentRepository: AriaRepository? = null
 
     private val logging = HttpLoggingInterceptor().apply {
-        level = HttpLoggingInterceptor.Level.BASIC
+        level = if (BuildConfig.DEBUG) HttpLoggingInterceptor.Level.BASIC else HttpLoggingInterceptor.Level.NONE
     }
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .addInterceptor(logging)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(false)
         .build()
 
     private val moshi: Moshi = Moshi.Builder()
@@ -87,7 +90,12 @@ object AppContainer {
         } else {
             null
         }
-        return normalizeBaseUrl(saved ?: BuildConfig.ARIA_SERVER_URL)
+        // A saved development HTTP URL must not crash a release upgrade before
+        // the user can open Settings. Invalid stored/build URLs use a safe default.
+        val fallback = if (BuildConfig.DEBUG) "http://10.0.2.2:8000/" else "https://aria.hoseop.dev/"
+        return listOfNotNull(saved, BuildConfig.ARIA_SERVER_URL, fallback).firstNotNullOf { candidate ->
+            runCatching { normalizeBaseUrl(candidate) }.getOrNull()
+        }
     }
 
     private fun rebuildRepository(baseUrl: String): AriaRepository {
@@ -117,12 +125,6 @@ object AppContainer {
     }
 
     private fun normalizeBaseUrl(rawValue: String): String {
-        val trimmed = rawValue.trim()
-        require(trimmed.isNotEmpty()) { "Server URL must not be blank." }
-        val withScheme = when {
-            trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
-            else -> "http://$trimmed"
-        }
-        return if (withScheme.endsWith("/")) withScheme else "$withScheme/"
+        return ServerUrlPolicy.normalize(rawValue, allowLocalHttp = BuildConfig.DEBUG)
     }
 }
