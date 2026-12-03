@@ -183,7 +183,7 @@ struct DayPlanWakeSheet: View {
             Form {
                 Section(GoalReminderClock.dayLabel(vm.day)) {
                     Toggle("깨우면서 오늘 할 일 알려주기", isOn: $enabled)
-                    if enabled { DatePicker("기상 시각", selection: $time, displayedComponents: .hourAndMinute).environment(\.timeZone, GoalReminderClock.zone) }
+                    if enabled { DatePicker("기상 시각", selection: $time, displayedComponents: .hourAndMinute).environment(\.timeZone, GoalReminderClock.zone).environment(\.locale, Locale(identifier: "ko_KR")) }
                     Text("집에서는 아리아 음성, 외출 중에는 휴대폰 알림으로 안내해요. 이 날짜에만 적용돼요.")
                         .font(.caption).foregroundStyle(.secondary)
                 }

@@ -138,6 +138,7 @@ struct EventEditorView: View {
             }
         }
         .environment(\.timeZone, ScheduleClock.timeZone)
+        .environment(\.locale, Locale(identifier: "ko_KR"))
         .tint(AriaTheme.mint)
         .preferredColorScheme(.dark)
     }

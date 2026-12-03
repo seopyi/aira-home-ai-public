@@ -116,6 +116,7 @@ struct GoalReminderFields: View {
             }
             DatePicker("알려줄 시각 · 한국 시간", selection: $draft.time, displayedComponents: .hourAndMinute)
                 .environment(\.timeZone, GoalReminderClock.zone)
+                .environment(\.locale, Locale(identifier: "ko_KR"))
             GoalDeliveryPicker(selection: $draft.mode, scheduled: draft.kind == "scheduled")
         }
         Text("오늘 기록했거나 쉬기로 했다면 그날은 다시 권하지 않아요.").font(.caption).foregroundStyle(.secondary)
