@@ -600,7 +600,7 @@ struct AriaAPI {
         if method != "GET", baseUrl == AppSettings.shared.serverUrl, userId == AppSettings.shared.userId {
             NotificationCenter.default.post(name: .ariaDataChanged, object: nil)
         }
-        if ["api/home-mode", "api/events", "api/alarms", "api/goals", "api/day-plan", "api/sleep"].contains(where: { path.hasPrefix($0) }) {
+        if ["api/home-mode", "api/events", "api/alarms", "api/goals", "api/day-plan", "api/sleep", "server/capture"].contains(where: { path.hasPrefix($0) }) {
             DispatchQueue.main.async { NotificationCenter.default.post(name: .ariaRemindersChanged, object: nil) }
         }
         return json

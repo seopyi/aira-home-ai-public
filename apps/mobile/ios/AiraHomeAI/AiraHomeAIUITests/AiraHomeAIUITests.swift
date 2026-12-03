@@ -27,9 +27,7 @@ final class AiraHomeAIUITests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
 
-        let goalsTab = app.buttons["꾸준히"]
-        XCTAssertTrue(goalsTab.waitForExistence(timeout: 5))
-        goalsTab.tap()
+        app.openMore("more-goals")
 
         XCTAssertTrue(app.staticTexts["오늘 챙길 것"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["내일 할 일은 미리 적고, 했을 때 가볍게 체크해요."].exists)
@@ -51,14 +49,15 @@ final class AiraHomeAIUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", "wake-ui-" + UUID().uuidString]
         app.launch()
-        let input = app.textViews["assistant-input"]
+        let input = app.assistantInput
         XCTAssertTrue(input.waitForExistence(timeout: 8))
         input.tap()
         input.typeText("내가 지금일어났어")
         app.buttons["assistant-send"].tap()
-        let answer = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "기상으로 타임라인에 기록했어요")).firstMatch
+        // 답변은 홈 맨 위 ARIA 한 줄(대화 기록을 여는 버튼)에 나온다.
+        let answer = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "기상으로 타임라인에 기록했어요")).firstMatch
         XCTAssertTrue(answer.waitForExistence(timeout: 10))
-        app.buttons["타임라인"].tap()
+        app.openMore("more-timeline")
         XCTAssertTrue(app.staticTexts["기상"].waitForExistence(timeout: 10))
         let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         screenshot.name = "Wake report on timeline"
@@ -96,7 +95,7 @@ final class AiraHomeAIUITests: XCTestCase {
         app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", user]
         if largeText { app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXXL"] }
         app.launch()
-        app.buttons["타임라인"].tap()
+        app.openMore("more-timeline")
         let first = app.staticTexts["내일 준비물과 약 챙기기"]
         let second = app.staticTexts["세탁물 정리하고 충전기 연결하기"]
         XCTAssertTrue(first.waitForExistence(timeout: 10))
@@ -158,27 +157,35 @@ final class AiraHomeAIUITests: XCTestCase {
         app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", "ios-ui-validation"]
         app.launch()
         app.buttons["캘린더"].tap()
-        app.buttons["일정 추가"].tap()
+        app.buttons["calendar-add"].tap()
+        // 추가 줄에 적은 제목이 일정 편집 화면으로 넘어간다.
+        let draft = app.textFields["calendar-add-draft"]
+        XCTAssertTrue(draft.waitForExistence(timeout: 5))
+        draft.tap()
+        draft.typeText("모바일 연동 검증")
+        app.buttons["calendar-add-submit"].tap()
         let title = app.textFields["event-title"]
         XCTAssertTrue(title.waitForExistence(timeout: 5))
-        title.tap()
-        title.typeText("모바일 연동 검증")
+        XCTAssertEqual(title.value as? String, "모바일 연동 검증")
         app.buttons["event-save"].tap()
 
         let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "event-")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 10))
         for _ in 0..<3 where !row.isHittable { app.swipeUp() }
         row.tap()
+        app.buttons["event-edit"].tap()
         XCTAssertTrue(title.waitForExistence(timeout: 5))
         title.tap()
         title.typeText(" 수정")
         app.buttons["event-save"].tap()
         XCTAssertTrue(app.staticTexts["모바일 연동 검증 수정"].waitForExistence(timeout: 10))
 
-        row.tap()
+        // 수정 뒤에도 줄은 펼쳐진 채로 남는다. 닫혀 있으면 다시 펼친다.
+        if !app.buttons["event-delete"].waitForExistence(timeout: 3) { row.tap() }
+        app.buttons["event-delete"].tap()
         app.buttons["일정 삭제"].tap()
-        app.buttons["삭제"].tap()
-        XCTAssertTrue(app.buttons["일정 추가"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["calendar-add"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["event-delete"].waitForExistence(timeout: 3))
 
         let (data, _) = try await URLSession.shared.data(from: URL(string: address + "/api/events?user_id=ios-ui-validation")!)
         let events = try JSONSerialization.jsonObject(with: data) as? [[String: Any]]
@@ -191,7 +198,7 @@ final class AiraHomeAIUITests: XCTestCase {
         let owner = "offline-" + UUID().uuidString
         app.launchArguments = ["-aria_server_url", "http://127.0.0.1:8799/", "-aria_user_id", owner]
         app.launch()
-        let input = app.textViews["assistant-input"]
+        let input = app.assistantInput
         XCTAssertTrue(input.waitForExistence(timeout: 8))
         input.tap()
         input.typeText("내일 9시 도서관 가기")
@@ -219,7 +226,7 @@ final class AiraHomeAIUITests: XCTestCase {
         app.buttons["다음 달"].tap()
         let selected = month.label
         XCTAssertNotEqual(initial, selected)
-        app.buttons["꾸준히"].tap()
+        app.openMore("more-goals")
         app.buttons["캘린더"].tap()
         XCTAssertTrue(month.waitForExistence(timeout: 5))
         XCTAssertEqual(month.label, selected)

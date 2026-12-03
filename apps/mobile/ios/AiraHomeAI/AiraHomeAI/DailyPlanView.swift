@@ -167,7 +167,7 @@ struct DailyPlanSection: View {
     }
 }
 
-private struct DayPlanWakeSheet: View {
+struct DayPlanWakeSheet: View {
     @ObservedObject var vm: DailyPlanViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var enabled: Bool

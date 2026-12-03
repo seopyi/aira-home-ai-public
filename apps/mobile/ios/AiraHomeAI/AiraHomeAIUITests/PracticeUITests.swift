@@ -26,10 +26,10 @@ final class PracticeUITests: XCTestCase {
         let id = item["id"] as! String
         let app = XCUIApplication()
         app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", owner]
-        app.launch(); app.buttons["꾸준히"].tap()
+        app.launch(); app.openMore("more-goals")
         let details = app.buttons["goal-details-" + id]
         XCTAssertTrue(details.waitForExistence(timeout: 8))
-        for _ in 0..<6 where !details.isHittable { app.swipeUp() }
+        app.scrollIntoContentArea(details)
         details.tap()
         XCTAssertTrue(app.navigationBars["내가 쌓은 날들"].waitForExistence(timeout: 5))
         let form = app.scrollViews["practice-detail-form"]
@@ -72,7 +72,7 @@ final class PracticeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", owner]
         app.launch()
-        app.buttons["꾸준히"].tap()
+        app.openMore("more-goals")
         XCTAssertTrue(app.staticTexts["오늘 챙길 것"].waitForExistence(timeout: 8))
         XCTAssertFalse(app.staticTexts["진행률"].exists)
         app.buttons["새 실천 추가"].tap()
@@ -129,7 +129,7 @@ final class PracticeUITests: XCTestCase {
         let id = item["id"] as! String
         let app = XCUIApplication()
         app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", owner]
-        app.launch(); app.buttons["꾸준히"].tap()
+        app.launch(); app.openMore("more-goals")
         let rest = app.buttons["practice-rest-\(id)"]
         XCTAssertTrue(rest.waitForExistence(timeout: 8))
         app.swipeUp()

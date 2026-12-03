@@ -27,7 +27,7 @@ final class DailyQuoteUITests: XCTestCase {
         let text = try XCTUnwrap(expected["text"] as? String)
         let author = try XCTUnwrap(expected["author"] as? String)
         let app = XCUIApplication()
-        app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", user]
+        app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", user, "-aria_start_screen", "6"]
         if largeText { app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXXL"] }
         app.launch()
         let quote = app.staticTexts["daily-quote-text"]

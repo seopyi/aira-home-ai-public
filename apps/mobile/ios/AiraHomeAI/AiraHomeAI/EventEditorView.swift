@@ -76,11 +76,11 @@ struct EventEditorView: View {
     @State private var requestId = UUID().uuidString
     @State private var lastCreatePayload: Data?
 
-    init(event: ScheduleEvent? = nil, selectedDate: Date, onSaved: @escaping (Date) -> Void) {
+    init(event: ScheduleEvent? = nil, selectedDate: Date, initialTitle: String = "", onSaved: @escaping (Date) -> Void) {
         self.event = event
         self.onSaved = onSaved
         let proposedStart = ScheduleClock.calendar.date(bySettingHour: 10, minute: 0, second: 0, of: selectedDate) ?? selectedDate
-        _title = State(initialValue: event?.title ?? "")
+        _title = State(initialValue: event?.title ?? initialTitle)
         _start = State(initialValue: event?.start ?? proposedStart)
         _end = State(initialValue: event?.end ?? proposedStart.addingTimeInterval(3600))
         _location = State(initialValue: event?.location ?? "")

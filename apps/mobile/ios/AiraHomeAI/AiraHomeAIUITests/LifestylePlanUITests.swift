@@ -33,7 +33,7 @@ final class LifestylePlanUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", owner]
         app.launch()
-        app.buttons["꾸준히"].tap()
+        app.openMore("more-goals")
         let plan = app.buttons["lifestyle-plan-details"]
         XCTAssertTrue(plan.waitForExistence(timeout: 10))
         XCTAssertTrue(plan.label.contains("10월 24일 한 달 목표"))
@@ -105,7 +105,7 @@ final class LifestylePlanUITests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", user]
-        app.launch(); app.buttons["꾸준히"].tap()
+        app.launch(); app.openMore("more-goals")
         let folder = app.buttons["lifestyle-plan-details"]
         XCTAssertTrue(folder.waitForExistence(timeout: 10)); folder.tap()
         let study = app.buttons["lifestyle-entry-study"]

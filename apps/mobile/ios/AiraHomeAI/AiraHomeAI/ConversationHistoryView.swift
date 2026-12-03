@@ -137,7 +137,7 @@ private struct ConversationPreviewRow: View {
     }
 }
 
-private struct ConversationHistoryView: View {
+struct ConversationHistoryView: View {
     @ObservedObject var vm: AriaViewModel
     let initialMessageID: UUID?
     @State private var didPosition = false

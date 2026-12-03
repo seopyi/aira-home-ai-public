@@ -17,6 +17,11 @@ final class AiraHomeAIUITestsLaunchTests: XCTestCase {
         continueAfterFailure = false
     }
 
+    override func tearDown() async throws {
+        // 가로 구성으로도 실행되므로, 뒤따르는 테스트가 가로 화면에서 돌지 않게 세로로 되돌린다.
+        await MainActor.run { XCUIDevice.shared.orientation = .portrait }
+    }
+
     @MainActor
     func testLaunch() throws {
         let app = XCUIApplication()

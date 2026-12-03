@@ -26,7 +26,7 @@ final class MemoUITests: XCTestCase {
         let checked = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value ENDSWITH %@", " 체크"), object: task)
         await fulfillment(of: [checked], timeout: 8)
 
-        app.segmentedControls["memo-section"].buttons["장보기"].tap()
+        app.buttons["memo-filter-shopping"].tap()
         add("우유 1팩", to: app)
         let milk = app.buttons.matching(NSPredicate(format: "label == %@", "우유 1팩 구매 완료")).firstMatch
         XCTAssertTrue(milk.waitForExistence(timeout: 8))

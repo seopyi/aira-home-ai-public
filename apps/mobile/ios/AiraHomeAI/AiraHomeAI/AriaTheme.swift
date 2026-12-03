@@ -2,19 +2,29 @@ import SwiftUI
 
 enum AriaTheme {
     // Background
-    static let bg       = Color(red: 0.047, green: 0.047, blue: 0.055)   // #0C0C0E
+    static let bg       = Color(red: 0.114, green: 0.122, blue: 0.141)   // #1D1F24
+    static let ink      = Color(red: 0.078, green: 0.086, blue: 0.102)   // #14161A, 민트 위 글자
     static let surface  = Color.white.opacity(0.04)
     static let surface2 = Color.white.opacity(0.08)
     static let hairline = Color.white.opacity(0.07)
+    static let rule     = Color.white.opacity(0.10)
 
     // Accent
-    static let mint     = Color(red: 0.0, green: 0.824, blue: 0.725)
-    static let mintDim  = Color(red: 0.0, green: 0.824, blue: 0.725).opacity(0.15)
+    static let mint     = Color(red: 0.184, green: 0.890, blue: 0.796)   // #2FE3CB, 지금·누를 수 있는 것
+    static let mintDim  = Color(red: 0.184, green: 0.890, blue: 0.796).opacity(0.15)
     static let purple   = Color(red: 0.627, green: 0.392, blue: 1.0)
     static let amber    = Color(red: 1.0, green: 0.706, blue: 0.196)
     static let gold     = Color(red: 0.93, green: 0.76, blue: 0.42)
     static let rose     = Color(red: 1.0, green: 0.43, blue: 0.50)
     static let sage     = Color(red: 0.54, green: 0.66, blue: 0.53)
+
+    // 종류별 아이콘 색
+    static let kindEvent   = gold                                            // 일정 #EDC26B
+    static let kindWeather = Color(red: 0.525, green: 0.827, blue: 0.969)    // 날씨 #86D3F7
+    static let kindSleep   = Color(red: 0.761, green: 0.663, blue: 1.0)      // 수면·기상 #C2A9FF
+    static let kindTodo    = Color(red: 0.620, green: 0.859, blue: 0.659)    // 할 일 #9EDBA8
+    static let kindShop    = Color(red: 0.957, green: 0.678, blue: 0.788)    // 장보기 #F4ADC9
+    static let kindNote    = Color.white.opacity(0.7)
 
     // Urgency
     static let urgent   = Color(red: 1.0,   green: 0.278, blue: 0.341)   // #FF4757
@@ -22,7 +32,7 @@ enum AriaTheme {
     static let calm     = Color(white: 1, opacity: 0.38)
 
     // Text
-    static let textPrimary   = Color.white.opacity(0.92)
+    static let textPrimary   = Color.white.opacity(0.95)
     static let textSecondary = Color.white.opacity(0.64)
     static let textDim       = Color.white.opacity(0.44)
 

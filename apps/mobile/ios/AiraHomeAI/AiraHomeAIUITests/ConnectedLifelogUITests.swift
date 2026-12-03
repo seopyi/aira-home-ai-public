@@ -18,7 +18,7 @@ final class ConnectedLifelogUITests: XCTestCase {
     @MainActor
     private func send(_ text: String, in app: XCUIApplication) {
         app.buttons["ARIA"].tap()
-        let input = app.textViews["assistant-input"]
+        let input = app.assistantInput
         XCTAssertTrue(input.waitForExistence(timeout: 8))
         for _ in 0..<6 where !input.isHittable { app.swipeDown() }
         input.tap(); input.typeText(text)
@@ -39,26 +39,29 @@ final class ConnectedLifelogUITests: XCTestCase {
         app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", owner]
         app.launch()
         // Open both screens first to exercise refresh of retained tab state.
-        app.buttons["꾸준히"].tap()
+        app.openMore("more-goals")
         XCTAssertTrue(app.staticTexts["오늘 챙길 것"].waitForExistence(timeout: 8))
-        app.buttons["인사이트"].tap()
+        app.openMore("more-insight")
         XCTAssertTrue(app.staticTexts["오늘 상태"].waitForExistence(timeout: 8))
         send("9시 기상", in: app)
+        // 컨디션 결과는 설정 → 더 보기 → 오늘 상태로 옮겼다.
+        app.openMore("more-status")
         let title = app.staticTexts["condition-result-title"]
         XCTAssertTrue(title.waitForExistence(timeout: 10))
         let updated = expectation(for: NSPredicate(format: "label == %@", "컨디션 85 · 수면 기록 기반 추정"), evaluatedWith: title)
         await fulfillment(of: [updated], timeout: 10)
-        app.buttons["꾸준히"].tap()
+        app.openMore("more-goals")
         XCTAssertTrue(app.staticTexts["09:00 기상 · 오늘 실천 완료"].waitForExistence(timeout: 8))
-        app.buttons["인사이트"].tap()
+        app.openMore("more-insight")
         XCTAssertTrue(app.staticTexts["insight-wake-time"].waitForExistence(timeout: 8))
         XCTAssertTrue(app.staticTexts["insight-wake-time"].label.hasPrefix("09:00 기상"))
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = "채팅 기상이 인사이트에 반영됨"; attachment.lifetime = .keepAlways; add(attachment)
         send("아니 8시 30분으로 수정해줘", in: app)
+        app.openMore("more-status")
         let corrected = expectation(for: NSPredicate(format: "label == %@", "컨디션 78 · 수면 기록 기반 추정"), evaluatedWith: title)
         await fulfillment(of: [corrected], timeout: 10)
-        app.buttons["꾸준히"].tap()
+        app.openMore("more-goals")
         XCTAssertTrue(app.staticTexts["08:30 기상 · 오늘 실천 완료"].waitForExistence(timeout: 8))
         let rows = try await api("/api/goals?user_id=" + owner) as! [[String: Any]]
         let summary = rows[0]["practice_summary"] as! [String: Any]

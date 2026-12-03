@@ -37,7 +37,7 @@ final class HomeModeGoalUITests: XCTestCase {
         let created = try await api("/api/goals", method: "POST", body: ["user_id": owner, "title": "8주 백엔드 집중", "description": "설계와 테스트, 운영 기록으로 완료를 검증한다.", "reminder_delivery_mode": "home_voice", "reminder_interval_days": 3]) as! [String: Any]
         let id = created["id"] as! String
         let app = XCUIApplication()
-        app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", owner]
+        app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", owner, "-aria_start_screen", "6"]
         app.launch()
         let away = app.buttons["home-mode-away"]
         XCTAssertTrue(away.waitForExistence(timeout: 8)); reveal(away, app: app); away.tap()
@@ -50,9 +50,9 @@ final class HomeModeGoalUITests: XCTestCase {
         app.buttons["home-mode-home"].tap()
         XCTAssertTrue(app.staticTexts["자동 알림은 집에서 음성으로 안내해요. 주말에도 선택한 모드를 따라요."].waitForExistence(timeout: 8))
 
-        app.buttons["꾸준히"].tap()
+        app.openMore("more-goals")
         let details = app.buttons["goal-details-\(id)"]
-        XCTAssertTrue(details.waitForExistence(timeout: 8)); reveal(details, app: app); details.tap()
+        XCTAssertTrue(details.waitForExistence(timeout: 8)); app.scrollIntoContentArea(details); details.tap()
         XCTAssertTrue(app.navigationBars["내가 쌓은 날들"].waitForExistence(timeout: 5))
         app.buttons["practice-open-settings"].tap()
         XCTAssertTrue(app.navigationBars["이름 · 알림 설정"].waitForExistence(timeout: 5))

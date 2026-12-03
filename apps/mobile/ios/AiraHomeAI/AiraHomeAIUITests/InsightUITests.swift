@@ -16,7 +16,7 @@ final class InsightUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", user]
         app.launch()
-        app.buttons["인사이트"].tap()
+        app.openMore("more-insight")
         XCTAssertTrue(app.staticTexts["500mL"].waitForExistence(timeout: 10))
         XCUIDevice.shared.press(.home)
         let second = try await send(address, waterPath, body: ["amount_ml": 500])
@@ -37,7 +37,7 @@ final class InsightUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", user]
         app.launch()
-        app.buttons["인사이트"].tap()
+        app.openMore("more-insight")
         XCTAssertTrue(app.staticTexts["insight-period"].waitForExistence(timeout: 10))
         let statusDate = app.staticTexts["insight-status-date"]
         XCTAssertTrue(statusDate.waitForExistence(timeout: 5))
@@ -108,7 +108,7 @@ final class InsightUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", user]
         app.launch()
-        app.buttons["인사이트"].tap()
+        app.openMore("more-insight")
         XCTAssertTrue(app.staticTexts["insight-period"].waitForExistence(timeout: 10))
         app.scrollViews.firstMatch.swipeUp()
         XCTAssertTrue(app.staticTexts["등록 2개 · 완료 1개"].waitForExistence(timeout: 5))

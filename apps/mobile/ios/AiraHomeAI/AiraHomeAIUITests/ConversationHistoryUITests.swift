@@ -12,7 +12,7 @@ final class ConversationHistoryUITests: XCTestCase {
         } catch { throw XCTSkip("Run .venv/bin/python tests/fixtures/conversation_ui_server.py first.") }
 
         let app = XCUIApplication()
-        app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", "recent-conversation-ui"]
+        app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", "recent-conversation-ui", "-aria_start_screen", "6"]
         app.launch()
         let all = app.buttons["open-conversation-history"]
         XCTAssertTrue(all.waitForExistence(timeout: 10))

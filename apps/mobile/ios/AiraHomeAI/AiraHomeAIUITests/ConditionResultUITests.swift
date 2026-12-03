@@ -78,7 +78,7 @@ final class ConditionResultUITests: XCTestCase {
     @MainActor
     private func launch(_ user: String, largeText: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", user]
+        app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", user, "-aria_start_screen", "6"]
         if largeText { app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXXL"] }
         app.launch()
         return app

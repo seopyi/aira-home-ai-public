@@ -4,7 +4,7 @@ struct ContentView: View {
     @StateObject private var ariaVm = AriaViewModel()
     @ObservedObject private var settings = AppSettings.shared
     @Environment(\.scenePhase) private var scenePhase
-    @State private var selectedTab = 0
+    @State private var selectedTab = ContentView.startScreen
     @State private var showCapture = false
     @State private var showBriefing = false
     @State private var showSettings = false
@@ -13,19 +13,29 @@ struct ContentView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             ZStack {
-                RetainedTabPanel(isActive: selectedTab == 0) {
+                RetainedTabPanel(isActive: selectedTab == AriaScreen.home) {
                     HomeView(
-                        vm: ariaVm, isActive: selectedTab == 0,
-                        onOpenSchedule: { selectedTab = 1 },
-                        onOpenInsight: { selectedTab = 3 },
-                        onCapture: { showCapture = true }
+                        vm: ariaVm, isActive: selectedTab == AriaScreen.home,
+                        onOpenSchedule: { selectedTab = AriaScreen.calendar },
+                        onCapture: { showCapture = true },
+                        onSettings: { showSettings = true }
                     )
                 }
-                RetainedTabPanel(isActive: selectedTab == 1) { ScheduleView(ariaVm: ariaVm, isActive: selectedTab == 1) }
-                RetainedTabPanel(isActive: selectedTab == 2) { DayView(isActive: selectedTab == 2) }
-                RetainedTabPanel(isActive: selectedTab == 3) { InsightView(isActive: selectedTab == 3) }
-                RetainedTabPanel(isActive: selectedTab == 4) { GoalsView(isActive: selectedTab == 4) }
-                RetainedTabPanel(isActive: selectedTab == 5) { MemoView(isActive: selectedTab == 5) }
+                RetainedTabPanel(isActive: selectedTab == AriaScreen.memo) {
+                    MemoView(ariaVm: ariaVm, isActive: selectedTab == AriaScreen.memo,
+                             onCapture: { showCapture = true }, onSettings: { showSettings = true })
+                }
+                RetainedTabPanel(isActive: selectedTab == AriaScreen.calendar) {
+                    ScheduleView(ariaVm: ariaVm, isActive: selectedTab == AriaScreen.calendar, onSettings: { showSettings = true })
+                }
+                // 탭에는 없지만 설정 → 더 보기와 알림에서 여는 화면.
+                RetainedTabPanel(isActive: selectedTab == AriaScreen.timeline) { DayView(isActive: selectedTab == AriaScreen.timeline) }
+                RetainedTabPanel(isActive: selectedTab == AriaScreen.insight) { InsightView(isActive: selectedTab == AriaScreen.insight) }
+                RetainedTabPanel(isActive: selectedTab == AriaScreen.goals) { GoalsView(isActive: selectedTab == AriaScreen.goals) }
+                RetainedTabPanel(isActive: selectedTab == AriaScreen.status) {
+                    TodayStatusView(vm: ariaVm, isActive: selectedTab == AriaScreen.status,
+                                    onOpenInsight: { selectedTab = AriaScreen.insight }, onSettings: { showSettings = true })
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .id(settings.connectionScope)
@@ -39,11 +49,17 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showBriefing) { BriefingView() }
         .sheet(isPresented: $showSettings) {
-            SettingsView(onAskSite: ariaVm.isSending ? nil : {
-                showSettings = false
-                selectedTab = 0
-                _ = ariaVm.send("My website 지금 현황 알려줘")
-            })
+            SettingsView(
+                onAskSite: ariaVm.isSending ? nil : {
+                    showSettings = false
+                    selectedTab = AriaScreen.home
+                    _ = ariaVm.send("My website 지금 현황 알려줘")
+                },
+                onOpenScreen: { screen in
+                    showSettings = false
+                    selectedTab = screen
+                }
+            )
         }
         .alert("실천 기록 확인", isPresented: Binding(get: { goalNotificationError != nil }, set: { if !$0 { goalNotificationError = nil } })) {
             Button("확인", role: .cancel) { goalNotificationError = nil }
@@ -72,17 +88,33 @@ struct ContentView: View {
         }
     }
 
+    /// 디버그 빌드에서만: `-aria_start_screen 2`처럼 실행 인자로 첫 화면을 고른다 (화면 확인·UI 테스트용).
+    private static var startScreen: Int {
+        #if DEBUG
+        let value = UserDefaults.standard.integer(forKey: "aria_start_screen")
+        return (AriaScreen.home...AriaScreen.status).contains(value) ? value : AriaScreen.home
+        #else
+        return AriaScreen.home
+        #endif
+    }
+
     private func openNotification(_ action: String) {
         switch action {
         case "open_briefing": showBriefing = true
-        case "open_schedule": selectedTab = 1
-        case "open_today": selectedTab = 2
-        case "open_insight": selectedTab = 3
-        case "open_goals": selectedTab = 4
+        case "open_schedule": selectedTab = AriaScreen.calendar
+        case "open_today": selectedTab = AriaScreen.timeline
+        case "open_insight": selectedTab = AriaScreen.insight
+        case "open_goals": selectedTab = AriaScreen.goals
         case "open_memory", "open_settings": showSettings = true
-        default: selectedTab = 0
+        default: selectedTab = AriaScreen.home
         }
     }
+}
+
+/// 화면 번호. 앞의 셋만 탭에 보인다.
+enum AriaScreen {
+    static let home = 0, memo = 1, calendar = 2
+    static let timeline = 3, insight = 4, goals = 5, status = 6
 }
 
 // Keep opened screens alive without UIKit's five-tab limit and More navigation.
@@ -109,12 +141,9 @@ private struct AriaTabBar: View {
     @Binding var selected: Int
 
     private let items: [(String, String, Int)] = [
-        ("circle.grid.2x2", "ARIA", 0),
-        ("calendar", "캘린더", 1),
-        ("waveform.path.ecg", "타임라인", 2),
-        ("chart.xyaxis.line", "인사이트", 3),
-        ("leaf", "꾸준히", 4),
-        ("square.and.pencil", "메모", 5)
+        ("circle.grid.2x2", "ARIA", AriaScreen.home),
+        ("square.and.pencil", "메모", AriaScreen.memo),
+        ("calendar", "캘린더", AriaScreen.calendar)
     ]
 
     var body: some View {
@@ -123,14 +152,14 @@ private struct AriaTabBar: View {
                 TabBarItem(icon: icon, label: label, tag: tag, selected: $selected)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 8)
         .padding(.top, 8)
-        .padding(.bottom, 6)
+        .padding(.bottom, 2)
         .background(
             Rectangle()
                 .fill(AriaTheme.bg)
                 .ignoresSafeArea(edges: .bottom)
-                .overlay(Rectangle().fill(AriaTheme.hairline).frame(height: 1), alignment: .top)
+                .overlay(Rectangle().fill(AriaTheme.rule).frame(height: 1), alignment: .top)
         )
     }
 }
@@ -147,18 +176,15 @@ private struct TabBarItem: View {
         Button(action: { selected = tag }) {
             VStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.system(size: 20, weight: .regular))
-                    .foregroundColor(isSelected ? AriaTheme.mint : AriaTheme.textDim)
+                    .font(.system(size: 19, weight: .regular))
                     .frame(width: 26, height: 22)
                 Text(label)
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundColor(isSelected ? AriaTheme.mint : AriaTheme.textDim)
+                    .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                    .tracking(0.3)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
             }
-            .padding(.horizontal, 2)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity)
+            .foregroundColor(isSelected ? AriaTheme.mint : Color.white.opacity(0.5))
+            .frame(maxWidth: .infinity, minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -41,7 +41,7 @@ final class MobileReminderUITests: XCTestCase {
             "delivery_mode": "auto"
         ])
         let app = XCUIApplication()
-        app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", "default"]
+        app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", "default", "-aria_start_screen", "6"]
         app.launch()
         let away = app.buttons["home-mode-away"]
         XCTAssertTrue(away.waitForExistence(timeout: 8))
@@ -70,8 +70,8 @@ final class MobileReminderUITests: XCTestCase {
         let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         screenshot.name = "외출 모드 백그라운드 휴대폰 알림"; screenshot.lifetime = .keepAlways; add(screenshot)
         banner.tap()
-        XCTAssertTrue(app.buttons["타임라인"].waitForExistence(timeout: 8))
-        app.buttons["ARIA"].tap()
+        XCTAssertTrue(app.scrollViews["timeline-scroll"].waitForExistence(timeout: 8))
+        app.openMore("more-status")
         let home = app.buttons["home-mode-home"]
         reveal(home, app: app); home.tap()
         let cancelled = expectation(for: NSPredicate(format: "label CONTAINS %@", "집 모드"), evaluatedWith: status)

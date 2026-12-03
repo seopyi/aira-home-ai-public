@@ -251,6 +251,7 @@ private struct MonthlySubscriptionEditor: View {
                     if save(item) { dismiss() } else { showError = true }
                 }
                 .disabled(cleanName.isEmpty || parsedAmount == nil || (!cleanDay.isEmpty && parsedDay == nil))
+                .accessibilityIdentifier("monthly-subscription-save")
             }
         }
         .alert("이 월정액을 삭제할까요?", isPresented: $confirmingDelete) {

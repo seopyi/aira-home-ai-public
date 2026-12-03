@@ -23,7 +23,7 @@ final class DailyPlanUITests: XCTestCase {
         let identity = row["id"] as! String
         let app = XCUIApplication()
         app.launchArguments = ["-aria_server_url", address + "/", "-aria_user_id", owner]
-        app.launch(); app.buttons["꾸준히"].tap()
+        app.launch(); app.openMore("more-goals")
         let check = app.buttons["day-plan-check-" + identity]
         XCTAssertTrue(check.waitForExistence(timeout: 10)); check.tap()
         let time = app.staticTexts.containing(NSPredicate(format: "label ENDSWITH %@", " 체크")).firstMatch

@@ -39,7 +39,7 @@ final class MonthlySubscriptionsUITests: XCTestCase {
         XCTAssertTrue(name.waitForExistence(timeout: 5))
         name.tap()
         name.typeText(" Plus")
-        app.buttons["저장"].tap()
+        app.buttons["monthly-subscription-save"].tap()
         XCTAssertTrue(app.staticTexts["Music plan Plus"].waitForExistence(timeout: 5))
         XCTAssertEqual(total.label, "25,000원")
 
@@ -53,7 +53,10 @@ final class MonthlySubscriptionsUITests: XCTestCase {
 
     @MainActor
     private func openSubscriptions(in app: XCUIApplication) {
-        app.buttons["캘린더"].tap()
+        // 월정액은 설정 → 더 보기로 옮겼다.
+        let settings = app.buttons["open-settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 8))
+        settings.tap()
         let open = app.buttons["open-monthly-subscriptions"]
         XCTAssertTrue(open.waitForExistence(timeout: 5))
         open.tap()
@@ -74,7 +77,8 @@ final class MonthlySubscriptionsUITests: XCTestCase {
             field.tap()
             field.typeText(day)
         }
-        app.buttons["저장"].tap()
+        // 아래에 깔린 설정 화면에도 "저장"이 있어 식별자로 고른다.
+        app.buttons["monthly-subscription-save"].tap()
         XCTAssertTrue(app.staticTexts[name].waitForExistence(timeout: 5))
     }
 }

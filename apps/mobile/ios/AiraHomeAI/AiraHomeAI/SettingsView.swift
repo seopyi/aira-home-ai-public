@@ -3,6 +3,8 @@ import UniformTypeIdentifiers
 
 struct SettingsView: View {
     var onAskSite: (() -> Void)? = nil
+    /// 탭에 없는 화면(타임라인·인사이트·꾸준히·오늘 상태)을 연다. `AriaScreen` 번호를 넘긴다.
+    var onOpenScreen: ((Int) -> Void)? = nil
     @ObservedObject private var settings = AppSettings.shared
     @State private var urlInput = ""
     @State private var userIdInput = ""
@@ -13,6 +15,7 @@ struct SettingsView: View {
     @State private var hapticResponse = false
     @State private var showMemory = false
     @State private var showSites = false
+    @State private var showSubscriptions = false
     @State private var speechStyle = "formal"
     @State private var isLoadingProfile = false
     @State private var isSavingSpeechStyle = false
@@ -32,6 +35,19 @@ struct SettingsView: View {
 
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 12) {
+                        if let onOpenScreen {
+                            VStack(alignment: .leading, spacing: 8) {
+                                AriaSectionHeader(title: "더 보기")
+                                SettingsGroup {
+                                    moreRow("waveform.path.ecg", AriaTheme.purple, "타임라인", "more-timeline") { onOpenScreen(AriaScreen.timeline) }
+                                    moreRow("chart.xyaxis.line", AriaTheme.mint, "인사이트", "more-insight") { onOpenScreen(AriaScreen.insight) }
+                                    moreRow("leaf", AriaTheme.sage, "꾸준히", "more-goals") { onOpenScreen(AriaScreen.goals) }
+                                    moreRow("heart.text.square", AriaTheme.gold, "오늘 상태", "more-status") { onOpenScreen(AriaScreen.status) }
+                                    moreRow("creditcard", AriaTheme.textSecondary, "월정액", "open-monthly-subscriptions") { showSubscriptions = true }
+                                }
+                            }
+                        }
+
                         ServerStatusCard(
                             isTesting: isTesting,
                             connected: connectionVerified,
@@ -226,6 +242,10 @@ struct SettingsView: View {
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $showSubscriptions) {
+            MonthlySubscriptionsView(connectionScope: AppSettings.shared.connectionScope)
+                .presentationDragIndicator(.visible)
+        }
         .sheet(isPresented: $showSites) {
             SitesView(canAsk: onAskSite != nil, onClose: { showSites = false }) {
                 showSites = false
@@ -256,6 +276,19 @@ struct SettingsView: View {
         .fileImporter(isPresented: $showConnectionImport, allowedContentTypes: [.json]) { result in
             importConnection(result)
         }
+    }
+
+    private func moreRow(_ icon: String, _ tint: Color, _ label: String, _ identifier: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            SettingsRowShell(icon: icon, tint: tint, label: label) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(AriaTheme.textDim.opacity(0.7))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
     }
 
     private func testConnection() {
