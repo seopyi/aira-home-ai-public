@@ -19,7 +19,7 @@ _depth = threading.local()
 
 
 def bindings():
-    from . import assistant_service as service, local_actions, schedule_commands, command_plan, sleep_conversation, life_conversation
+    from . import assistant_service as service, local_actions, schedule_commands, command_plan, sleep_conversation, life_conversation, wake_conversation
     rows = []
     for name in ("_session_saveable", "_pending_place_resolution", "_pending_schedule_decision", "_session_last_entity", "_session_pending"):
         rows.append(("service."+name, getattr(service,name), True))
@@ -27,6 +27,7 @@ def bindings():
                                   ("calendar",schedule_commands,("_pending","_recent","_undo")),
                                   ("plan",command_plan,("_pending","_recent","_undo")),
                                   ("sleep",sleep_conversation,("_pending",)),
+                                  ("wake",wake_conversation,("_pending",)),
                                   ("life",life_conversation,("_pending", "_recent"))):
         rows.extend((prefix+"."+name,getattr(module,name),False) for name in names)
     for prefix, module_name, names in (("alarm","apps.server.alarm_commands",("_pending","_recent","_undo")),

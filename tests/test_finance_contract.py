@@ -94,7 +94,10 @@ class FinanceContractTests(unittest.TestCase):
         with temporary_sqlite_database(), patch.dict(os.environ, {"ARIA_FINANCE_API_TOKEN": ""}):
             self.assertEqual(local.get("/api/finance/summary").status_code, 200)
             self.assertEqual(local.get("/api/finance/summary", headers={"X-Forwarded-For": "198.51.100.20"}).status_code, 403)
-            self.assertEqual(local.get("/api/finance/summary", headers={"Host": "external.example"}).status_code, 403)
+            # A name the server was never given is refused before any handler runs.
+            self.assertEqual(local.get("/api/finance/summary", headers={"Host": "external.example"}).status_code, 400)
+            # The configured public name is accepted, yet is still not this Mac.
+            self.assertEqual(local.get("/api/finance/summary", headers={"Host": "aria.hoseop.dev"}).status_code, 403)
 
     def test_private_briefing_combines_registered_finances_and_calendar(self):
         with temporary_sqlite_database(), patch.object(assistant_service, "_handle_today_briefing", return_value=("오늘 오후 3시에 병원 일정이 있어요.", False)):

@@ -23,8 +23,37 @@ TOPICS = {
     'chore': r'청소|세탁|설거지|분리수거|쓰레기\s*(?:버리|버렸)',
     'study': r'공부|독서|책\s*(?:읽|봤)',
     'outing': r'외출|출근|나왔|나갔',
-    'return_home': r'귀가|퇴근|집에\s*(?:왔|도착)',
+    'return_home': r'귀가|퇴근|집(?:에|으로)?\s*(?:왔|도착|옴)',
 }
+# "들어왔어" is a homecoming only when the speaker is the one who came in;
+# 월급·택배·주문 also "come in", so the whole utterance has to be just this.
+_HOME_ARRIVAL = re.compile(
+    r'^(?:(?:나|저|내가|제가)\s*)?(?:(?:이제|지금|방금|막)\s*)*(?:집(?:에|으로)?\s*)?'
+    r'(?:들어왔(?:어요|어|습니다|음|다)?|들어옴|다녀왔(?:어요|어|습니다))[.!~\s]*$')
+# 받침 ㅆ을 ㅅ으로 친 과거형(먹엇고, 햇어). One character for one, so offsets
+# into the original text stay valid and the evidence is kept as typed.
+_PAST_TYPO = re.compile(r'(?<=[가-힣])[엇앗햇갓왓셧겻렷봣](?=어|고|다|음|네|는데|지만|으니|습니다)')
+_PAST_REPAIR = str.maketrans('엇앗햇갓왓셧겻렷봣', '었았했갔왔셨겼렸봤')
+# A clause ending in bare "-고" has no tense of its own.
+_TENSELESS = ((re.compile(r'먹고$'), '먹었어'), (re.compile(r'마시고$'), '마셨어'), (re.compile(r'챙기고$'), '챙겼어'),
+              (re.compile(r'다녀오고$'), '다녀왔어'), (re.compile(r'읽고$'), '읽었어'), (re.compile(r'일어나고$'), '일어났어'),
+              (re.compile(r'하고$'), '했어'))
+# Something the speaker is about to do. Said after a report it is context, not a record.
+INTENTION = re.compile(r'(?:려고|려구|을게|할게|갈게|올게|볼게|ㄹ게|예정|생각)(?:\s*(?:해|함|해요|이야|이에요|중이야|중))?(?:요)?[.!~\s]*$')
+
+
+def repair_past_typos(text: str) -> str:
+    return _PAST_TYPO.sub(lambda match: match[0].translate(_PAST_REPAIR), text)
+
+
+def is_tenseless(clause: str) -> bool:
+    clause = clause.strip(' .!~')
+    return any(pattern.search(clause) for pattern, _ in _TENSELESS)
+
+
+def is_past_report(clause: str) -> bool:
+    clause = repair_past_typos(normalize_domain_text(clause))
+    return bool(_DONE.search(clause) or EATEN.search(clause))
 _DONE = re.compile(r'(?:했|마셨|먹었|끝냈|마쳤|다녀왔|읽었|걸었|뛰었|버렸|일어났|일어낫|잠들었|깼|나갔|나왔|왔|도착했|잤)'
                    r'(?:어(?:요)?|어요|습니다|다|음|네|고)?(?:\s*(?:기록|저장|체크)\s*(?:해\s*줘|해\s*주세요))?[.!~\sㅋㅎ]*$'
                    r'|(?:완료|완|끝|기상함|일어남)(?:했어요|했어|요)?[.!~\sㅋㅎ]*$')
@@ -60,13 +89,19 @@ class Clarify(ValueError):
 
 def clauses(text: str) -> list[str]:
     # Only explicit conjunctions; never split "운동하고 싶어" or "자서 일어났어".
-    parts = [part.strip() for part in re.split(
-        r'[,，;\n]+|\s+그리고\s+|(?<=고)\s+(?=(?:물|운동|영양제|비타민|오메가|유산균|점심|저녁|식사|청소|세탁|독서|공부|오늘|어제|내일|기상|취침))', text) if part.strip()]
+    probe = repair_past_typos(text)
+    parts, start = [], 0
+    for boundary in re.finditer(
+            r'[,，;\n]+|\s+그리고\s+|(?<=고)\s+(?=(?:물|운동|영양제|비타민|오메가|유산균|점심|저녁|식사|청소|세탁|독서|공부|오늘|어제|내일|기상|취침))'
+            # A past-tense connective closes its clause whatever follows it.
+            r'|(?<=[었았였했갔왔셨겼렸봤]고)\s+', probe):
+        parts.append(text[start:boundary.start()]); start = boundary.end()
+    parts = [part.strip() for part in parts + [text[start:]] if part.strip()]
     merged = []
     for part in parts:
-        if EATEN.search(part) and MEAL_MARKER.search(part):
+        if EATEN.search(repair_past_typos(part)) and MEAL_MARKER.search(part):
             # A comma before a portion can join foods sharing the final verb.
-            while merged and not kind_of(merged[-1]) and not _DONE.search(merged[-1]):
+            while merged and not kind_of(merged[-1]) and not _DONE.search(repair_past_typos(merged[-1])):
                 item = food(merged[-1])
                 if not item or item.quantity is None:
                     break
@@ -83,6 +118,8 @@ def kind_of(text: str, aliases: dict[str, str] | None = None) -> str | None:
     if len(matches) == 1:
         return matches[0]
     if not matches:
+        if _HOME_ARRIVAL.fullmatch(text.strip()):
+            return 'return_home'
         return next((kind for expression, kind in (aliases or {}).items() if expression in text), None)
     return None
 
@@ -121,9 +158,17 @@ def clock_at(text: str, now: datetime, kind: str, mode: str, *, day=None) -> tup
     return at, True, inferred
 
 
-def interpret(text: str, now: datetime, aliases: dict[str, str] | None = None, *, forced_mode: str | None = None) -> Meaning | None:
+def interpret(text: str, now: datetime, aliases: dict[str, str] | None = None, *, forced_mode: str | None = None,
+              settled: bool = False) -> Meaning | None:
     raw = text
-    text = normalize_domain_text(text)
+    text = repair_past_typos(normalize_domain_text(text))
+    if settled:
+        # The caller saw that the clause after this one reports a finished act.
+        text = text.strip(' .!~')
+        for pattern, past in _TENSELESS:
+            if pattern.search(text):
+                text = pattern.sub(past, text)
+                break
     kind = kind_of(text, aliases)
     details = meal_details(text, without_clocks=_CLOCK.sub('', text)) if kind in {None, 'meal'} else None
     if details and kind is None and not any(re.search(pattern, text) for topic, pattern in TOPICS.items() if topic != 'meal'):
@@ -204,3 +249,47 @@ def interpret(text: str, now: datetime, aliases: dict[str, str] | None = None, *
             if not 1 <= meaning.duration <= 1440:
                 raise Clarify('활동 시간을 다시 확인해 주세요.')
     return meaning
+
+
+_TIMED_BLOCK = re.compile(r'알람|알림|깨워|리마인드|일정|약속|예약|회의|할\s*일|목표|루틴|예정|계획|[?？]')
+_PRICE = re.compile(r'\d[\d,]*\s*(?:천|만)?\s*원')
+
+
+def timed_meals(text: str, now: datetime) -> tuple[list[Meaning], bool] | None:
+    """Read "17시20분 텐동 18시 호떡1개" as a log of what was eaten when.
+
+    Returns the entries and whether the wording itself shows they are food
+    (a portion or a price). Without that evidence the caller confirms first.
+    """
+    normalized = repair_past_typos(normalize_domain_text(text)).strip()
+    clocks = list(_CLOCK.finditer(normalized))
+    lead = normalized[:clocks[0].start()].strip() if clocks else ''
+    if len(clocks) < 2 or lead not in {'', '오늘', '어제'} or _TIMED_BLOCK.search(normalized):
+        return None
+    day_word = lead or '오늘'
+    entries, evident, previous = [], False, None
+    for index, clock in enumerate(clocks):
+        end = clocks[index + 1].start() if index + 1 < len(clocks) else len(normalized)
+        rest = re.sub(r'^(?:쯤|경)?(?:에는|에|엔)?\s*', '', normalized[clock.end():end]).strip(' ,.·!~')
+        # A finished verb means a story; another life topic means another kind of record.
+        if not rest or len(rest) > 40 or re.search(r'[었았였했갔왔봤났샀]', rest) or kind_of(rest) not in {None, 'meal'}:
+            return None
+        try:
+            at, _, _ = clock_at(f'{day_word} {clock[0]}', now, 'meal', 'report')
+        except Clarify:
+            return None
+        if not clock['period'] and at.hour <= 11 and previous and at <= previous:
+            at += timedelta(hours=12)  # a list is told in order: "13시 … 6시 …" is 18:00
+        if at > now:
+            return None  # still ahead, so a plan and not something eaten
+        marker = MEAL_MARKER.search(rest)
+        name = MEAL_MARKER.sub(' ', rest).strip() if marker else rest
+        item = food(name)
+        if not item:
+            return None
+        evident = evident or item.quantity is not None or bool(_PRICE.search(name))
+        from .meal_understanding import MEAL_TYPES
+        entries.append(Meaning('meal', 'report', text, at, LABELS['meal'], True, ['timed'],
+                               meal_type=MEAL_TYPES[marker['meal']] if marker else None, foods=[item]))
+        previous = at
+    return entries, evident

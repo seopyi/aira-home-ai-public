@@ -212,7 +212,9 @@ def _reply(content: object) -> str | None:
     if re.search(r"(?:저장|등록|설정|추가|삭제|수정|예약|변경|기억|취소|복구|복원)\s*"
                  r"(?:해\s*(?:뒀|놨|드렸|둘게|드릴게|드리겠|줄게)|했|됐|되었|완료|할게)|"
                  r"(?:제거|빼|지워|지우|옮겨|옮기)\s*(?:해\s*)?(?:드릴게|드리겠|줄게)|"
-                 r"완료\s*처리\s*(?:했|해\s*(?:뒀|드렸|둘게))", reply):
+                 r"완료\s*처리\s*(?:했|해\s*(?:뒀|드렸|둘게))|"
+                 # This path stores nothing, so it may not echo an earlier "기록을 남겼어요".
+                 r"기록(?:을|도|으로)?\s*(?:남겼|남겨\s*(?:뒀|놨|드렸|둘게|드릴게)|했(?:습니다|어요)|해\s*(?:뒀|놨|드렸|둘게|드릴게))", reply):
         return None
     # Numbered instructions contain periods too. Splitting on them used to
     # remove later recipe steps; generation already has a bounded token count.

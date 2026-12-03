@@ -48,6 +48,8 @@ Cloudflare Access의 `ARIA Home` 앱은 `aria.hoseop.dev` 전체 호스트를 �
 
 Tunnel `aria-home`의 유일한 공개 경로는 `aria.hoseop.dev → http://127.0.0.1:8000`이다. **Protect with Access**를 켜서 Tunnel에서도 Cloudflare가 서명한 JWT의 팀과 ARIA 앱 AUD를 검증한다. 나머지 호스트는 404이며 private network 라우팅은 껐다. 이 설정은 connector가 받은 실제 구성 로그에서도 확인했다. [원본 서버 인증 검증](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/origin-parameters/).
 
+서버는 Host가 IP 주소·`localhost`이거나 `ARIA_ALLOWED_HOSTS`(쉼표 구분)에 있는 이름일 때만 요청을 받는다. Tunnel은 공개 도메인을 Host로 전달하므로 `.env`에 `ARIA_ALLOWED_HOSTS=aria.hoseop.dev`가 있어야 외부 접속이 동작하며, 없으면 400을 반환한다. 이 Mac의 브라우저가 연 다른 사이트가 DNS를 127.0.0.1로 돌려 개인 데이터를 읽는 것을 막기 위한 검사다. 다른 사이트에서 보낸 POST/PATCH/DELETE도 403으로 거부한다.
+
 서버는 `127.0.0.1:8000`에만 열리고, Uvicorn의 proxy header 신뢰 기능은 껐다. Tunnel과 `--lan`을 함께 켜거나 출처가 불분명한 기존 서버를 재사용하려 하면 실행을 거부한다. `/server/maintenance/*`, `/server/admin/*`, API 문서는 직접 Mac 내부 접속만 허용한다. 금융 API는 별도 금융 인증을 설정하지 않는 한 외부에서 사용할 수 없다. 응답은 `private, no-store`로 캐싱을 막는다.
 
 Tunnel 토큰은 `~/.config/aria/tunnel-token`, iPhone용 키는 `~/.config/aria/iphone-access.json`에 저장했다. 폴더 권한은 0700, 파일 권한은 0600이다. 키를 코드·DB·빌드 산출물에 넣지 않는다. iPhone에 한 번 입력하면 HTTPS origin별 Keychain에 저장되며 다른 서버와 HTTP 주소에는 전송하지 않는다. 리다이렉트도 따라가지 않는다.

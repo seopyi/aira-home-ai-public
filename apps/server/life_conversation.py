@@ -14,7 +14,8 @@ import time
 from aria_core.db import daily_plan, life_observations as observations
 from aria_core.db.connection import Q, atomic, fetchall, fetchone, get_conn
 from aria_core.text.domain import normalize_domain_text
-from .life_understanding import Clarify, LABELS, Meaning, _CLOCK, _DONE, clauses, clock_at, interpret, kind_of
+from .life_understanding import (Clarify, INTENTION, LABELS, Meaning, _CLOCK, _DONE, clauses, clock_at, interpret,
+                                 is_past_report, is_tenseless, kind_of, timed_meals)
 from .sleep_conversation import normalized_clocks
 
 logger = logging.getLogger(__name__)
@@ -142,6 +143,37 @@ def set_wake_plan(user: str, at: datetime, now: datetime, *, delivery='auto') ->
         payload={'route': 'goals', 'kind': 'day_plan_wake'})
 
 
+def plan_wake(user: str, at: datetime, now: datetime, source: str) -> dict:
+    """Set one day's wake briefing and keep it available for a follow-up correction."""
+    with atomic():
+        identity = set_wake_plan(user, at, now)
+        row = observations.save(user, kind='wake', status='planned', title=LABELS['wake'],
+            at=at.isoformat(timespec='seconds'), reported=now.isoformat(timespec='seconds'), source=source,
+            details={'recurring': False}, refs=[_reference(user, 'alarms', identity)])
+    _remember(user, row)
+    return row
+
+
+_LEAD = re.compile(r'^(?P<head>(?:(?:오늘|어제|그제)\s*)?(?:(?:오전|오후|아침|저녁|밤|새벽)\s*)?'
+                   r'\d{1,2}(?:\s*시(?:\s*\d{1,2}\s*분?|\s*반)?|:\d{2})\s*(?:에\s*)?(?:기상|취침))\s+(?P<rest>\S.*)$')
+_LEAD_BLOCK = re.compile(r'알람|알림|깨워|리마인드|일정|할\s*일|목표|루틴|예정|계획|도전|싶|해야|하자|할까|을까|가능|어때|추천|[?？]|안\s|못\s|않')
+
+
+def _leading_report(text, now, aliases):
+    """"9시30분 기상 롤드컵 보고 …": a stated wake or bedtime that opens a story."""
+    match = _LEAD.match(normalize_domain_text(text).strip())
+    if not match or _LEAD_BLOCK.search(match['rest']) or INTENTION.search(match['rest']) or kind_of(match['rest'], aliases):
+        return None
+    try:
+        meaning = interpret(match['head'], now, aliases)
+    except (Clarify, ValueError):
+        return None
+    if meaning is None or meaning.mode != 'report':
+        return None
+    meaning.source = text
+    return meaning
+
+
 def _plan(user, meaning, now):
     if meaning.kind == 'wake':
         if not meaning.clock:
@@ -164,9 +196,14 @@ def _describe(meaning):
     if meaning.kind == 'meal' and meaning.foods:
         from aria_core.db.lifelog import _MEAL_TYPES
         label = _MEAL_TYPES[meaning.meal_type or 'unspecified']
-        return f'{meaning.at:%m월 %d일} {label} · ' + ', '.join(item.label() for item in meaning.foods)
+        # Each entry of a timed list was given its own clock; say it back.
+        stamp = meaning.at.strftime('%m월 %d일 %H:%M' if 'timed' in meaning.inferred else '%m월 %d일')
+        return f'{stamp} {label} · ' + ', '.join(item.label() for item in meaning.foods)
     stamp = meaning.at.strftime('%m월 %d일 %H:%M' if meaning.mode == 'report' or meaning.clock else '%m월 %d일')
     return f'{stamp} {meaning.title}{detail}'
+
+
+_YES = {'네', '응', '맞아', '맞아요'}
 
 
 def _wake_feedback(user, meaning, now):
@@ -249,9 +286,11 @@ def _resolve(user, text):
         _pending.pop(user, None)
         return None
     replacement = None
-    if clean in {'네', '응', '맞아', '맞아요'} and pending['type'] == 'model':
+    if clean in _YES and pending['type'] == 'model':
         # Preserve quantities and clocks from the user's original evidence.
         replacement = pending['source'] + ' 완료'
+    elif clean in _YES | {'저장해', '저장해줘', '저장해 줘'} and pending['type'] == 'timed':
+        replacement = pending['source']
     elif clean in {'오전', '오후', '아침', '저녁'}:
         replacement = re.sub(r'(오전|오후|아침|저녁|밤|새벽)\s*(?=\d)', '', pending['source'])
         replacement = _CLOCK.sub(lambda m: clean + ' ' + m[0], replacement, count=1)
@@ -278,7 +317,7 @@ def _correction(user, text, now):
         return None
     rest = re.sub(r'^(?:아니(?:라)?[, ]*|정정\s*|수정\s*)', '', text)
     rest = re.sub(r'(?:로|으로)?\s*(?:수정|바꿔|정정)\s*(?:줘|주세요)?[.!~\s]*$', '', rest)
-    if re.search(r'알람|일정|할\s*일', rest):
+    if re.search(r'알람|알림|일정|할\s*일', rest):
         return None
     row = observations.get(user, recent['id'])
     if not row or row['revision'] != recent['revision']:
@@ -474,10 +513,34 @@ def handle(text: str, user: str, now: datetime, *, allow_model=True) -> dict | N
         from . import assistant_service as service
         if service._WAKE_REPORT_RE.fullmatch(normalized):
             return None
-        parts = clauses(text)
-        if len(parts) > 8:
-            return None
-        meanings = [interpret(part, now, aliases, forced_mode=(previous_pending or {}).get('forced_mode') if resolved != original_text else None) for part in parts]
+        skipped = []
+        timed = timed_meals(text, now)
+        if timed:
+            meanings, evident = timed
+            confirmed = bool(previous_pending and previous_pending.get('type') == 'timed' and resolved != original_text)
+            if not (evident or confirmed):
+                _pending[user] = {'source': text, 'kind': 'meal', 'type': 'timed', 'expires': time.monotonic() + TTL}
+                listing = ', '.join(f'{item.at:%H:%M} {item.foods[0].label()}' for item in meanings)
+                return _packet('life_clarify', f'식사 기록 {len(meanings)}건으로 이해했어요: {listing}. 저장할까요?')
+            parts = [text] * len(meanings)
+        else:
+            parts = clauses(text)
+            if len(parts) > 8:
+                return None
+            # "먹고 … 챙겨먹었고": a bare connective is as finished as the clause it leads into.
+            settled = [False] * len(parts)
+            for index in range(len(parts) - 2, -1, -1):
+                settled[index] = is_tenseless(parts[index]) and (settled[index + 1] or is_past_report(parts[index + 1]))
+            forced = (previous_pending or {}).get('forced_mode') if resolved != original_text else None
+            meanings = [interpret(part, now, aliases, forced_mode=forced, settled=settled[index]) for index, part in enumerate(parts)]
+            # What the speaker is about to do next is context for the reports before it.
+            kept = [index for index, (part, meaning) in enumerate(zip(parts, meanings))
+                    if not (meaning is None and INTENTION.search(part))]
+            if kept and len(kept) < len(parts) and all(meanings[index] is not None and meanings[index].mode == 'report' for index in kept):
+                skipped = [part for index, part in enumerate(parts) if index not in kept]
+                parts, meanings = [parts[index] for index in kept], [meanings[index] for index in kept]
+            if len(parts) == 1 and meanings[0] is None and (leading := _leading_report(text, now, aliases)):
+                meanings = [leading]
         recognized = [meaning for meaning in meanings if meaning is not None]
         if recognized and len(recognized) < len(meanings):
             # A story can mention an ordinary meal or activity among unrelated
@@ -523,6 +586,8 @@ def handle(text: str, user: str, now: datetime, *, allow_model=True) -> dict | N
                         title=meaning.title, at=meaning.at.isoformat(timespec='seconds'), reported=now.isoformat(timespec='seconds'),
                         source=meaning.source, details=asdict(meaning) | {'at': meaning.at.isoformat(timespec='seconds')}, refs=refs)
                 changed = mutated or changed
+        if skipped and changed:
+            answers.append('앞으로 하려는 일은 기록하지 않았어요.')
         if last:
             _remember(user, last)
         elif all(item.mode in {'query', 'deny'} for item in meanings):

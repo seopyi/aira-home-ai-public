@@ -8,7 +8,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .agenda_service import build_today_briefing_text, build_today_schedule_snapshot
-from .assistant_service import respond_to_user_text, stream_assistant_response
+from .assistant_service import MAX_UTTERANCE_CHARS, respond_to_user_text, stream_assistant_response
 from .nlp import parse as nlp_parse
 from .planning_service import (
     build_leave_briefing_text,
@@ -22,7 +22,7 @@ from .runtime import runtime_snapshot, start_runtime_services, stop_backup_worke
 from .sqlite_backup import backup_runtime_config, create_backup, list_backups
 from .usage_service import build_usage_dashboard_html, get_usage_dashboard_data
 from .web_dashboard import WEB_DIR, dashboard_html
-from .security import is_direct_local_request, is_local_management_path
+from .security import is_allowed_host, is_cross_site_write, is_direct_local_request, is_local_management_path
 from .daily_plan_api import router as daily_plan_router
 from .shopping_api import router as shopping_router
 from .reflections_api import router as reflections_router
@@ -57,7 +57,11 @@ app = FastAPI(
 
 @app.middleware("http")
 async def private_uncached_responses(request, call_next):
-    if is_local_management_path(request.url.path) and not is_direct_local_request(request):
+    if not is_allowed_host(request):
+        response = JSONResponse(status_code=400, content={"detail": "이 서버 주소는 허용 목록에 없어요. ARIA_ALLOWED_HOSTS 설정을 확인해 주세요."})
+    elif is_cross_site_write(request):
+        response = JSONResponse(status_code=403, content={"detail": "다른 사이트에서 보낸 변경 요청은 받지 않아요."})
+    elif is_local_management_path(request.url.path) and not is_direct_local_request(request):
         response = JSONResponse(status_code=403, content={"detail": "관리 기능은 이 Mac에서만 사용할 수 있어요."})
     else:
         response = await call_next(request)
@@ -243,6 +247,16 @@ def server_admin_usage_json(period: str = Query(default="today")) -> dict[str, o
     return get_usage_dashboard_data(period=period)
 
 
+MAX_CAPTURE_CHARS = 20_000
+
+
+def _require_finance_access_for(request: Request, text: str) -> None:
+    # Over-long text is refused or stored verbatim without being interpreted,
+    # so it never reaches the ledger and must not reach the patterns either.
+    if len(text) <= MAX_UTTERANCE_CHARS and is_finance_request(text):
+        require_finance_access(request)
+
+
 def _request_id(payload: dict) -> str | None:
     value=payload.get("request_id")
     if value is None:return None
@@ -254,8 +268,7 @@ def _request_id(payload: dict) -> str | None:
 @app.post("/server/assistant/respond")
 def server_assistant_respond(request: Request, payload: dict[str, object] = Body(...)) -> dict[str, object]:
     user_text = str(payload.get("user_text") or "").strip()
-    if is_finance_request(user_text):
-        require_finance_access(request)
+    _require_finance_access_for(request, user_text)
     user_id = str(payload.get("user_id") or "default")
     session_id = payload.get("session_id")
     safe_session = str(session_id) if session_id is not None else None
@@ -285,8 +298,7 @@ def server_assistant_stream(request: Request, payload: dict[str, object] = Body(
     이벤트 형식: data: <chunk>\\n\\n  /  data: [DONE]\\n\\n
     """
     user_text = str(payload.get("user_text") or "").strip()
-    if is_finance_request(user_text):
-        require_finance_access(request)
+    _require_finance_access_for(request, user_text)
     user_id = str(payload.get("user_id") or "default")
     session_id = payload.get("session_id")
     safe_session = str(session_id) if session_id is not None else None
@@ -422,8 +434,9 @@ def server_capture(request: Request, payload: dict[str, object] = Body(...)) -> 
     - DB/처리 오류는 실패 응답으로 반환하여 클라이언트의 재시도 목록 유지
     """
     text = str(payload.get("text") or "").strip()
-    if is_finance_request(text):
-        require_finance_access(request)
+    if len(text) > MAX_CAPTURE_CHARS:
+        raise HTTPException(422, f"캡처는 한 번에 {MAX_CAPTURE_CHARS:,}자까지 저장할 수 있어요.")
+    _require_finance_access_for(request, text)
     user_id = str(payload.get("user_id") or "default")
     source = str(payload.get("source") or "mobile")
 
@@ -431,9 +444,10 @@ def server_capture(request: Request, payload: dict[str, object] = Body(...)) -> 
         return {"ok": False, "reason": "empty_text"}
 
     from .request_receipts import mobile_write
+    capture = _capture_long_memo if len(text) > MAX_UTTERANCE_CHARS else _capture_once
     return mobile_write("capture", user_id, _request_id(payload),
                         {"text": text, "source": source},
-                        lambda: _capture_once(text, user_id, source))
+                        lambda: capture(text, user_id, source))
 
 
 @app.post("/server/capture/recover-life")
@@ -444,8 +458,27 @@ def server_recover_life_capture(payload: dict[str, object] = Body(...)) -> dict[
         recorded_on = date.fromisoformat(str(payload.get("recorded_on") or ""))
     except ValueError as exc:
         raise HTTPException(422, "원래 입력 날짜를 YYYY-MM-DD로 보내 주세요.") from exc
-    return recover_capture(str(payload.get("user_id") or "default"),
-                           str(payload.get("text") or "").strip(), recorded_on)
+    text = str(payload.get("text") or "").strip()
+    if len(text) > MAX_UTTERANCE_CHARS:
+        raise HTTPException(422, f"생활 기록으로 복구할 문장은 {MAX_UTTERANCE_CHARS}자까지 보낼 수 있어요.")
+    return recover_capture(str(payload.get("user_id") or "default"), text, recorded_on)
+
+
+def _capture_long_memo(text: str, user_id: str, source: str) -> dict:
+    """Keep a long paste verbatim; it is a note, never a command to interpret."""
+    from aria_core.db.calendar import add_task
+
+    memo_id = add_task(user_id=user_id, title=f"[캡처] {text}")
+    return {
+        "ok": True,
+        "saved": True,
+        "source": source,
+        "text": text,
+        "intent": "capture_memo",
+        "answer": "긴 글이라 해석하지 않고 원문 그대로 캡처 메모로 저장했어요. 할 일 목록에서 확인할 수 있어요.",
+        "mutated": True,
+        "memo_id": memo_id,
+    }
 
 
 def _capture_once(text: str, user_id: str, source: str) -> dict:
@@ -455,7 +488,10 @@ def _capture_once(text: str, user_id: str, source: str) -> dict:
     if result.get("reason") == "server_fast_error":
         raise HTTPException(status_code=500, detail="캡처를 저장하지 못했어요. 다시 시도해 주세요.")
     intent = result.get("intent")
-    if intent in {"life_clarify", "sleep_clarify", "sleep_select", "life_error"}:
+    if intent in {"life_clarify", "sleep_clarify", "sleep_select", "life_error", "wake_day_clarify"}:
+        return {"ok": True, "saved": False, "intent": intent, "answer": result.get("answer")}
+    if not result.get("mutated") and intent in {"goal_add", "wake_day_plan"}:
+        # Understood and answered (already there, time already past): the sentence is not a note to keep.
         return {"ok": True, "saved": False, "intent": intent, "answer": result.get("answer")}
     if not result.get("mutated") and intent != "sleep_record":
         from aria_core.db.calendar import add_task

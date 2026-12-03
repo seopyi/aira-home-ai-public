@@ -23,6 +23,10 @@ def ensure_test_import_paths() -> None:
 
 ensure_test_import_paths()
 
+# The in-process client calls the app as "testserver"; external-access tests
+# use the documented public name. Neither is trusted outside the test run.
+os.environ.setdefault("ARIA_ALLOWED_HOSTS", "testserver,aria.hoseop.dev")
+
 import config  # noqa: E402
 import init_db  # noqa: E402
 from aria_core.db import (  # noqa: E402

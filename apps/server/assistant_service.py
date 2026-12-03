@@ -1343,6 +1343,9 @@ _ROUTE_TIME_RE = re.compile(
     r"|.+?(?:까지|로|으로)\s*(?:몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요)"
     r"|.+?(?:가는\s*길|경로|지도).*(?:열어|보여|띄워)"
 )
+# Every alternative above ends in one of these words. Checking for them first
+# is linear and keeps the backtracking pattern away from text it cannot match.
+_ROUTE_TIME_CUE = re.compile(r"몇\s*분|얼마나|시간|걸려|걸리|걸릴까|가는데|소요|지도|열어|보여|띄워")
 
 
 def _extract_route_origin(text: str) -> str:
@@ -3048,6 +3051,31 @@ def _handle_goal_add(text: str, user_id: str) -> tuple[str, bool]:
     return f"'{title}' 목표를 등록했어요. 상기는 켜지 않았고, 원할 때 '이 목표 챙겨줘'라고 말하면 시작할게요.", True
 
 
+_PRACTICE_ADD_RE = re.compile(
+    r"^(?P<title>\S.*?)\s*꾸준히\s*(?:에다가|에다|에|으로|로)\s*"
+    r"(?:(?:설정|등록|추가|저장)\s*해\s*(?:줘|주세요|줄래)?|(?:넣어|올려)\s*(?:줘|주세요|줄래))[.!~\s]*$")
+
+
+def _handle_practice_add(text: str, user_id: str) -> tuple[str, bool] | None:
+    """"… 꾸준히에 추가해줘": the app's 꾸준히 list, not a to-do. The adverb alone never matches."""
+    from .utterance_policy import non_execution_reason
+    match = _PRACTICE_ADD_RE.fullmatch(normalize_domain_text(text).strip())
+    if not match or non_execution_reason(text):
+        return None
+    title = match["title"].strip(" ,.'\"")
+    # Drop an object or topic particle only where grammar allows one: 을/은 after a final consonant, 를/는 after a vowel.
+    if len(title) > 1 and "가" <= title[-2] <= "힣" and title[-1] in "을은를는":
+        if ((ord(title[-2]) - 0xAC00) % 28 != 0) == (title[-1] in "을은"):
+            title = title[:-1].rstrip()
+    if not title or len(title) > 60 or title in {"이거", "그거", "저거", "이것", "그것", "방금 거", "아까 거"}:
+        return "꾸준히에 넣을 일을 이름과 함께 말씀해 주세요. 예: '아침 스트레칭 꾸준히에 추가해줘'.", False
+    compact = re.sub(r"\s+", "", title)
+    if any(re.sub(r"\s+", "", str(goal.get("title") or "")) == compact for goal in _goal_candidates(user_id)):
+        return f"'{title}'은(는) 이미 꾸준히에 있어요. 새로 만들지 않았어요.", False
+    add_goal(user_id=user_id, title=title, source="conversation")
+    return f"꾸준히에 '{title}' 항목을 추가했어요. 알림은 켜지 않았어요.", True
+
+
 def _handle_goal_query(text: str, user_id: str) -> tuple[str, bool]:
     goals = _goal_candidates(user_id)
     if not goals:
@@ -3301,6 +3329,9 @@ def _match_rule(text: str, user_id: str, session_id: str | None = None) -> tuple
     return None, None
 
 
+MAX_UTTERANCE_CHARS = 1000
+
+
 def respond_to_user_text(
     user_text: str,
     *,
@@ -3315,6 +3346,12 @@ def respond_to_user_text(
     from .utterance_policy import asks_for_advice, clear_topic_references, non_execution_reason, text_request
     from aria_core.db import assistant_state
     from aria_core.text.conversation import conversation_control, split_silent_reply
+    if len((user_text or "").strip()) > MAX_UTTERANCE_CHARS:
+        # Refuse before taking the owner's turn lock: the rule patterns are
+        # superlinear, and one long input would stall this owner's voice and phone.
+        return {"handled": True, "intent": "input_too_long", "mutated": False,
+                "answer": f"한 번에 {MAX_UTTERANCE_CHARS}자까지 이해할 수 있어요. 나눠서 보내 주세요.",
+                "checked_at": now_iso(), "session_id": session_id}
     with turn(user_id):
         if request_id:
             status, saved = assistant_state.claim_request(user_id,request_id,user_text)
@@ -3352,6 +3389,12 @@ def respond_to_user_text(
                 dismiss_pending(user_id)
                 clear_topic_references(user_id)
                 result = _conversation_payload(user_text, user_id, session_id)
+        if result is None and (practice := _handle_practice_add(user_text, user_id)):
+            dismiss_pending(user_id)
+            clear_topic_references(user_id)
+            result = {"handled": True, "intent": "goal_add", "answer": practice[0], "mutated": practice[1],
+                      "checked_at": now_iso(), "session_id": session_id}
+            _save_turn_safe(user_text, practice[0], user_id)
         if result is None:
             from .life_conversation import handle as handle_life
             try:
@@ -3420,7 +3463,7 @@ def respond_to_user_text(
                 if sleep_result:
                     from .dialogue_state import dismiss_pending
                     intent, answer, mutated = sleep_result
-                    dismiss_pending(user_id, keep="sleep._pending" if intent == 'sleep_select' else None)
+                    dismiss_pending(user_id, keep={'sleep_select': "sleep._pending", 'wake_day_clarify': "wake._pending"}.get(intent))
                     clear_topic_references(user_id)
                     result = {"handled": True, "intent": intent, "answer": answer, "mutated": mutated,
                               "checked_at": now_iso(), "session_id": session_id}
@@ -3723,7 +3766,7 @@ def _respond_single(
             _save_turn_safe(text, answer, user_id)
             return _style_payload_answer(payload, user_id)
 
-        if _ROUTE_TIME_RE.search(text):
+        if _ROUTE_TIME_CUE.search(text) and _ROUTE_TIME_RE.search(text):
             answer, mutated, client_action = _handle_route_time_query(text, user_id, session_id=session_id)
             answer = _apply_speech_style(answer, user_id=user_id)
             payload = {
@@ -3979,6 +4022,11 @@ def stream_assistant_response(
         request_id=request_id,
         _skip_general_chat=True,
     )
+    if result.get("intent") == "input_too_long":
+        # Refused, not handled: sent as an error so the phone keeps the typed text in its pending queue.
+        yield f"data: {json.dumps({'error': result['answer'], 'done': True, 'intent': 'input_too_long'}, ensure_ascii=False)}\n\n"
+        yield "data: [DONE]\n\n"
+        return
     if result.get("handled"):
         answer = result.get("answer") or ""
         yield f"data: {json.dumps({'delta': answer, 'done': True, 'intent': result.get('intent')}, ensure_ascii=False)}\n\n"
