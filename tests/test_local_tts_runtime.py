@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import threading
+import types
 import unittest
 import asyncio
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 
@@ -90,7 +91,11 @@ class LocalTTSRuntimeTests(unittest.TestCase):
                 yield {"type": "WordBoundary"}
                 yield {"type": "audio", "data": b"mp3"}
 
-        with patch.object(local_tts, "LOCAL_TTS_RATE", "-5%"), patch("edge_tts.Communicate", return_value=Stream()) as request:
+        # A stand-in module: the request's arguments are checked without the
+        # edge-tts package, which only the desktop client installs.
+        request = MagicMock(return_value=Stream())
+        with patch.object(local_tts, "LOCAL_TTS_RATE", "-5%"), \
+                patch.dict("sys.modules", {"edge_tts": types.SimpleNamespace(Communicate=request)}):
             result = asyncio.run(local_tts._edge_tts_bytes("안녕하세요", "ko-KR-SunHiNeural"))
         self.assertEqual(result, b"mp3")
         request.assert_called_once_with("안녕하세요", "ko-KR-SunHiNeural", rate="-5%")

@@ -27,8 +27,10 @@ class PCVoiceCommandTests(unittest.TestCase):
         cases = (("메모장 열어줘", "try_open_app"), ("크롬 좀 켜줘", "try_open_app"),
                  ("유튜브 열어 줄래?", "try_open_website"), ("컴퓨터 절전 모드로 전환해줘", "sleep_pc"),
                  ("화면 잠가줘", "lock_pc"), ("컴퓨터 꺼줘", "shutdown_pc"), ("종료 취소해줘", "cancel_shutdown"))
+        # 크롬 is listed for macOS only; the parsing is the same on every host.
         for phrase, target in cases:
-            with self.subTest(phrase=phrase), patch.object(pc, target, return_value=(True, "ok")) as action:
+            with self.subTest(phrase=phrase), patch.object(pc, "_APP_MAP", pc._APP_MAP_MAC), \
+                    patch.object(pc, target, return_value=(True, "ok")) as action:
                 self.assertEqual(pc.handle_pc_command(phrase), (True, "ok"))
                 action.assert_called_once()
 
