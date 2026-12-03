@@ -18,8 +18,9 @@ node_modules/
 xcuserdata/
 *.xcuserstate
 
-# Local DB data
-data/
+# Local DB data. Anchored: a bare `data/` also swallowed source packages
+# named `data`, which is how the Android data layer was never committed.
+/data/
 *.db
 *.sqlite
 
