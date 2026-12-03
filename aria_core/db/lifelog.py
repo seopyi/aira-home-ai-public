@@ -22,6 +22,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from aria_core.db.connection import get_conn, Q, fetchall, fetchone, now_iso as _now_iso
+from aria_core.time_utils import now_local
 
 DEFAULT_USER = "default"
 
@@ -37,7 +38,8 @@ def _now() -> str:
 
 
 def _today() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
+    # The app's day, as the API reads it; not the host clock, which may be UTC.
+    return now_local().strftime("%Y-%m-%d")
 
 
 # ── 운동 기록 ───────────────────────────────────────────────────────────────
@@ -63,7 +65,7 @@ def add_exercise(
 
 def list_exercise_logs(user_id: str = DEFAULT_USER, days: int = 7) -> list[dict]:
     """최근 N일 운동 기록 (최신순)"""
-    since = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+    since = (now_local() - timedelta(days=days)).isoformat(timespec="seconds")
     conn = _conn(); cur = conn.cursor()
     cur.execute(Q("""SELECT * FROM exercise_logs
                WHERE user_id=? AND recorded_at >= ?
@@ -119,7 +121,7 @@ def add_meal(
 
 def list_meal_logs(user_id: str = DEFAULT_USER, days: int = 7) -> list[dict]:
     """최근 N일 식사 기록 (최신순)"""
-    since = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+    since = (now_local() - timedelta(days=days)).isoformat(timespec="seconds")
     conn = _conn(); cur = conn.cursor()
     cur.execute(Q("""SELECT * FROM meal_logs
                WHERE user_id=? AND recorded_at >= ?
@@ -194,7 +196,7 @@ def get_latest_condition_entry(
 
 def list_journals(user_id: str = DEFAULT_USER, days: int = 30) -> list[dict]:
     """최근 N일 일기 목록 (최신순)"""
-    since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    since = (now_local() - timedelta(days=days)).strftime("%Y-%m-%d")
     conn = _conn(); cur = conn.cursor()
     cur.execute(Q("""SELECT * FROM journal_entries
                WHERE user_id=? AND entry_date >= ?
@@ -226,7 +228,7 @@ def add_highlight(
 
 def list_highlights(user_id: str = DEFAULT_USER, days: int = 90) -> list[dict]:
     """최근 N일 하이라이트"""
-    since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    since = (now_local() - timedelta(days=days)).strftime("%Y-%m-%d")
     conn = _conn(); cur = conn.cursor()
     cur.execute(Q("""SELECT * FROM lifelog_highlights
                WHERE user_id=? AND highlight_date >= ?
