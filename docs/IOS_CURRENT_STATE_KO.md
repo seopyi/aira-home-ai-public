@@ -1,10 +1,12 @@
 # ARIA iOS 현재 구조와 기능
 
-> 기준일: 2026-11-05
+> 기준일: 2026-12-03
 > 코드 기준 경로: `apps/mobile/ios/AiraHomeAI`
 > 목적: 다음 AI 작업자가 iOS 전체를 다시 스캔하지 않고 구조, 연결 상태, 위험 요소를 빠르게 파악하게 한다.
 
 ## 1. 가장 먼저 읽을 요약
+
+- **2026-12-03 화면 전면 교체(소스·시뮬레이터 검증, 실기기 미설치)**: 하단 탭을 ARIA·메모·캘린더 셋으로 줄이고 세 화면을 상자 없는 새 디자인으로 바꿨다. 타임라인·인사이트·꾸준히·오늘 상태·월정액은 설정 → 더 보기로 옮겼다. 구성은 4.12, 바뀐 것과 빠진 것은 `docs/IOS_REDESIGN_MEMO_KO.md`를 본다. Swift 단위 72개와 UI 27개(일회용 서버) 통과. `HomeModeGoalUITests`와 `LifestylePlanUITests.testTodayCheck…`는 꾸준히 화면의 예전 문구("오늘은 쉬어가는 날", "오늘 실천 완료")를 기다려 실패하는데, 화면은 이미 "… · HH:mm 체크"로 바뀌어 있었고 이번 교체 범위 밖이다.
 
 - **2026-11-06 채팅·생활 연동(빌드 8 소스)**: 성공한 채팅/API 쓰기 뒤 `ariaDataChanged`로 홈·꾸준히·인사이트·할 일·타임라인을 갱신한다. 진행 중인 오래된 홈/목표 조회는 최신 저장 결과를 덮지 않고 다시 읽는다. 기상 카드에 `today_performed_at`의 실제 시각을 쓰고 인사이트는 오늘의 `wake_at`을 표시한다. 서버에서 기상 버튼·채팅·건강 기록을 연결하며 수면 시간/컨디션과 함께 정정한다. Python 634개·Swift 71개와 관련 UI 검증. 설치 상태는 `docs/evaluation/2026-11-06-connected-lifelog.json` 참조.
 
@@ -67,13 +69,12 @@
 ```text
 AiraHomeAIApp
   └─ ContentView
-      ├─ AriaViewModel (홈, 대화, 캡처가 공유)
-      ├─ HomeView
-      ├─ ScheduleView ─ DayViewModel
-      ├─ DayView ───── DayViewModel
-      ├─ InsightView ─ InsightViewModel
-      ├─ GoalsView ─── GoalsViewModel
-      └─ SettingsView
+      ├─ AriaViewModel (홈, 메모, 캘린더, 캡처가 공유)
+      ├─ 탭: HomeView ──── HomeFlowModel, DailyPlanViewModel(오늘·내일), DayViewModel
+      ├─ 탭: MemoView ──── DailyPlanViewModel(오늘·내일), ShoppingListModel
+      ├─ 탭: ScheduleView ─ DayViewModel, DailyPlanViewModel(선택한 날)
+      ├─ 탭 밖: DayView · InsightView · GoalsView · TodayStatusView (설정 → 더 보기, 알림에서 연다)
+      └─ SettingsView (루트 한 곳에서 띄운다)
           └─ MemoryView ─ MemoryViewModel
 
 각 ViewModel
@@ -86,6 +87,8 @@ AiraHomeAIApp
 ## 4. 화면별 기능 상태
 
 ### 4.1 ARIA 홈 — `HomeView.swift`
+
+> 2026-12-03에 화면을 교체했다. 현재 구성은 4.12를 먼저 본다. 아래 목록 중 오늘의 문장·상태 스트립·집/외출 모드·최근 대화는 `TodayStatusView`(설정 → 더 보기 → 오늘 상태)로 옮긴 내용이다.
 
 구현된 기능:
 
@@ -109,6 +112,8 @@ AiraHomeAIApp
 - 서버 오프라인이고 캐시도 없으면 홈 상태 문구에서 설정 확인을 안내한다.
 
 ### 4.2 흐름(월간) — `ScheduleView.swift`
+
+> 2026-12-03에 화면을 교체했다. 현재 구성은 4.12를 먼저 본다. 월정액은 설정 → 더 보기로 옮겼다.
 
 구현된 기능:
 
@@ -203,7 +208,8 @@ AiraHomeAIApp
 
 - 홈 빠른 동작에서 `BriefingView`와 `ConversationsView`를 연다.
 - 두 sheet 모두 명시적 닫기 버튼과 swipe dismiss를 지원한다.
-- 커스텀 하단 탭바와 지연 생성·상태 보존 패널로 여섯 화면을 직접 선택한다. 시스템 TabView의 5개 초과 `More` 내비게이션을 만들지 않는다. 열린 화면은 상태를 유지하며 숨은 화면은 터치/접근성에서 제외하고 주기 조회를 멈춘다. 각 화면은 다시 선택될 때 최신 데이터를 읽는다.
+- 2026-12-03부터 하단 탭은 ARIA·메모·캘린더 셋이고 나머지 화면은 설정 → 더 보기에서 연다(4.12). 아래 설명의 패널 방식은 그대로다.
+- 커스텀 하단 탭바와 지연 생성·상태 보존 패널로 화면을 직접 선택한다. 시스템 TabView의 5개 초과 `More` 내비게이션을 만들지 않는다. 열린 화면은 상태를 유지하며 숨은 화면은 터치/접근성에서 제외하고 주기 조회를 멈춘다. 각 화면은 다시 선택될 때 최신 데이터를 읽는다.
 
 ### 4.10 내 사이트 — `SitesView.swift`
 
@@ -226,6 +232,18 @@ AiraHomeAIApp
 - 내 사이트는 요약 수치, 행사 날짜·공식 안내와 소식의 위계를 정리하고 기존 DTO의 출처 상태를 표시한다. 사이트 상세에서 제목 반복을 줄였다. 조회 실패/오프라인/알 수 없는 건수 구분은 유지한다.
 - 하단 6개 탭은 루트의 `safeAreaInset`으로 영역을 확보하고 불투명 배경을 사용한다. 열린 탭의 상태 보존·접근성 분리와 숨은 탭 조회 중단은 유지한다.
 - 범위는 iOS 화면 소스와 시뮬레이터 검증이다. 운영 서버·실제 DB·연결 키·실기기 설치는 변경하지 않는다. 검증 기록은 `docs/evaluation/2026-10-23-ios-design-polish.json`을 참조한다.
+
+### 4.12 2026-12-03 화면 전면 교체 (탭 3개)
+
+기준 시안과 빠진 요소는 `docs/IOS_REDESIGN_MEMO_KO.md`에 있다. 범위는 iOS 화면 소스와 시뮬레이터 검증이며 서버·운영 DB·실기기 설치는 바꾸지 않았다.
+
+- **탭**: ARIA / 메모 / 캘린더 (`AriaScreen.home/memo/calendar` = 0/1/2). 타임라인(3)·인사이트(4)·꾸준히(5)·오늘 상태(6)는 탭에 없고 `SettingsView`의 "더 보기"(`more-timeline`, `more-insight`, `more-goals`, `more-status`, `open-monthly-subscriptions`)와 알림 경로에서 연다. 설정 시트는 `ContentView` 한 곳에서 띄우고 각 화면 머리줄의 톱니(`open-settings`)가 연다.
+- **홈(아침·낮)** — 사용 중. 구슬 + ARIA 한 줄(누르면 대화 기록), "오늘 흐름"(일정·생활 기록·알림·빈 시간·취침 권장을 한 줄씩, 다음 일정은 펼쳐서 준비·이동·여유 막대와 출발·도착 시각), 할 일 체크, 아래 고정 입력창. `HomeFlowModel`이 `/server/planning/today`(120초)와 `/api/lifelog/timeline`(30초)을 읽는다. `departure_at`은 준비를 시작할 시각이고 나서는 시각은 여기에 `prep_minutes`를 더한 값이다.
+- **홈(밤)** — 사용 중. 머리줄의 해/달로 전환하고 21시~4시에는 먼저 열린다. 오늘 돌아보기(남은 할 일 체크·내일로 넘기기, 하루 기분 → 컨디션 8/5/3 기록), 내일 기상(저장된 시각 또는 서버 권장, "이 시각으로 맞추고 취침" = 내일 기상 저장 + 취침 기록 시작), 내일 챙길 것. 입력창은 내일 할 일 추가로 바뀐다. "내일로 넘기기"는 서버에 옮기기가 없어 내일에 추가한 뒤 오늘 것을 지운다.
+- **메모** — 사용 중. 맨 위 입력을 보내면 기존 빠른 캡처 경로(ARIA 분류)로 가고, 입력 중에는 오늘 할 일/내일 할 일/장보기로 바로 담는 선택지가 나온다. 목록은 하루 계획(오늘·내일)과 장보기다. 캡처 이력, 날짜 없는 자유 메모는 서버에 없어 미구현이다.
+- **캘린더** — 사용 중. 월 달력(일정 점), 선택한 날의 일정(펼치면 시간·장소·메모·알림, 수정·삭제)·할 일(그 날짜의 하루 계획)·일정에 딸리지 않은 알림. "+"는 일정(제목 → `EventEditorView`) 또는 할 일(그 날에 바로 추가). 아래 입력창은 선택한 날짜를 앞에 붙여 채팅으로 보낸다.
+- 탭 화면의 머리줄과 아래 입력창은 `safeAreaInset`에 있어 바깥의 `accessibilityHidden`이 닿지 않는다. `ariaInset(active:)`로 숨긴 탭에서는 자리만 남기고 화면 읽기·터치에서 뺀다.
+- 디버그 빌드 전용 실행 인자: `-aria_start_screen <0…6>`(시작 화면), `-aria_home_mode day|night`(홈 아침/밤 고정). 화면 캡처와 UI 테스트용이다.
 
 ## 5. iOS가 실제 호출하는 서버 API
 
@@ -339,6 +357,8 @@ AiraHomeAIApp
 
 ## 10. 테스트와 검증
 
+- 2026-12-03 화면 전면 교체: iPhone 17 시뮬레이터와 포트별 빈 DB의 일회용 서버로 Swift 단위 72개, UI 27개를 통과했다. UI는 메모 추가·체크·장보기, 캘린더 일정 추가·수정·삭제와 달 유지, 홈 할 일 체크, 밤 화면의 내일로 넘기기·기분·내일 할 일·취침(`HomeFlowUITests` 신규), 설정 → 더 보기로 여는 타임라인·인사이트·꾸준히·오늘 상태·월정액, 오프라인 입력 보관을 포함한다. 실패 2개는 꾸준히 화면의 예전 문구를 기다리는 기존 불일치다(`HomeModeGoalUITests` 92행, `LifestylePlanUITests` 120행). `ConnectedSitesUITests`와 `testActualPlanDetailsEditingAndOldArchive`는 전용 픽스처가 필요해 돌리지 않았다. `testLaunch`는 가로 구성으로도 실행되므로 끝날 때 세로로 되돌린다(되돌리지 않으면 뒤 테스트가 가로 화면에서 실패한다). `xcode-select`가 Command Line Tools를 가리키면 `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`를 줘야 한다.
+
 - 2026-10-21 모바일 보안 정리: 서버 121개와 iOS 단위 40개를 통과했다. 특수 key 개별 삭제와 구형 서버의 안전한 거부, 사용자별 쓰기, 로컬 관리의 외부 Origin 차단, 외부 HTTPS, Keychain/헤더 검증을 확인했다. 운영 서버와 실기기 업데이트는 수행하지 않았다. 상세는 `docs/MOBILE_SECURITY_REVIEW_KO.md`와 `docs/evaluation/2026-10-21-mobile-security.json` 참조.
 
 - 2026-10-21 꾸준히 개편: 관련 서버 회귀 110개와 마지막 실천 기록 검사 26개, Swift 단위 37개가 통과했다. 시뮬레이터의 서로 다른 UI 4개에서 탭 열기, 이름만 등록→실천→한 줄→달력, 쉼→실천→보관 이력, 집/외출 재실행과 별도 설정 화면의 3일→7일 저장을 확인했다. 집/외출·설정 UI는 최종 화면 구조로 다시 실행해 통과했다. 원격 APNs/FCM 전송과 운영 서버/실기기 업데이트는 별도다. `docs/evaluation/2026-10-21-practice-tracking.json` 참조.
@@ -377,7 +397,7 @@ AiraHomeAIApp
 | 파일 | 책임 |
 |---|---|
 | `AiraHomeAIApp.swift` | 앱 진입, AppDelegate, 알림 delegate |
-| `ContentView.swift` | 루트 탭, 공유 `AriaViewModel`, 캡처 시트 |
+| `ContentView.swift` | 루트 탭 3개와 탭 밖 화면(`AriaScreen`), 공유 `AriaViewModel`, 설정·캡처 시트 |
 | `AppSettings.swift` | 서버 URL/userId 저장 및 정규화 |
 | `AriaAPI.swift` | 전체 HTTP/SSE 클라이언트 |
 | `AssistantStreamDecoder.swift` | SSE 데이터/오류/완료 표식 검증 |
@@ -386,11 +406,16 @@ AiraHomeAIApp
 | `ServerAccessStore.swift` | HTTPS origin별 Access 키의 Keychain 보관, 인증 헤더, 리다이렉트 차단 |
 | `AriaViewModel.swift` | 홈/대화/캡처, 일간/월간, 인사이트 ViewModel |
 | `PersonalStatusViewModel.swift` | 오늘 건강 상태 조회, 물·몸무게·컨디션·수면 mutation |
-| `HomeView.swift` | 홈 대시보드와 텍스트 composer |
+| `HomeView.swift` | 홈: ARIA 한 줄, 오늘 흐름, 할 일, 아래 입력창, 아침/밤 전환 |
+| `HomeFlowModel.swift` | 오늘 흐름 줄 만들기(일정·생활 기록·알림·빈 시간·취침 권장), 출발 계획 해석, 밤 화면 기록 |
+| `HomeNightView.swift` | 홈 밤 화면: 오늘 돌아보기, 내일 기상, 내일 챙길 것 |
+| `TodayStatusView.swift` | 예전 홈 조각 모음: 오늘의 문장, 건강 상태 스트립, 집/외출 모드, 최근 대화 |
+| `MemoView.swift` | 메모: 입력·바로 담기, 하루 계획(오늘·내일)과 장보기 목록 |
+| `AriaRefinedKit.swift` | 홈·메모·캘린더 공용 부품(머리줄, 입력창, 글자 버튼, 캡슐, 밑줄 탭, 체크 원) |
 | `DailyQuoteView.swift` | 오늘의 문장 DTO, 홈 표시, 원문·번역 출처 시트 |
 | `ConditionResultView.swift` | 홈 자동 컨디션·수면 시간·7시간 기준 부족 결과 |
 | `HomeModeView.swift` | 서버에 저장하는 집/외출 모드와 실제 저장 결과 표시 |
-| `ScheduleView.swift` | 월간 달력과 선택일 아젠다 |
+| `ScheduleView.swift` | 캘린더: 월 달력, 선택한 날의 일정·할 일·알림, 추가 줄, 날짜 붙여 보내는 입력창 |
 | `DayView.swift` | 오늘 세로 타임라인 |
 | `InsightView.swift` | 7일 인사이트 시각화와 응답 파싱 |
 | `GoalsView.swift` | 꾸준히 목록, 이름 등록, 오늘 실천/쉼, 월간 일수, 보관 이력 |
@@ -398,7 +423,7 @@ AiraHomeAIApp
 | `GoalDetailSheet.swift` | 실천 달력·뿌듯함 한 줄·이력, 별도 이름/리듬/한국 시각/전달 설정 |
 | `CaptureView.swift` | 빠른 입력과 영속 대기 목록, 명시적 재시도 |
 | `MemoryView.swift` | 장기 기억 목록/필터/삭제 |
-| `SettingsView.swift` | 연결, userId, 서버 주소, 정적 설정 표시 |
+| `SettingsView.swift` | 더 보기(타임라인·인사이트·꾸준히·오늘 상태·월정액), 연결, userId, 서버 주소, 정적 설정 표시 |
 | `BriefingView.swift` | 브리핑 화면(현재 진입 경로 없음) |
 | `ConversationsView.swift` | 전체 대화 화면(현재 진입 경로 없음) |
 | `AriaTheme.swift` | 색상, 폰트, 공용 카드/헤더 |
