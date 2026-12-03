@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, time, timedelta
 from typing import Optional
 
+from aria_core.text.domain import LATE_NIGHT_HOURS
 from aria_core.time_utils import now_local
 
 
@@ -105,8 +106,9 @@ def parse_datetime(text: str, now: Optional[datetime] = None) -> Optional[dateti
       이번주/다음주/지난주 + 요일
       N월 N일 / N일 (당월)
       오전/오후/저녁/아침/점심/밤 + N시 N분
-      N분 후, N시간 후
+      N분 후, N시간 후, N시간 M분 후
       한 시간 반, 두 시간 반
+      밤 12시, 밤 1~4시 → 그날 밤이 지난 다음 날 새벽
       이번 주말, 다음 주말
     """
     if now is None:
@@ -137,7 +139,9 @@ def parse_time_range(text: str, now: Optional[datetime] = None) -> Optional[tupl
     end_text = match.group("end")
     explicit_period = bool(re.search(r"오전|오후|아침|저녁|밤|새벽", end_text))
     if not explicit_period:
-        end_text = str(start_parts.get("time_of_day_label", "")) + end_text
+        # 밤 12시부터 6시: the end is already past midnight, not 밤 6시 (18:00).
+        inherited = "새벽" if start_parts.get("midnight_rollover") else start_parts.get("time_of_day_label", "")
+        end_text = str(inherited) + end_text
     end_parts = _extract_all(end_text, start)
     end = _build_datetime(end_parts, start)
     if end is None:
@@ -151,8 +155,25 @@ def parse_time_range(text: str, now: Optional[datetime] = None) -> Optional[tupl
 
 
 def parse_date_only(text: str, now: Optional[datetime] = None) -> Optional[date]:
-    dt = parse_datetime(text, now)
+    """The spoken calendar day: "오늘 밤 12시까지" is still 오늘."""
+    now = now or now_local()
+    parsed = _extract_all(text, now)
+    parsed.pop("midnight_rollover", None)
+    dt = _build_datetime(parsed, now)
     return dt.date() if dt else None
+
+
+def move_to_date(dt: datetime, base: date, text: str) -> datetime:
+    """Put a parsed clock on the day of `base`, with "밤 12시" ending that day.
+
+    A `base` datetime that is itself past midnight (01:00) already belongs to
+    that night, so moving it to "밤 2시" stays on the same date.
+    """
+    past_midnight = isinstance(base, datetime) and base.hour < 5
+    moved = datetime.combine(base.date() if isinstance(base, datetime) else base, dt.time())
+    if not past_midnight and any(_is_late_night(m) and int(m.group(1)) % 12 == dt.hour for m in re.finditer(_NIGHT_CLOCK, text)):
+        moved += timedelta(days=1)
+    return moved
 
 
 def parse_change_datetime(text: str, now: Optional[datetime] = None) -> Optional[datetime]:
@@ -173,8 +194,9 @@ def parse_change_datetime(text: str, now: Optional[datetime] = None) -> Optional
     if not re.search(r"오전|오후|아침|저녁|밤|새벽",expression):
         labels=re.findall(r"오전|오후|아침|저녁|밤|새벽",text[:destination.start()])
         if labels:expression=labels[-1]+" "+expression
-    clock=parse_datetime(expression,now=parsed)
-    return parsed.replace(hour=clock.hour,minute=clock.minute) if clock else None
+    # The source clock ("밤 12시 대신 9시") must not shift the destination's date.
+    day=parse_date_only(text,now=now) or parsed.date()
+    return parse_datetime(expression,now=now if day==now.date() else datetime.combine(day,time.max))
 
 
 def has_time_expression(text: str) -> bool:
@@ -202,6 +224,14 @@ _TIME_OF_DAY = {
     "밤": (21, 0),
     "자정": (0, 0),
 }
+
+
+# Only a clock right after 밤 is a night clock: "2시에 밤 사기" stays 2시.
+_NIGHT_CLOCK = r"밤\s*(?:에|늦게)?\s*(\d{1,2})\s*(?:시(?!\s*간)|:\d{2})"
+
+
+def _is_late_night(match: re.Match[str]) -> bool:
+    return int(match.group(1)) in LATE_NIGHT_HOURS
 
 
 def _extract_all(text: str, now: datetime) -> dict:
@@ -272,11 +302,19 @@ def _extract_all(text: str, now: datetime) -> dict:
             result["time_of_day_label"] = label
             break
 
+    # ── N시간 M분 뒤/후 ────────────────────────
+    hour_minute_match = re.search(
+        r"(한|두|세|네|다섯|\d+)\s*시간\s*(\d+)\s*분\s*[뒤후있]", text
+    )
+    if hour_minute_match:
+        hours = _kr_num(hour_minute_match.group(1))
+        result["relative_minutes"] = hours * 60 + int(hour_minute_match.group(2))
+
     # ── N시간 반 (한국어 숫자 포함) ────────────
     half_hour_match = re.search(
         r"(한|두|세|네|다섯|\d+)\s*시간\s*반", text
     )
-    if half_hour_match:
+    if half_hour_match and "relative_minutes" not in result:
         hours = _kr_num(half_hour_match.group(1))
         result["relative_minutes"] = hours * 60 + 30
 
@@ -288,15 +326,21 @@ def _extract_all(text: str, now: datetime) -> dict:
 
     # ── N분 뒤/후 ──────────────────────────────
     m_rel_m = re.search(r"(\d+)\s*분\s*[뒤후있]", text)
-    if m_rel_m:
+    if m_rel_m and "relative_minutes" not in result:
         result["relative_minutes"] = int(m_rel_m.group(1))
+
+    # ── 밤 12시, 밤 1~4시 (자정을 넘긴 시각) ────
+    late_night = {m.start(1) for m in re.finditer(_NIGHT_CLOCK, text) if _is_late_night(m)}
 
     # ── N시 ────────────────────────────────────
     m_h = re.search(r"(\d{1,2})\s*시(?!\s*간)", text)
     if m_h:
         hour = int(m_h.group(1))
         label = result.get("time_of_day_label", "")
-        if label in ("오전", "아침", "새벽") and hour == 12:
+        if m_h.start(1) in late_night:
+            hour %= 12
+            result["midnight_rollover"] = True
+        elif label in ("오전", "아침", "새벽") and hour == 12:
             hour = 0
         elif label in ("오후", "저녁", "밤") and hour < 12:
             hour += 12
@@ -314,7 +358,10 @@ def _extract_all(text: str, now: datetime) -> dict:
     colon = re.search(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)",text)
     if colon:
         hour=int(colon[1]);label=result.get("time_of_day_label","")
-        if label in ("오전","아침","새벽") and hour==12:hour=0
+        result.pop("midnight_rollover",None)
+        if colon.start(1) in late_night:
+            hour%=12;result["midnight_rollover"]=True
+        elif label in ("오전","아침","새벽") and hour==12:hour=0
         elif label in ("오후","저녁","밤") and hour<12:hour+=12
         result.update(hour=hour,minute=int(colon[2]))
 
@@ -390,7 +437,8 @@ def _build_datetime(p: dict, now: datetime) -> Optional[datetime]:
         return None
 
     # 날짜 없고 시간만 있으면 오늘로
-    if target_date is None:
+    date_omitted = target_date is None
+    if date_omitted:
         target_date = now.date()
 
     # ── 시간 결정 ──────────────────────────────
@@ -405,6 +453,10 @@ def _build_datetime(p: dict, now: datetime) -> Optional[datetime]:
         hour, minute = 9, 0
 
     try:
-        return datetime(target_date.year, target_date.month, target_date.day, hour, minute)
+        result = datetime(target_date.year, target_date.month, target_date.day, hour, minute)
     except ValueError:
         return None
+    # 새벽 0시 30분에 말한 "밤 1시"는 내일이 아니라 곧 올 1시다.
+    if p.get("midnight_rollover") and not (date_omitted and result > now):
+        result += timedelta(days=1)
+    return result

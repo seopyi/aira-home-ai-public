@@ -12,7 +12,7 @@ from aria_core.alarms.service import create_or_update_alarm
 from aria_core.db.calendar import add_event, delete_event, get_event, list_alarms, list_events, update_event, update_alarm
 from aria_core.time_utils import now_local
 from aria_core.db.connection import transactional
-from .nlp.date_parser import has_date_expression, has_time_expression, parse_date_range, parse_datetime, parse_change_datetime
+from .nlp.date_parser import has_date_expression, has_time_expression, move_to_date, parse_date_only, parse_date_range, parse_datetime, parse_change_datetime
 from .nlp.entity_extractor import _DATE_TIME_PATTERNS
 
 CONTEXT_SECONDS = 600
@@ -175,12 +175,12 @@ def _move_event(user_id: str, event: dict, request: str, *, confirmed: bool = Fa
             _put(_pending, user_id, kind="move_time", ids=[event["id"]], request=request)
             return f"'{event['title']}' 일정을 언제로 옮길까요?", False
         if not has_date_expression(request):
-            new_start = new_start.replace(year=old_start.year, month=old_start.month, day=old_start.day)
+            new_start = move_to_date(new_start, old_start, request)
         else:
             # Relative dates refer to today, rather than to the existing event.
-            target = parse_datetime(request, now=now_local())
+            target = parse_date_only(request, now=now_local())
             if target:
-                new_start = new_start.replace(year=target.year, month=target.month, day=target.day)
+                new_start = move_to_date(new_start, target, request)
         if not has_time_expression(request):
             new_start = new_start.replace(hour=old_start.hour, minute=old_start.minute)
     new_end = new_start + (old_end - old_start)

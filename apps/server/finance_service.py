@@ -13,7 +13,8 @@ from pydantic import BaseModel, Field
 from aria_core.db import finance
 from aria_core.time_utils import now_local
 from aria_core.text.domain import normalize_domain_text
-from .nlp.date_parser import parse_date_range, parse_datetime
+from .nlp.date_parser import parse_date_only, parse_date_range
+from .sleep_conversation import _day
 
 
 def is_finance_request(text: str) -> bool:
@@ -77,17 +78,20 @@ def handle_finance_text(text: str, user_id: str) -> tuple[str, bool]:
         if bill:
             if not re.search(r"\d{1,2}\s*일|오늘|내일|모레", text):
                 return "카드값을 낼 결제일도 알려주세요. 예: '신한카드 카드값 30만원, 10월 25일로 기록해줘'.", False
-            due = parse_datetime(text, now=now)
+            due = parse_date_only(text, now=now)
             if due is None:
                 return "카드 결제일을 확인하지 못했어요. 월과 일을 알려주세요.", False
             card = re.search(r"([가-힣A-Za-z]+카드)(?!값)", text)
             name = card.group(1) if card else "카드"
-            finance.save_card_bill(user_id=user_id, card_name=name, due_on=due.date().isoformat(), amount_krw=amount)
+            finance.save_card_bill(user_id=user_id, card_name=name, due_on=due.isoformat(), amount_krw=amount)
             return f"{name} 청구액 {amount:,}원을 {due.month}월 {due.day}일 결제 예정으로 기록했어요.", True
-        day = parse_datetime(text, now=now) if re.search(r"어제|오늘|\d{1,2}\s*월\s*\d{1,2}\s*일", text) else now
-        if day is None or day.date() > now.date():
+        try:
+            day = _day(text, now) if re.search(r"그저께|그제|어제|어젯|오늘|\d{1,2}\s*월\s*\d{1,2}\s*일", text) else now.date()
+        except ValueError:
+            day = None
+        if day is None or day > now.date():
             return "사용한 날짜를 확인하지 못했어요. 오늘이나 과거 날짜로 말씀해 주세요.", False
-        finance.add_entry(user_id=user_id, amount_krw=amount, description=text[:300], occurred_on=day.date().isoformat(), payment_method="card" if "카드" in text else "unspecified")
+        finance.add_entry(user_id=user_id, amount_krw=amount, description=text[:300], occurred_on=day.isoformat(), payment_method="card" if "카드" in text else "unspecified")
         return f"{day.month}월 {day.day}일 지출 {amount:,}원을 기록했어요.", True
     period = parse_date_range(text, now=now)
     if "오늘" in text:

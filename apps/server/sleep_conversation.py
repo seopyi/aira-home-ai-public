@@ -6,6 +6,7 @@ import time
 from aria_core.db import life_observations
 from aria_core.db.connection import atomic
 from aria_core.db.sleep_log import save_reported_sleep, list_sleep_timeline, reported_sleep_targets
+from aria_core.text.domain import LATE_NIGHT_HOURS
 
 _pending: dict[str, dict] = {}
 
@@ -17,9 +18,9 @@ _COMPACT_REPORT = re.compile(r"^(?:(?:나|내가|저|제가)\s*)?(?:(?:오늘|�
 
 
 def _day(fragment: str, now: datetime):
-    relative = list(re.finditer(r"그제|어제|어젯|오늘|내일|모레", fragment))
+    relative = list(re.finditer(r"그저께|그제|어제|어젯|오늘|내일|모레", fragment))
     if relative:
-        return now.date() + timedelta(days={"그제": -2, "어제": -1, "어젯": -1, "오늘": 0, "내일": 1, "모레": 2}[relative[-1][0]])
+        return now.date() + timedelta(days={"그저께": -2, "그제": -2, "어제": -1, "어젯": -1, "오늘": 0, "내일": 1, "모레": 2}[relative[-1][0]])
     explicit = re.search(r"(\d{4})-(\d{2})-(\d{2})", fragment)
     if explicit:
         return datetime(*map(int, explicit.groups())).date()
@@ -46,6 +47,16 @@ def _wake_first(normalized: str, clocks) -> bool:
     return bool(_WAKE.search(between) and _SLEEP.search(after))
 
 
+def late_night(period: str | None, hour: int) -> bool:
+    return period == "밤" and hour in LATE_NIGHT_HOURS
+
+
+def after_midnight(value: datetime, limit: datetime) -> datetime:
+    """"어제 밤 12시" is the end of 어제, unless that is later than the report allows."""
+    later = value + timedelta(days=1)
+    return later if later <= limit else value
+
+
 def read_clocks(normalized: str, clocks, now: datetime, *, single_wake: bool = False):
     values = []
     previous = 0
@@ -55,19 +66,26 @@ def read_clocks(normalized: str, clocks, now: datetime, *, single_wake: bool = F
         period = clock['period']
         if hour > 23 or minute > 59 or (period and not 1 <= hour <= 12):
             raise ValueError("invalid clock")
+        late = late_night(period, hour)
         if period:
-            hour = hour % 12 + (12 if period in {"오후", "저녁", "밤"} else 0)
+            hour = hour % 12 + (12 if period in {"오후", "저녁", "밤"} and not late else 0)
         day = _day(normalized[previous:clock.start()], now)
-        values.append((hour, minute, day))
+        values.append((hour, minute, day, late))
         previous = clock.end()
     if len(values) == 1:
-        hour, minute, day = values[0]
+        hour, minute, day, late = values[0]
         value = datetime.combine(day or now.date(), datetime.min.time()).replace(hour=hour, minute=minute)
+        if late and day:
+            value = after_midnight(value, now)
         return (None, value) if single_wake else (value, None)
 
-    (sh, sm, sd), (wh, wm, wd) = reversed(values) if _wake_first(normalized, clocks) else values
+    (sh, sm, sd, sleep_late), (wh, wm, wd, wake_late) = reversed(values) if _wake_first(normalized, clocks) else values
     wake = datetime.combine(wd or now.date(), datetime.min.time()).replace(hour=wh, minute=wm)
+    if wake_late and wd:
+        wake = after_midnight(wake, now)
     sleep = datetime.combine(sd or wake.date(), datetime.min.time()).replace(hour=sh, minute=sm)
+    if sleep_late and sd:
+        sleep = after_midnight(sleep, wake)
     if sd is None and sleep >= wake:
         sleep -= timedelta(days=1)
     elif sd is not None and wd is None and sleep >= wake:

@@ -50,7 +50,7 @@ from aria_core.planning.wake import generate_wake_message, recommend_wake_time  
 from aria_core.weather import get_weather_report  # noqa: E402
 from aria_core.alarms.service import create_or_update_alarm  # noqa: E402
 from aria_core.text.stt_corrections import correct_stt_text  # noqa: E402
-from aria_core.text.domain import normalize_domain_text
+from aria_core.text.domain import LATE_NIGHT_HOURS, normalize_domain_text
 from aria_core.user_profile import get_profile, profile_summary, update_preference  # noqa: E402
 from aria_core.db.calendar import (  # noqa: E402
     add_event, add_task, add_water_log, add_weight_log, complete_task,
@@ -216,7 +216,7 @@ def _strip_alarm_command_text(text: str) -> str:
     result = text
     for pattern in [
         r"\d{1,2}\s*월\s*\d{1,2}\s*일",
-        r"\d+\s*(분|시간)\s*(뒤|후|있다가|있다)(?:에)?",
+        r"(?:(?:한|두|세|네|다섯|\d+)\s*시간\s*)?\d+\s*(분|시간)\s*(뒤|후|있다가|있다)(?:에)?",
         r"\d{1,2}\s*시\s*\d{1,2}\s*분",
         r"\d{1,2}\s*시\s*반",
         r"\d{1,2}\s*시(?!\s*간)",
@@ -437,7 +437,8 @@ def _format_timestamp_label(value: str | None) -> str:
 
 def _handle_now_time(_: str, user_id: str) -> tuple[str, bool]:
     now = now_local()
-    return f"지금은 {_format_korean_time(now)}예요.", False
+    # 정각은 "시"로 끝나 "예요", 그 외에는 "분"으로 끝나 "이에요".
+    return f"지금은 {_format_korean_time(now)}{'이에요' if now.minute else '예요'}.", False
 
 
 def _handle_server_runtime_status(_: str, user_id: str) -> tuple[str, bool]:
@@ -759,7 +760,7 @@ def _try_resolve_pending(
     if not temporal_followup(text):
         return None
     try:
-        from .nlp.date_parser import parse_datetime, has_date_expression, has_time_expression
+        from .nlp.date_parser import move_to_date, parse_datetime, has_date_expression, has_time_expression
         dt = parse_datetime(text, now=now_local())
     except Exception:
         dt = None
@@ -772,7 +773,7 @@ def _try_resolve_pending(
         return "몇 시로 저장할까요? 예를 들어 '오후 3시'라고 말씀해 주세요.", False
     if pending.get("date_hint") and not has_date_expression(text):
         hint = datetime.fromisoformat(str(pending["date_hint"]))
-        dt = dt.replace(year=hint.year, month=hint.month, day=hint.day)
+        dt = move_to_date(dt, hint, text)
 
     kind = str(pending.get("kind") or "")
     title = str(pending.get("title") or "").strip()
@@ -1768,22 +1769,27 @@ def _handle_medication_record_reminder(text: str, user_id: str) -> tuple[str, bo
 
 
 def _handle_relative_alarm(text: str, user_id: str) -> tuple[str, bool]:
-    match = re.search(r"(\d+)\s*(분|시간)\s*(뒤|후|있다가|있다)", text)
+    from .nlp.date_parser import _kr_num
+    match = re.search(r"(?:(한|두|세|네|다섯|\d+)\s*시간\s*)?(\d+)\s*(분|시간)\s*(뒤|후|있다가|있다)", text)
     if not match:
         return "시간 표현을 다시 한 번만 말해 주세요. 예를 들면 30분 뒤에 알람 맞춰줘처럼 말하시면 돼요.", False
-    amount = int(match.group(1))
-    unit = match.group(2)
-    if amount <= 0:
+    amount = int(match.group(2))
+    unit = match.group(3)
+    hours = _kr_num(match.group(1)) if match.group(1) and unit == "분" else 0
+    if amount <= 0 and not hours:
         return "0분보다는 조금 뒤로 잡아야 해서요. 1분 이상으로 말해 주세요.", False
     if unit == "분" and amount > 24 * 60:
         return "분 단위가 너무 길어요. 그 정도면 시간이나 날짜로 말해 주시면 더 정확하게 잡아드릴 수 있어요.", False
-    if unit == "시간" and amount > 24 * 14:
+    if max(hours, amount if unit == "시간" else 0) > 24 * 14:
         return "시간 단위가 너무 길어요. 날짜와 구체적인 시각으로 말해 주시면 더 정확하게 잡아드릴게요.", False
 
-    delta = timedelta(minutes=amount) if unit == "분" else timedelta(hours=amount)
+    delta = timedelta(hours=hours, minutes=amount) if unit == "분" else timedelta(hours=amount)
+    delay_label = _format_relative_alarm_label(amount, unit)
+    if hours:
+        delay_label = f"{hours}시간 {delay_label}" if amount else f"{hours}시간"
     now = now_local()
     trigger_dt = now + delta
-    meta = _alarm_metadata(text, default_title=f"{_format_relative_alarm_label(amount, unit)} 뒤 알림")
+    meta = _alarm_metadata(text, default_title=f"{delay_label} 뒤 알림")
     create_or_update_alarm(
         user_id=user_id,
         trigger_at=trigger_dt.isoformat(timespec="seconds"),
@@ -1797,7 +1803,7 @@ def _handle_relative_alarm(text: str, user_id: str) -> tuple[str, bool]:
         payload={"route": "today", "kind": "relative"},
     )
     mode_label = "소리 알람" if meta["delivery_mode"] == "alarm" else "알림"
-    return f"{_format_relative_alarm_label(amount, unit)} 뒤인 {_format_alarm_datetime(trigger_dt, base=now)}에 '{meta['title']}' {mode_label}으로 알려드릴게요.", True
+    return f"{delay_label} 뒤인 {_format_alarm_datetime(trigger_dt, base=now)}에 '{meta['title']}' {mode_label}으로 알려드릴게요.", True
 
 
 def _handle_explicit_alarm_or_reminder(text: str, user_id: str) -> tuple[str, bool]:
@@ -2941,7 +2947,9 @@ def _goal_preferred_time(text: str) -> str:
     label = match.group(1) or ""
     hour = int(match.group(2))
     minute = int(match.group(3) or 0)
-    if label in {"오후", "저녁", "밤"} and 1 <= hour <= 11:
+    if label == "밤" and hour in LATE_NIGHT_HOURS:
+        hour %= 12
+    elif label in {"오후", "저녁", "밤"} and 1 <= hour <= 11:
         hour += 12
     elif label in {"오전", "아침"} and hour == 12:
         hour = 0

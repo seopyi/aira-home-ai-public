@@ -11,7 +11,7 @@ from aria_core.db.calendar import add_task, complete_task, delete_task, list_ala
 from aria_core.time_utils import now_local
 from aria_core.db.connection import transactional
 from .local_language import Proposal, interpret
-from .nlp.date_parser import has_date_expression, has_time_expression, parse_datetime, parse_time_range
+from .nlp.date_parser import has_date_expression, has_time_expression, parse_datetime, parse_time_range, move_to_date
 from .nlp.entity_extractor import _DATE_TIME_PATTERNS, extract_duration_minutes
 from .nlp.parser import ParseResult
 from . import schedule_commands as calendar
@@ -311,7 +311,7 @@ def handle_pending(text: str, user_id: str) -> tuple[str, str, bool] | None:
             dt = parse_datetime(text, now=now_local())
             if old and dt:
                 if not has_date_expression(text):
-                    dt = dt.replace(year=old.year, month=old.month, day=old.day)
+                    dt = move_to_date(dt, old, text)
                 if not has_time_expression(text):
                     dt = dt.replace(hour=old.hour, minute=old.minute)
                 # Preserve the original title and duration while replacing only

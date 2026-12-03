@@ -7,7 +7,7 @@ import re
 
 from aria_core.text.domain import normalize_domain_text, _parse_korean_number_token
 from .meal_understanding import EATEN, Food, MEAL_MARKER, food, meal_details
-from .sleep_conversation import _CLOCK, _day
+from .sleep_conversation import _CLOCK, _day, after_midnight, late_night
 from .utterance_policy import non_execution_reason
 
 LABELS = {'wake': '기상', 'sleep': '취침', 'water': '물', 'meal': '식사',
@@ -125,7 +125,8 @@ def kind_of(text: str, aliases: dict[str, str] | None = None) -> str | None:
 
 
 def clock_at(text: str, now: datetime, kind: str, mode: str, *, day=None) -> tuple[datetime, bool, list[str]]:
-    day = _day(text, now) or day or now.date()
+    spoken_day, given_day = _day(text, now), day
+    day = spoken_day or given_day or now.date()
     clocks = list(_CLOCK.finditer(text))
     if len(clocks) > 1:
         raise Clarify('시각을 하나씩 알려주세요. 취침·기상을 함께 보고할 때는 각각의 시각을 알려주세요.')
@@ -142,8 +143,9 @@ def clock_at(text: str, now: datetime, kind: str, mode: str, *, day=None) -> tup
     if hour > 23 or minute > 59 or (period and not 1 <= hour <= 12):
         raise Clarify('시각은 0~23시, 분은 0~59분으로 알려주세요.')
     inferred = []
+    late = late_night(period, hour)
     if period:
-        hour = hour % 12 + (12 if period in {'오후', '저녁', '밤'} else 0)
+        hour = hour % 12 + (12 if period in {'오후', '저녁', '밤'} and not late else 0)
     elif 1 <= hour <= 12:
         if kind == 'wake':
             # "9시 기상" can be submitted later in the evening. Its clock
@@ -155,6 +157,10 @@ def clock_at(text: str, now: datetime, kind: str, mode: str, *, day=None) -> tup
         elif not re.search(r'오늘|어제|그제|오전|오후', text):
             raise Clarify('오전과 오후 중 어느 시각인지 알려주세요.')
     at = datetime.combine(day, datetime.min.time()).replace(hour=hour, minute=minute)
+    if late and spoken_day:
+        at = after_midnight(at, now) if mode == 'report' else at + timedelta(days=1)
+    elif late and not given_day and mode != 'report' and at <= now:
+        at += timedelta(days=1)
     return at, True, inferred
 
 

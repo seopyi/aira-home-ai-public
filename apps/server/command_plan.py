@@ -9,7 +9,7 @@ from aria_core.db import calendar as db
 from aria_core.db.connection import atomic, get_conn, Q
 from aria_core.time_utils import now_local, now_iso
 from .nlp import parse
-from .nlp.date_parser import has_date_expression, has_time_expression, parse_datetime, parse_time_range, parse_date_range, parse_change_datetime
+from .nlp.date_parser import has_date_expression, has_time_expression, parse_datetime, parse_time_range, parse_date_range, parse_change_datetime, move_to_date
 from .nlp.entity_extractor import extract_title, extract_duration_minutes, _DATE_TIME_PATTERNS
 from . import local_actions as actions, schedule_commands as calendar
 
@@ -178,7 +178,7 @@ def _compile(text,user,index,selected=None,previous=None):
             delta=timedelta(minutes=int(shift[1])*(60 if shift[2]=="시간" else 1));dt=base-delta if re.search(r"당겨|일찍",shift[3]) else base+delta
         else:
             if not dt or not (has_date_expression(clean) or has_time_expression(clean)):raise Clarify("어느 날짜나 시간으로 바꿀까요?",index)
-            if not has_date_expression(clean):dt=dt.replace(year=base.year,month=base.month,day=base.day)
+            if not has_date_expression(clean):dt=move_to_date(dt,base,clean)
             if not has_time_expression(clean):dt=dt.replace(hour=base.hour,minute=base.minute)
         if domain=="alarm" and dt<=now_local():raise Clarify("알람은 앞으로 울릴 시간으로 말씀해 주세요.",index)
         step["dt"]=dt.isoformat(timespec="seconds")
@@ -375,7 +375,7 @@ def handle(text, user_id, history=None, session_id=None):
                 return response("plan_error","작업을 완료하지 못해서 이번 변경을 모두 취소했어요. 다시 요청해 주세요.")
         elif kind=="time" and actions.temporal_followup(text):
             i=item["index"];old=parse_datetime(parts[i],now=now_local());dt=parse_datetime(text,now=now_local())
-            if old and dt and not has_date_expression(text):dt=dt.replace(year=old.year,month=old.month,day=old.day)
+            if old and dt and not has_date_expression(text):dt=move_to_date(dt,old,text)
             if not dt:return response("plan_clarify","날짜와 시간을 다시 말씀해 주세요.")
             rest=parts[i]
             for pattern in _DATE_TIME_PATTERNS:rest=re.sub(pattern," ",rest)

@@ -128,7 +128,7 @@ def status_reply(text: str, user_id: str, now=None) -> str | None:
     from aria_core.db.calendar import list_alarms, list_events, list_tasks, get_today_water_summary
     from aria_core.db.goals import list_goals
     from . import command_plan, local_actions
-    from .nlp.date_parser import has_date_expression, parse_date_only, parse_date_range
+    from .nlp.date_parser import has_date_expression, parse_datetime, parse_date_range
     from aria_core.time_utils import now_local
     from datetime import datetime
     now = now or now_local()
@@ -165,9 +165,9 @@ def status_reply(text: str, user_id: str, now=None) -> str | None:
             rows = all_rows
         if has_date_expression(text):
             span = parse_date_range(text, now=now)
-            day = parse_date_only(text, now=now)
+            when = parse_datetime(text, now=now)
             if span: rows = [r for r in rows if span[0].isoformat() <= r['start_at'][:10] <= span[1].isoformat()]
-            elif day: rows = [r for r in rows if r['start_at'][:10] == day.isoformat()]
+            elif when: rows = [r for r in rows if r['start_at'][:10] == when.date().isoformat()]
         if rows:
             command_plan.remember_change(user_id, 'event', rows)
             return "현재 남아 있는 일정은 " + ", ".join(f"{r['title']} {clock(r['start_at'])}" for r in rows) + "예요."

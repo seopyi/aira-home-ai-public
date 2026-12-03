@@ -45,6 +45,10 @@ _SINO_DIGITS = {
 }
 
 
+# "밤 12시"와 "밤 1~4시"는 오후가 아니라 자정을 넘긴 시각이다.
+LATE_NIGHT_HOURS = frozenset({0, 1, 2, 3, 4, 12})
+
+
 def _parse_korean_number_token(token: str) -> int | None:
     token = (token or "").strip()
     token = re.sub(r"\s+", "", token)
@@ -113,7 +117,7 @@ def normalize_domain_text(text: str) -> str:
     )
     normalized = re.sub(
         r"\b(저녁|밤)\s*(\d{1,2})시",
-        lambda m: f"오후 {m.group(2)}시",
+        lambda m: m.group(0) if m.group(1) == "밤" and int(m.group(2)) in LATE_NIGHT_HOURS else f"오후 {m.group(2)}시",
         normalized,
     )
 
