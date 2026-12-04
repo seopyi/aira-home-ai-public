@@ -265,6 +265,13 @@ def _request_id(payload: dict) -> str | None:
     return value
 
 
+@app.post("/server/assistant/voice")
+def server_voice_respond(request: Request, payload: dict[str, object] = Body(...)) -> dict[str, object]:
+    from aria_core.ai_policy import rule_based_turn
+    with rule_based_turn():
+        return server_assistant_respond(request, payload)
+
+
 @app.post("/server/assistant/respond")
 def server_assistant_respond(request: Request, payload: dict[str, object] = Body(...)) -> dict[str, object]:
     user_text = str(payload.get("user_text") or "").strip()
@@ -439,15 +446,20 @@ def server_capture(request: Request, payload: dict[str, object] = Body(...)) -> 
     _require_finance_access_for(request, text)
     user_id = str(payload.get("user_id") or "default")
     source = str(payload.get("source") or "mobile")
+    # The memo tab asks this: unplaced text comes back for the person to place,
+    # instead of being kept as a hidden memo.
+    ask_destination = payload.get("ask_destination") is True
 
     if not text:
         return {"ok": False, "reason": "empty_text"}
 
     from .request_receipts import mobile_write
-    capture = _capture_long_memo if len(text) > MAX_UTTERANCE_CHARS else _capture_once
+    if len(text) > MAX_UTTERANCE_CHARS:
+        capture = lambda: _capture_long_memo(text, user_id, source)
+    else:
+        capture = lambda: _capture_once(text, user_id, source, ask_destination=ask_destination)
     return mobile_write("capture", user_id, _request_id(payload),
-                        {"text": text, "source": source},
-                        lambda: capture(text, user_id, source))
+                        {"text": text, "source": source}, capture)
 
 
 @app.post("/server/capture/recover-life")
@@ -481,10 +493,26 @@ def _capture_long_memo(text: str, user_id: str, source: str) -> dict:
     }
 
 
-def _capture_once(text: str, user_id: str, source: str) -> dict:
-
+def _capture_once(text: str, user_id: str, source: str, *, ask_destination: bool = False) -> dict:
     nlp = nlp_parse(text)
-    result = respond_to_user_text(text, user_id=user_id)
+    if ask_destination:
+        from .memo_capture import shopping_items
+
+        if items := shopping_items(text):
+            from aria_core.db.shopping import add_items
+
+            added = add_items(user_id, items)
+            return {
+                "ok": True, "saved": True, "source": source, "text": text, "intent": "shopping_add",
+                "answer": f"{', '.join(items)} 담았어요." if added else "이미 장보기에 있어요.",
+                "mutated": bool(added), "confidence": nlp.confidence, "parsed": nlp.to_dict(),
+            }
+    # A memo is never a question for the local model: its free-form answer is not
+    # grounded and read as ARIA making facts up. Rules only, as for voice commands.
+    from aria_core.ai_policy import rule_based_turn
+
+    with rule_based_turn():
+        result = respond_to_user_text(text, user_id=user_id)
     if result.get("reason") == "server_fast_error":
         raise HTTPException(status_code=500, detail="캡처를 저장하지 못했어요. 다시 시도해 주세요.")
     intent = result.get("intent")
@@ -494,13 +522,16 @@ def _capture_once(text: str, user_id: str, source: str) -> dict:
         # Understood and answered (already there, time already past): the sentence is not a note to keep.
         return {"ok": True, "saved": False, "intent": intent, "answer": result.get("answer")}
     if not result.get("mutated") and intent != "sleep_record":
+        if ask_destination:
+            from .memo_capture import ASK_ANSWER
+
+            return {"ok": True, "saved": False, "intent": "capture_choose", "answer": ASK_ANSWER, "text": text}
         from aria_core.db.calendar import add_task
 
         memo_id = add_task(user_id=user_id, title=f"[캡처] {text}")
-        answer = str(result.get("answer") or "").strip()
         result.update({
             "intent": "capture_memo",
-            "answer": (answer + "\n" if answer else "") + "원문을 캡처 메모로 저장했어요. 할 일 목록에서 확인할 수 있어요.",
+            "answer": "원문을 캡처 메모로 저장했어요.",
             "mutated": True,
             "memo_id": memo_id,
         })

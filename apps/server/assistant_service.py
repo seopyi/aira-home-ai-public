@@ -33,7 +33,7 @@ from .schedule_planner import (
 )
 from .usage_service import log_gpt_usage
 from .schedule_commands import handle_schedule_command, remember_events
-from aria_core.ai_policy import paid_ai_allowed, require_local_url, require_local_model
+from aria_core.ai_policy import paid_ai_allowed, require_local_url, require_local_model, rules_only
 
 from aria_core.planning.day import is_day_plan, plan_from_text  # noqa: E402
 from aria_core.location import (  # noqa: E402
@@ -538,6 +538,8 @@ def _chat_backend(
     로컬 LLM 설정 + Ollama 살아있음 → 로컬.
     유료 AI는 환경변수나 명시적 요청으로도 허용하지 않는다.
     """
+    if rules_only():
+        return None, "", False
     local_model = (os.getenv("LOCAL_LLM_CHAT_MODEL") or "").strip()
     if local_model:
         local_model = require_local_model(local_model)
@@ -1152,6 +1154,11 @@ def _conversation_answer(text: str, user_id: str, session_id: str | None) -> str
 
 
 def _conversation_payload(text: str, user_id: str, session_id: str | None, *, fallback: str | None = None) -> dict:
+    if rules_only():
+        answer = fallback or "지금 몇 시인지, 오늘 어떤 일정이 있는지 물어보세요. 할 일과 알람도 등록할 수 있어요."
+        _save_turn_safe(text, answer, user_id)
+        return {"handled": True, "intent": "voice_guidance", "answer": answer, "mutated": False,
+                "checked_at": now_iso(), "session_id": session_id}
     answer = _conversation_answer(text, user_id, session_id)
     intent = "local_conversation" if answer else "local_conversation_unavailable"
     answer = answer or fallback or "지금은 답변을 만들지 못했어요. 잠시 후 다시 말씀해 주세요."
@@ -1899,6 +1906,8 @@ def _handle_wake_up_at_time(text: str, user_id: str) -> tuple[str, bool]:
 
 
 def _handle_day_plan(text: str, user_id: str) -> tuple[str, bool]:
+    if rules_only():
+        return "자동 계획 작성은 음성 명령에서 지원하지 않아요. ‘오늘 일정 알려줘’라고 말씀해 주세요.", False
     client, model, _is_local = _chat_backend()
     if client is None:
         return (
@@ -3406,7 +3415,7 @@ def respond_to_user_text(
         if result is None:
             from .life_conversation import handle as handle_life
             try:
-                life_result = handle_life(user_text, user_id, now_local(), allow_model=not _skip_general_chat)
+                life_result = handle_life(user_text, user_id, now_local(), allow_model=not (_skip_general_chat or rules_only()))
             except Exception:
                 logger.exception("Life interpretation or storage failed")
                 life_result = {"intent": "life_error", "answer": "생활 기록을 저장하지 못했어요. 현재 기록을 확인한 뒤 다시 말씀해 주세요.", "mutated": False}
@@ -3572,6 +3581,8 @@ def _respond_single(
         _ctx_pop(_session_pending, user_id, user_id)
         _ctx_pop(_pending_schedule_decision, session_key, user_id)
         answer = "아리아는 이 Mac의 로컬 모델만 사용해요. 유료 AI 호출은 차단되어 있고 AI API 토큰 요금은 0원이에요."
+        if rules_only():
+            answer = "음성 인식은 이 기기에서 하고, 명령과 답변은 규칙으로 처리해요. AI API 이용료는 0원이에요."
         _save_turn_safe(text, answer, user_id)
         return {"handled": True, "intent": "free_ai_status", "answer": answer, "mutated": False,
                 "checked_at": now_iso(), "session_id": session_id}
@@ -3580,6 +3591,8 @@ def _respond_single(
     explicit_paid, _paid_prompt = _extract_explicit_paid_prompt(text)
     if explicit_paid:
         answer = "아리아는 무료 전용이라 온라인 유료 AI 호출은 차단되어 있어요. 요청 내용만 말씀하시면 로컬 모델로 도와드릴게요."
+        if rules_only():
+            answer = "음성 명령은 규칙으로 처리해요. 일정이나 할 일, 알람을 말씀해 주세요."
         _save_turn_safe(text, answer, user_id)
         return {"handled": True, "intent": "paid_ai_blocked", "answer": answer,
                 "mutated": False, "checked_at": now_iso(), "session_id": session_id}
@@ -3833,7 +3846,7 @@ def _respond_single(
         }
         try:
             from .nlp.semantic_router import get_router
-            sem_intent, sem_score = get_router().route(text)
+            sem_intent, sem_score = (None, 0) if rules_only() else get_router().route(text)
             if sem_intent and sem_intent in _SEMANTIC_HANDLERS:
                 answer, mutated = _SEMANTIC_HANDLERS[sem_intent](text, user_id)
                 answer = _apply_speech_style(answer, user_id=user_id)
@@ -3944,6 +3957,9 @@ def _respond_single(
         local_payload = local_language_payload()
         if local_payload:
             return local_payload
+
+        if rules_only():
+            return _conversation_payload(user_text, user_id, session_id)
 
         if _skip_general_chat:
             return {

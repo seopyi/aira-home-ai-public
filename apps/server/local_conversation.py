@@ -15,7 +15,7 @@ from difflib import SequenceMatcher
 
 from aria_core.db.connection import Q, fetchall, get_conn
 from aria_core.local_ai import generate, model_name as command_model_name
-from aria_core.ai_policy import require_local_model
+from aria_core.ai_policy import require_local_model, rules_only
 from aria_core.time_utils import now_local
 from .utterance_policy import expansion_request, is_acknowledgement, refers_to_previous_reply, text_request, translation_source
 
@@ -59,6 +59,8 @@ _EMOJI = re.compile(r"[#*0-9]\ufe0f?\u20e3|[\U0001f000-\U0001faff\u2600-\u27bf\u
 
 
 def model_name() -> str:
+    if rules_only():
+        return ""
     configured = os.getenv("LOCAL_LLM_CONVERSATION_MODEL", "").strip()
     return require_local_model(configured) if configured else command_model_name()
 

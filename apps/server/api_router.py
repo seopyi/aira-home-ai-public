@@ -219,6 +219,8 @@ class ConditionIn(BaseModel):
     score: int
     note: Optional[str] = None
     user_id: str = DEFAULT_USER
+    # The night review at dawn rates the day the person has not slept on yet.
+    date: Optional[Date] = None
 
 
 class SleepIn(BaseModel):
@@ -799,6 +801,9 @@ def api_add_condition(body: ConditionIn):
     """사용자가 체감한 오늘 컨디션을 1~10점으로 기록한다."""
     if not 1 <= body.score <= 10:
         raise HTTPException(status_code=422, detail="컨디션은 1점부터 10점 사이로 입력해 주세요.")
+    today = now_local().date()
+    if body.date is not None and body.date not in {today, today - timedelta(days=1)}:
+        raise HTTPException(status_code=422, detail="컨디션은 오늘이나 어제 날짜로만 기록할 수 있어요.")
     mood = "happy" if body.score >= 8 else "neutral" if body.score >= 5 else "tired"
     content = f"컨디션 {body.score}점 (모바일 입력)"
     if body.note and body.note.strip():
@@ -809,8 +814,16 @@ def api_add_condition(body: ConditionIn):
         mood=mood,
         mood_score=body.score,
         tags="condition",
+        entry_date=body.date.isoformat() if body.date else None,
     )
     return {"id": entry_id, "score": body.score, "mood": mood}
+
+
+@api_router.get("/health/condition")
+def api_condition_on(date: Date, user_id: str = DEFAULT_USER):
+    """그날 사용자가 직접 남긴 가장 최근 컨디션 (없으면 score null)."""
+    entry = get_latest_condition_entry(user_id=user_id, entry_date=date.isoformat())
+    return {"date": date.isoformat(), "score": entry.get("mood_score") if entry else None}
 
 
 # ─────────────────────────────────────────────────────────────────────────────

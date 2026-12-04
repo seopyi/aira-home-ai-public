@@ -429,13 +429,35 @@ def _build_load_guidance(snapshot: dict[str, Any], score) -> dict[str, Any]:
     }
 
 
+DAWN_END_HOUR = 5
+
+
+def _day_after_sleep(user_id: str, now: datetime):
+    """The day the person wakes into. Still up before 5 a.m. with no wake today → today."""
+    if now.hour < DAWN_END_HOUR:
+        try:
+            from aria_core.db.sleep_log import list_sleep_timeline
+            stamp = now.isoformat(timespec="seconds")
+            woke = any(row["kind"] == "wake" and row["recorded_at"] <= stamp
+                       for row in list_sleep_timeline(user_id, now.date()))
+        except Exception:
+            woke = True  # Unknown: keep the plain calendar rule.
+        if not woke:
+            return now.date()
+    return now.date() + timedelta(days=1)
+
+
 def _get_tomorrow_first_event(user_id: str) -> dict[str, Any] | None:
     now = now_local()
-    tomorrow = now.date() + timedelta(days=1)
+    tomorrow = _day_after_sleep(user_id, now)
     start = f"{tomorrow.strftime('%Y-%m-%d')}T00:00:00"
     end = f"{tomorrow.strftime('%Y-%m-%d')}T23:59:59"
-    events = list_events(user_id=user_id, start_date=start, end_date=end)
-    ordered = _sort_events([event for event in events if isinstance(event, dict)])
+    events = [event for event in list_events(user_id=user_id, start_date=start, end_date=end) if isinstance(event, dict)]
+    if tomorrow == now.date():
+        # Waking into the current date: only what is still ahead counts.
+        stamp = now.isoformat(timespec="seconds")
+        events = [event for event in events if str(event.get("start_at") or "") > stamp]
+    ordered = _sort_events(events)
     return ordered[0] if ordered else None
 
 

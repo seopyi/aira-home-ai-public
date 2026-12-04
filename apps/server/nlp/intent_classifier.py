@@ -354,7 +354,8 @@ def classify(text: str) -> tuple[str, float]:
     부정 신호 우선 처리 → Rule 우선 → ML 보정.
     """
     rule_intent, rule_conf = classify_rule(text)
-    if rule_conf >= 0.90:
+    from aria_core.ai_policy import rules_only
+    if rules_only() or rule_conf >= 0.90:
         return rule_intent, rule_conf
     ml_intent, ml_conf = classify_ml(text)
 
