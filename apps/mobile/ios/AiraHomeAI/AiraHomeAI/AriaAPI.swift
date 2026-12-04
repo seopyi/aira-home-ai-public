@@ -234,6 +234,45 @@ struct AriaAPI {
                               params: ["user_id": userId], body: nil)
     }
 
+    // 바탕화면과 함께 쓰는 구독·메모. 서버가 이 기능 전 버전이면 404로 실패한다.
+
+    func deskSubscriptions() async throws -> [[String: Any]] {
+        let data = try await fetch("api/subscriptions", params: ["user_id": userId])
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = json["items"] as? [[String: Any]] else { throw AriaError.invalidResponse }
+        return items
+    }
+
+    /// 이 앱이 아는 값만 보낸다. 통화·결제 주기처럼 바탕화면이 정한 값은 서버가 그대로 둔다.
+    /// `amount`가 nil이면 금액은 건드리지 않는다.
+    func saveDeskSubscription(id: String, name: String, amount: Int?, billingDay: Int?, note: String) async throws {
+        var body: [String: Any] = ["user_id": userId, "name": name, "billing_day": billingDay.map { $0 as Any } ?? NSNull(), "note": note]
+        if let amount { body["amount"] = amount }
+        _ = try await request(method: "PUT", path: "api/subscriptions/\(Self.encodePathComponent(id))", body: body)
+    }
+
+    func deleteDeskSubscription(id: String) async throws {
+        _ = try await request(method: "DELETE", path: "api/subscriptions/\(Self.encodePathComponent(id))",
+                              params: ["user_id": userId], body: nil)
+    }
+
+    func deskNotes() async throws -> [DeskNote] {
+        let data = try await fetch("api/notes", params: ["user_id": userId])
+        return try JSONDecoder().decode(DeskNotesResponse.self, from: data).notes
+    }
+
+    /// 저장되면 `saved`, 다른 기기가 먼저 고쳤으면(409) 저장하지 않고 서버에 있는 메모를 `conflict`로 돌려준다.
+    func saveDeskNote(key: String, body: String, baseVersion: Int) async throws -> (saved: DeskNote?, conflict: DeskNote?) {
+        let req = try makeRequest(method: "PUT", path: "api/notes/\(Self.encodePathComponent(key))",
+                                  body: ["user_id": userId, "body": body, "base_version": baseVersion])
+        let (data, resp) = try await session.data(for: req)
+        if (resp as? HTTPURLResponse)?.statusCode == 409 {
+            return (nil, try JSONDecoder().decode(DeskNoteConflict.self, from: data).current)
+        }
+        try Self.validate(resp, data: data)
+        return (try JSONDecoder().decode(DeskNote.self, from: data), nil)
+    }
+
     func saveDayPlanWake(date: String, enabled: Bool, time: String) async throws {
         _ = try await request(method: "PUT", path: "api/day-plan/wake", body: [
             "user_id": userId, "date": date, "enabled": enabled, "time": time])

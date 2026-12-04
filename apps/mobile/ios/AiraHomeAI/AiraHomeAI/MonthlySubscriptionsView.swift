@@ -6,13 +6,46 @@ private struct MonthlySubscription: Codable, Hashable, Identifiable {
     let amount: Int
     let billingDay: Int?
     let note: String
+    // 바탕화면에서 정하는 값. 이 화면은 보여 주기만 하고 고치지 않는다 (서버와 맞추기 전에 저장한 항목에는 없다).
+    var currency: String? = nil
+    var cycle: String? = nil
+    var active: Bool? = nil
 
     var billingLabel: String {
-        billingDay.map { "매월 \($0)일" } ?? "결제일 미정"
+        let every = cycle == "year" ? "매년" : "매월"
+        return (billingDay.map { "\(every) \($0)일" } ?? "결제일 미정") + (active == false ? " · 중지" : "")
+    }
+
+    var priceLabel: String {
+        guard let currency, currency != "KRW" else { return Self.won(amount) }
+        return "\(amount.formatted()) \(currency)"
+    }
+
+    /// 매달 나가는 원화 금액. 중지했거나 원화가 아닌 구독은 합계에 넣지 않고, 연간 결제는 12로 나눈다.
+    var monthlyWon: Int {
+        guard active != false, currency == nil || currency == "KRW" else { return 0 }
+        return cycle == "year" ? amount / 12 : amount
+    }
+
+    /// 서버와 견줄 때 쓰는 모습. 이 값이 같으면 같은 내용이다.
+    var fingerprint: String {
+        [name, String(amount), String(billingDay ?? 0), note, currency ?? "KRW", cycle ?? "month", active == false ? "0" : "1"]
+            .joined(separator: "\u{1F}")
     }
 
     static func won(_ amount: Int) -> String {
         "\(amount.formatted(.number.locale(Locale(identifier: "ko_KR"))))원"
+    }
+}
+
+private extension MonthlySubscription {
+    /// 서버가 준 한 줄. 금액은 이 화면이 다루는 정수로 맞춘다.
+    init?(server row: [String: Any]) {
+        guard let text = row["id"] as? String, let id = UUID(uuidString: text), let name = row["name"] as? String,
+              let amount = (row["amount"] as? NSNumber)?.doubleValue else { return nil }
+        self.init(id: id, name: name, amount: Int(amount.rounded()), billingDay: row["billing_day"] as? Int,
+                  note: row["note"] as? String ?? "", currency: row["currency"] as? String,
+                  cycle: row["cycle"] as? String, active: row["active"] as? Bool)
     }
 }
 
@@ -24,10 +57,17 @@ struct MonthlySubscriptionsView: View {
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage private var stored: Data
+    // 항목마다 서버와 마지막으로 맞춘 모습. 어느 쪽에서 더하고 고치고 지웠는지 가리는 데 쓴다.
+    @AppStorage private var synced: Data
     @State private var editor: EditorRoute?
+    @State private var syncing = false
+    @State private var again = false
+    @State private var inStep = false
+    private let api = AriaAPI(baseUrl: AppSettings.shared.serverUrl)
 
     init(connectionScope: String) {
         _stored = AppStorage(wrappedValue: Data(), "aria_monthly_subscriptions_v1." + connectionScope)
+        _synced = AppStorage(wrappedValue: Data(), "aria_monthly_subscriptions_synced_v1." + connectionScope)
     }
 
     private var subscriptions: [MonthlySubscription]? {
@@ -53,7 +93,8 @@ struct MonthlySubscriptionsView: View {
                                 .accessibilityIdentifier("monthly-subscription-row")
                             }
                         }
-                        Text("이 iPhone에 저장돼요.")
+                        Text(inStep ? "바탕화면과 같은 목록이에요." : "이 iPhone에 저장돼요. 서버에 연결되면 바탕화면과 맞춰요.")
+                            .accessibilityIdentifier("monthly-subscription-sync")
                             .font(.footnote)
                             .foregroundStyle(AriaTheme.textSecondary)
                     } else {
@@ -86,6 +127,85 @@ struct MonthlySubscriptionsView: View {
             }
         }
         .tint(AriaTheme.mint)
+        .task { await sync() }
+    }
+
+    /// 서버(바탕화면과 함께 쓰는 목록)와 맞춘다. 실패하면 이 iPhone의 목록은 그대로 두고 다음에 다시 맞춘다.
+    private func sync() async {
+        // 맞추는 중에 또 불리면(방금 저장·삭제) 끝난 뒤 한 번 더 맞춘다.
+        if syncing { again = true; return }
+        syncing = true
+        defer { syncing = false }
+        for _ in 0..<4 {
+            again = false
+            if await syncOnce(), !again { return }
+        }
+    }
+
+    /// 한 번 맞춘다. 맞추는 사이에 이 iPhone의 목록이 바뀌었으면 아무것도 저장하지 않고 false를 돌려준다.
+    private func syncOnce() async -> Bool {
+        let before = stored
+        guard var mine = subscriptions else { return true }
+        let rows: [[String: Any]]
+        do { rows = try await api.deskSubscriptions() } catch {
+            inStep = false
+            return true
+        }
+        var theirs: [UUID: MonthlySubscription] = [:]
+        for row in rows {
+            if let item = MonthlySubscription(server: row) { theirs[item.id] = item }
+        }
+        var known = (try? JSONDecoder().decode([String: String].self, from: synced)) ?? [:]
+        let local = Dictionary(mine.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let ids = Set(theirs.keys).union(local.keys).union(known.keys.compactMap { UUID(uuidString: $0) })
+        var failed = false
+        for id in ids {
+            let key = id.uuidString.lowercased()
+            let was = known[key]
+            do {
+                switch (theirs[id], local[id]) {
+                case (let server?, nil):
+                    if was != nil {                       // 여기서 지웠다
+                        try await api.deleteDeskSubscription(id: key)
+                        known[key] = nil
+                    } else {                              // 바탕화면에서 새로 등록했다
+                        mine.append(server)
+                        known[key] = server.fingerprint
+                    }
+                case (nil, let item?):
+                    if was != nil {                       // 바탕화면에서 지웠다
+                        mine.removeAll { $0.id == id }
+                        known[key] = nil
+                    } else {                              // 여기서 새로 등록했다
+                        try await api.saveDeskSubscription(id: key, name: item.name, amount: item.amount, billingDay: item.billingDay, note: item.note)
+                        known[key] = item.fingerprint
+                    }
+                case (let server?, let item?):
+                    if server.fingerprint == item.fingerprint {
+                        known[key] = server.fingerprint
+                    } else if was == server.fingerprint {  // 여기서 고쳤다
+                        // 서버의 금액이 소수(예: 9.99달러)일 수 있어, 금액을 바꾸지 않았으면 보내지 않는다.
+                        try await api.saveDeskSubscription(id: key, name: item.name, amount: item.amount == server.amount ? nil : item.amount,
+                                                           billingDay: item.billingDay, note: item.note)
+                        known[key] = item.fingerprint
+                    } else {                              // 바탕화면에서 고쳤다 (양쪽에서 고쳤으면 서버 것을 따른다)
+                        mine = mine.map { $0.id == id ? server : $0 }
+                        known[key] = server.fingerprint
+                    }
+                case (nil, nil):
+                    known[key] = nil
+                }
+            } catch {
+                // 이 항목만 다음으로 미룬다 (예: 서버가 받지 않는 긴 이름). 나머지는 계속 맞춘다.
+                failed = true
+            }
+        }
+        // 서버에 이미 보낸 것은 다음 번에 "같은 내용"으로 확인되므로, 여기서 버려도 다시 보내지 않는다.
+        guard stored == before else { return false }
+        if mine != subscriptions { _ = persist(mine) }
+        if let data = try? JSONEncoder().encode(known) { synced = data }
+        inStep = !failed
+        return true
     }
 
     private func summary(_ items: [MonthlySubscription]) -> some View {
@@ -94,7 +214,7 @@ struct MonthlySubscriptionsView: View {
                 Text("매달 나가는 금액")
                     .font(.subheadline)
                     .foregroundStyle(AriaTheme.textSecondary)
-                Text(MonthlySubscription.won(items.reduce(0) { $0 + $1.amount }))
+                Text(MonthlySubscription.won(items.reduce(0) { $0 + $1.monthlyWon }))
                     .font(.title.bold().monospacedDigit())
                     .foregroundStyle(AriaTheme.mint)
                     .accessibilityIdentifier("monthly-subscription-total")
@@ -110,7 +230,7 @@ struct MonthlySubscriptionsView: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(item.name).font(.headline).foregroundStyle(AriaTheme.textPrimary)
-                    Text("\(MonthlySubscription.won(item.amount)) · \(item.billingLabel)")
+                    Text("\(item.priceLabel) · \(item.billingLabel)")
                         .font(.subheadline)
                         .foregroundStyle(AriaTheme.textSecondary)
                     if !item.note.isEmpty {
@@ -143,12 +263,16 @@ struct MonthlySubscriptionsView: View {
         } else {
             items.append(item)
         }
-        return persist(items)
+        guard persist(items) else { return false }
+        Task { await sync() }
+        return true
     }
 
     private func remove(_ id: UUID) -> Bool {
         guard let items = subscriptions else { return false }
-        return persist(items.filter { $0.id != id })
+        guard persist(items.filter { $0.id != id }) else { return false }
+        Task { await sync() }
+        return true
     }
 
     private func persist(_ items: [MonthlySubscription]) -> Bool {
@@ -247,7 +371,8 @@ private struct MonthlySubscriptionEditor: View {
                     guard let parsedAmount else { return }
                     let item = MonthlySubscription(id: subscription?.id ?? UUID(), name: cleanName,
                         amount: parsedAmount, billingDay: parsedDay,
-                        note: note.trimmingCharacters(in: .whitespacesAndNewlines))
+                        note: note.trimmingCharacters(in: .whitespacesAndNewlines),
+                        currency: subscription?.currency, cycle: subscription?.cycle, active: subscription?.active)
                     if save(item) { dismiss() } else { showError = true }
                 }
                 .disabled(cleanName.isEmpty || parsedAmount == nil || (!cleanDay.isEmpty && parsedDay == nil))
