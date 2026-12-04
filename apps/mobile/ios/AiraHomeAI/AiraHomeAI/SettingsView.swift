@@ -16,6 +16,7 @@ struct SettingsView: View {
     @State private var showMemory = false
     @State private var showSites = false
     @State private var showSubscriptions = false
+    @State private var showDeskNotes = false
     @State private var speechStyle = "formal"
     @State private var isLoadingProfile = false
     @State private var isSavingSpeechStyle = false
@@ -44,6 +45,7 @@ struct SettingsView: View {
                                     moreRow("leaf", AriaTheme.sage, "꾸준히", "more-goals") { onOpenScreen(AriaScreen.goals) }
                                     moreRow("heart.text.square", AriaTheme.gold, "오늘 상태", "more-status") { onOpenScreen(AriaScreen.status) }
                                     moreRow("creditcard", AriaTheme.textSecondary, "월정액", "open-monthly-subscriptions") { showSubscriptions = true }
+                                    moreRow("note.text", AriaTheme.textSecondary, "바탕화면 메모", "open-desk-notes") { showDeskNotes = true }
                                 }
                             }
                         }
@@ -244,6 +246,10 @@ struct SettingsView: View {
         }
         .sheet(isPresented: $showSubscriptions) {
             MonthlySubscriptionsView(connectionScope: AppSettings.shared.connectionScope)
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showDeskNotes) {
+            DeskNotesView()
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showSites) {

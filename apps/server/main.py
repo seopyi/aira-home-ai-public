@@ -26,6 +26,7 @@ from .security import is_allowed_host, is_cross_site_write, is_direct_local_requ
 from .daily_plan_api import router as daily_plan_router
 from .shopping_api import router as shopping_router
 from .reflections_api import router as reflections_router
+from .desk_sync_api import router as desk_sync_router
 
 from .api_router import api_router  # noqa: E402
 from .finance_service import is_finance_request, require_finance_access, router as finance_router
@@ -76,6 +77,7 @@ app.include_router(api_router)
 app.include_router(daily_plan_router)
 app.include_router(shopping_router)
 app.include_router(reflections_router)
+app.include_router(desk_sync_router)
 app.include_router(finance_router)
 app.mount("/web-assets", StaticFiles(directory=WEB_DIR), name="web-assets")
 
