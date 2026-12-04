@@ -1,0 +1,285 @@
+"""기기 토큰 인증 기반(기록 모드) 계약 테스트."""
+from __future__ import annotations
+
+import os
+import sqlite3
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+from tests.test_support import ensure_test_import_paths, temporary_sqlite_database
+ensure_test_import_paths()
+
+from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
+
+from apps.server import auth_scopes
+from apps.server.auth_scopes import PC_SCOPES, PUBLIC, SELF, UNMAPPED, required_scope
+from apps.server.device_auth import DeviceAuthMiddleware
+from apps.server.main import app
+from aria_core.db import device_auth as store
+
+NOW = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+
+
+def local_client() -> TestClient:
+    return TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45678))
+
+
+class DeviceAuthTestCase(unittest.TestCase):
+    def setUp(self):
+        db = temporary_sqlite_database()
+        self.db_path = db.__enter__()
+        self.addCleanup(db.__exit__, None, None, None)
+        mode = patch.dict(os.environ, {"ARIA_AUTH_MODE": "log"})
+        mode.start()
+        self.addCleanup(mode.stop)
+        self.client = TestClient(app)
+
+    def register(self, user_id="alice", scopes=PC_SCOPES, name="바탕화면 PC") -> dict:
+        invite = store.create_invite(user_id, scopes)
+        return store.redeem_invite(invite["code"], name)
+
+    def rows(self, sql: str) -> list[tuple]:
+        with sqlite3.connect(self.db_path) as conn:
+            return conn.execute(sql).fetchall()
+
+
+class InviteCodeTests(DeviceAuthTestCase):
+    def test_invite_code_works_only_once(self):
+        invite = store.create_invite("alice", ["tasks:read"])
+        first = store.redeem_invite(invite["code"], "아이폰")
+        self.assertEqual(first["user_id"], "alice")
+        with self.assertRaises(store.InviteError) as reused:
+            store.redeem_invite(invite["code"], "다른 기기")
+        self.assertEqual(reused.exception.reason, "used")
+        self.assertEqual(len(self.rows("SELECT id FROM auth_devices")), 1)
+
+    def test_invite_code_is_forgiving_about_case_and_dashes_but_not_reusable_that_way(self):
+        invite = store.create_invite("alice", ["tasks:read"])
+        store.redeem_invite(invite["code"].lower().replace("-", " "), "아이폰")
+        with self.assertRaises(store.InviteError):
+            store.redeem_invite(invite["code"].replace("-", ""), "아이폰")
+
+    def test_expired_invite_is_refused(self):
+        invite = store.create_invite("alice", ["tasks:read"], ttl=timedelta(minutes=10), now=NOW)
+        with self.assertRaises(store.InviteError) as expired:
+            store.redeem_invite(invite["code"], "아이폰", now=NOW + timedelta(minutes=10))
+        self.assertEqual(expired.exception.reason, "expired")
+        self.assertEqual(self.rows("SELECT used_at FROM auth_invites"), [(None,)])
+        # 만료 직전에는 된다
+        fresh = store.create_invite("alice", ["tasks:read"], ttl=timedelta(minutes=10), now=NOW)
+        store.redeem_invite(fresh["code"], "아이폰", now=NOW + timedelta(minutes=9))
+
+    def test_admin_role_and_admin_scope_cannot_be_issued(self):
+        with self.assertRaises(store.InviteError) as role:
+            store.create_invite("alice", ["tasks:read"], role="admin")
+        self.assertEqual(role.exception.reason, "admin_not_issuable")
+        with self.assertRaises(store.InviteError) as scope:
+            store.create_invite("alice", ["tasks:read", "admin"])
+        self.assertEqual(scope.exception.reason, "admin_not_issuable")
+        # DB 스키마도 관리자 초대를 받지 않는다 (코드를 우회해도)
+        with self.assertRaises(sqlite3.IntegrityError), sqlite3.connect(self.db_path) as conn:
+            conn.execute("INSERT INTO auth_invites (id, code_hash, user_id, scopes, role, created_at, expires_at)"
+                         " VALUES ('x', 'h', 'alice', '[]', 'admin', 'now', 'later')")
+
+    def test_unknown_code_is_refused_with_the_same_message(self):
+        invite = store.create_invite("alice", ["tasks:read"], ttl=timedelta(minutes=1), now=NOW)
+        messages = set()
+        for code, when in (("AAAA-BBBB-CCCC-DDDD", NOW), (invite["code"], NOW + timedelta(hours=1))):
+            with self.assertRaises(store.InviteError) as failure:
+                store.redeem_invite(code, "아이폰", now=when)
+            messages.add(str(failure.exception))
+        self.assertEqual(len(messages), 1)
+
+
+class TokenStorageTests(DeviceAuthTestCase):
+    def test_only_hashes_are_stored(self):
+        invite = store.create_invite("alice", ["tasks:read"])
+        device = store.redeem_invite(invite["code"], "아이폰")
+        token = device["token"]
+        self.assertTrue(token.startswith(store.TOKEN_PREFIX))
+        stored = self.rows("SELECT token_hash FROM auth_devices")[0][0]
+        self.assertEqual(stored, store.hash_secret(token))
+        code_hash = self.rows("SELECT code_hash FROM auth_invites")[0][0]
+        self.assertEqual(code_hash, store.hash_secret(store.normalize_invite_code(invite["code"])))
+        dump = "\n".join(sqlite3.connect(self.db_path).iterdump())
+        self.assertNotIn(token, dump)
+        self.assertNotIn(store.normalize_invite_code(invite["code"]), dump)
+
+    def test_token_carries_user_scopes_and_role(self):
+        device = self.register()
+        identity, reason = store.authenticate(device["token"])
+        self.assertIsNone(reason)
+        self.assertEqual((identity.user_id, identity.role, identity.scopes), ("alice", "user", PC_SCOPES))
+        self.assertTrue(identity.allows("tasks:write"))
+        self.assertFalse(identity.allows("memory:read"))
+
+    def test_revoked_and_expired_tokens_are_not_accepted(self):
+        device = self.register()
+        self.assertTrue(store.revoke_device(device["device_id"]))
+        self.assertEqual(store.authenticate(device["token"]), (None, "revoked"))
+        self.assertFalse(store.revoke_device(device["device_id"]))
+        invite = store.create_invite("alice", ["tasks:read"], now=NOW)
+        short = store.redeem_invite(invite["code"], "아이폰", token_ttl=timedelta(days=1), now=NOW)
+        self.assertEqual(store.authenticate(short["token"], now=NOW + timedelta(days=2)), (None, "expired"))
+        self.assertEqual(store.authenticate("aria_dev_not-a-real-token"), (None, "unknown"))
+
+
+class AuthApiTests(DeviceAuthTestCase):
+    def test_admin_issues_invite_locally_and_device_registers_once(self):
+        issued = local_client().post("/server/admin/auth/invites", json={"user_id": "alice", "preset": "pc"})
+        self.assertEqual(issued.status_code, 201, issued.text)
+        self.assertEqual(set(issued.json()["scopes"]), PC_SCOPES)
+        body = {"invite_code": issued.json()["code"], "device_name": "바탕화면 PC"}
+        registered = self.client.post("/api/auth/register", json=body)
+        self.assertEqual(registered.status_code, 201, registered.text)
+        self.assertEqual(registered.json()["user_id"], "alice")
+        self.assertIn("token", registered.json())
+        self.assertEqual(self.client.post("/api/auth/register", json=body).status_code, 400)
+
+    def test_invite_endpoint_is_local_only_and_refuses_admin(self):
+        remote = TestClient(app, base_url="https://aria.hoseop.dev", client=("198.51.100.2", 45678))
+        self.assertEqual(remote.post("/server/admin/auth/invites", json={"user_id": "alice", "preset": "pc"}).status_code, 403)
+        local = local_client()
+        for payload in ({"user_id": "alice", "preset": "pc", "role": "admin"},
+                        {"user_id": "alice", "scopes": ["admin"]},
+                        {"user_id": "alice", "scopes": ["no-such:scope"]},
+                        {"user_id": "", "preset": "pc"}):
+            with self.subTest(payload=payload):
+                self.assertEqual(local.post("/server/admin/auth/invites", json=payload).status_code, 400)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM auth_invites"), [(0,)])
+
+    def test_device_revokes_itself_and_admin_revokes_by_id(self):
+        mine = self.register()
+        headers = {"Authorization": f"Bearer {mine['token']}"}
+        self.assertEqual(self.client.delete("/api/auth/devices/current", headers=headers).status_code, 200)
+        self.assertEqual(self.client.delete("/api/auth/devices/current", headers=headers).status_code, 401)
+        other = self.register(name="아이폰")
+        self.assertEqual(local_client().delete(f"/server/admin/auth/devices/{other['device_id']}").status_code, 200)
+        self.assertEqual(store.authenticate(other["token"]), (None, "revoked"))
+        listed = local_client().get("/server/admin/auth/devices").json()["devices"]
+        self.assertTrue(all(row["revoked_at"] for row in listed))
+        self.assertNotIn("token_hash", listed[0])
+
+
+class LogModeTests(DeviceAuthTestCase):
+    def test_existing_requests_without_token_still_pass_and_are_logged(self):
+        with self.assertLogs("aria.auth", "WARNING") as logs:
+            listed = self.client.get("/api/events")
+            created = self.client.post("/api/tasks", json={"user_id": "default", "title": "우유 사기"})
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(sum("missing_token" in line for line in logs.output), 2)
+        titles = [task["title"] for task in self.client.get("/api/tasks").json()]
+        self.assertIn("우유 사기", titles)
+
+    def test_revoked_token_is_logged_but_not_blocked(self):
+        device = self.register()
+        store.revoke_device(device["device_id"])
+        with self.assertLogs("aria.auth", "WARNING") as logs:
+            response = self.client.get("/api/tasks", params={"user_id": "alice"},
+                                       headers={"Authorization": f"Bearer {device['token']}"})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(any("invalid_token" in line and "revoked" in line for line in logs.output), logs.output)
+
+    def test_out_of_scope_and_user_mismatch_are_logged_but_not_blocked(self):
+        device = self.register()
+        headers = {"Authorization": f"Bearer {device['token']}"}
+        with self.assertLogs("aria.auth", "WARNING") as logs:
+            memory = self.client.get("/api/memory", params={"user_id": "alice"}, headers=headers)
+            swapped = self.client.post("/api/tasks", headers=headers, json={"user_id": "bob", "title": "남의 할 일"})
+            query_swap = self.client.get("/api/tasks", params={"user_id": "bob"}, headers=headers)
+        self.assertEqual(memory.status_code, 200)
+        self.assertEqual(swapped.status_code, 201)
+        self.assertEqual(query_swap.status_code, 200)
+        output = "\n".join(logs.output)
+        self.assertIn("scope_denied GET /api/memory", output)
+        self.assertIn("user_mismatch POST /api/tasks", output)
+        self.assertIn("user_mismatch GET /api/tasks", output)
+        self.assertNotIn(device["token"], output)
+
+    def test_matching_in_scope_request_logs_nothing(self):
+        device = self.register()
+        with self.assertNoLogs("aria.auth", "WARNING"):
+            response = self.client.post("/api/tasks", headers={"Authorization": f"Bearer {device['token']}"},
+                                        json={"user_id": "alice", "title": "내 할 일"})
+        self.assertEqual(response.status_code, 201)
+
+    def test_local_requests_and_finance_token_are_not_treated_as_missing_device_tokens(self):
+        with patch.dict(os.environ, {"ARIA_FINANCE_API_TOKEN": "finance-secret"}), \
+                self.assertNoLogs("aria.auth", "WARNING"):
+            self.assertEqual(local_client().get("/api/events").status_code, 200)
+            self.client.get("/api/finance/summary", headers={"Authorization": "Bearer finance-secret"})
+
+    def test_off_mode_skips_inspection(self):
+        with patch.dict(os.environ, {"ARIA_AUTH_MODE": "off"}), self.assertNoLogs("aria.auth", "WARNING"):
+            self.assertEqual(self.client.get("/api/events").status_code, 200)
+
+    def test_enforce_is_not_implemented_yet_and_says_so(self):
+        with patch.dict(os.environ, {"ARIA_AUTH_MODE": "enforce"}), \
+                patch("apps.server.device_auth._warned_enforce", False), \
+                self.assertLogs("aria.auth", "WARNING") as logs:
+            self.assertEqual(self.client.get("/api/events").status_code, 200)
+        self.assertTrue(any("ERROR" in line and "구현 전" in line for line in logs.output))
+
+
+class MiddlewareStateTests(DeviceAuthTestCase):
+    def test_request_state_carries_token_user_and_body_reaches_the_handler(self):
+        probe = FastAPI()
+        probe.add_middleware(DeviceAuthMiddleware)
+
+        @probe.post("/api/tasks")
+        async def echo(request: Request):
+            auth = request.state.auth
+            return {"user": auth.user_id, "scope": auth.required_scope,
+                    "scopes": sorted(auth.device.scopes), "body": await request.json()}
+
+        device = self.register()
+        response = TestClient(probe).post("/api/tasks", headers={"Authorization": f"Bearer {device['token']}"},
+                                          json={"user_id": "alice", "title": "x"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"user": "alice", "scope": "tasks:write", "scopes": sorted(PC_SCOPES),
+                                           "body": {"user_id": "alice", "title": "x"}})
+
+
+class ScopeTableTests(unittest.TestCase):
+    def test_every_server_route_is_in_the_scope_table(self):
+        missing = []
+        for path, operations in app.openapi()["paths"].items():
+            for method in operations:
+                if required_scope(method, path) == UNMAPPED:
+                    missing.append(f"{method.upper()} {path}")
+        self.assertEqual(missing, [], "새 경로는 apps/server/auth_scopes.py 표에도 넣어 주세요.")
+
+    def test_rules(self):
+        cases = {
+            ("GET", "/health"): PUBLIC,
+            ("POST", "/api/auth/register"): PUBLIC,
+            ("DELETE", "/api/auth/devices/current"): SELF,
+            ("GET", "/api/tasks"): "tasks:read",
+            ("DELETE", "/api/tasks/abc"): "tasks:write",
+            ("POST", "/api/goals/g1/checkins"): "goals:checkin",
+            ("GET", "/api/goals/g1/checkins"): "goals:read",
+            ("PATCH", "/api/goals/g1"): "goals:write",
+            ("GET", "/api/health/water/today"): "health:read",
+            ("GET", "/api/healthz"): UNMAPPED,
+            ("POST", "/server/assistant/respond"): "assistant:use",
+            ("GET", "/server/admin/usage"): "admin",
+            ("POST", "/api/device/test-push"): "admin",
+            ("POST", "/api/device/register"): "push:write",
+            ("GET", "/api/mobile/reminders"): "alarms:read",
+        }
+        for (method, path), scope in cases.items():
+            with self.subTest(method=method, path=path):
+                self.assertEqual(required_scope(method, path), scope)
+
+    def test_pc_preset_follows_the_target_structure(self):
+        self.assertTrue(PC_SCOPES <= auth_scopes.ALL_SCOPES)
+        for forbidden in ("memory:read", "finance:read", "home:write", "assistant:use", "admin", "tasks:delete"):
+            self.assertNotIn(forbidden, PC_SCOPES)
+        self.assertNotIn("admin", auth_scopes.PRESETS["iphone"])
+
+
+if __name__ == "__main__":
+    unittest.main()
