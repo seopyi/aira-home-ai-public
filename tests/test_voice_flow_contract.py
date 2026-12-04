@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import unittest
 import threading
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -14,10 +16,28 @@ ensure_test_import_paths()
 
 from voice_assistant import _OWNER_ENROLL_TRIGGER, _assistant_answer, _wait_for_tts_playback, _wait_for_voice_result  # noqa: E402
 from wake_word_listener import WakeWordListener  # noqa: E402
-from voice_profiles import VoiceProfileManager  # noqa: E402
+from voice_profiles import VoiceProfileManager, save_profiles  # noqa: E402
 
 
 class VoiceFlowContractTests(unittest.TestCase):
+    def test_running_listener_picks_up_registration_and_revocation(self):
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("voice_profiles.PROFILES_PATH", Path(temp) / "profiles.pkl"),
+            patch("voice_profiles.LEGACY_PATH", Path(temp) / "legacy.pkl"),
+            patch.object(VoiceProfileManager, "_load_encoder", lambda manager: setattr(manager, "_encoder", object())),
+        ):
+            manager = VoiceProfileManager()
+            self.assertFalse(manager.has_profiles)
+            save_profiles({"owner": {"name": "주인"}})
+            manager.refresh_registration()
+            self.assertTrue(manager.has_profiles)
+            save_profiles({})
+            manager.refresh_registration()
+            match = manager.identify_detailed(np.zeros(16000), required_user_id="owner")
+            self.assertFalse(match.accepted)
+            self.assertEqual(match.user_id, "unknown")
+
     def test_half_duplex_waits_for_playback_without_opening_a_monitor(self) -> None:
         finished = threading.Event()
         def play():

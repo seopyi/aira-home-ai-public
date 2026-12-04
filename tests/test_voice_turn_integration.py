@@ -4,7 +4,10 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import numpy as np
+import soundfile as sf
 
 from tests.test_support import ensure_test_import_paths
 
@@ -14,11 +17,14 @@ from wake_word_listener import WakeWordListener
 
 
 class VoiceTurnIntegrationTests(unittest.TestCase):
-    def run_voice(self, transcripts, *, carried=None, spoken=None):
+    def run_voice(self, transcripts, *, carried=None, spoken=None, access="off", profiles=None, home="home"):
         asked, captures, acknowledgements = [], [], []
         payload = {"text": "아리아", "match_score": 1.0}
         if carried:
             payload["command_text"] = carried
+            payload["command_audio"] = np.ones(16000, dtype=np.float32)
+            if profiles:
+                payload["speaker_user_id"] = "owner"
 
         class Listener:
             is_ready = True
@@ -60,7 +66,7 @@ class VoiceTurnIntegrationTests(unittest.TestCase):
                 if text is None:
                     return None
                 path = Path(folder) / f"turn-{index}.wav"
-                path.touch()
+                sf.write(path, np.zeros(16000, dtype=np.float32), 16000)
                 texts[path] = text
                 return path
 
@@ -68,6 +74,8 @@ class VoiceTurnIntegrationTests(unittest.TestCase):
                 patch.object(voice, "_client_needs_openai_api", return_value=(False, [])),
                 patch.object(voice, "ARIA_ALLOW_PAID_AI", False),
                 patch.object(voice, "USE_REMOTE_SERVER", False),
+                patch.object(voice, "VOICE_ACCESS_MODE", access),
+                patch("local_tts.use_offline_voice"),
                 patch.object(voice, "USE_LOCAL_STT", False),
                 patch.object(voice, "ENABLE_PROACTIVE_ALERTS", False),
                 patch.object(voice, "ENABLE_AUTONOMOUS_TRIGGERS", False),
@@ -88,15 +96,68 @@ class VoiceTurnIntegrationTests(unittest.TestCase):
                 patch.object(voice, "print"),
                 patch("config.FOLLOW_UP_WINDOW_SEC", 6),
                 patch("init_db.init_db"),
-                patch("voice_profiles.VoiceProfileManager", return_value=SimpleNamespace(has_profiles=False, owner_user_id="owner")),
+                patch("voice_profiles.VoiceProfileManager", return_value=profiles or SimpleNamespace(
+                    has_profiles=False, owner_user_id="owner", refresh_registration=lambda: None)),
                 patch("wake_word_listener.WakeWordListener", Listener),
                 patch("aria_core.home_audio.home_audio_allowed", return_value=True),
+                patch.object(voice, "home_audio_status", return_value=home),
                 patch("db.usage_log.new_session_id", return_value="scripted-voice-loop"),
             ]
             for mocked in patches:
                 stack.enter_context(mocked)
             voice.main()
         return asked, captures, acknowledgements
+
+    def test_owner_mode_without_profile_gives_setup_prompt_and_never_dispatches(self):
+        spoken = []
+        asked, captures, _ = self.run_voice(["오늘 일정 알려줘"], access="owner",
+                                            carried="할 일 추가해", spoken=spoken)
+        self.assertFalse(asked)
+        self.assertFalse(captures)
+        self.assertEqual(len(spoken), 1)
+        self.assertIn("등록", spoken[0])
+
+    def test_away_or_unknown_home_state_stays_quiet_even_before_enrollment(self):
+        for status in ("away", "unavailable"):
+            spoken = []
+            asked, captures, acknowledgements = self.run_voice(["내일 일정 알려줘"], access="owner",
+                                                              spoken=spoken, home=status)
+            self.assertEqual((asked, captures, acknowledgements, spoken), ([], [], [], []))
+
+    def test_another_speaker_cannot_continue_an_owners_command(self):
+        profiles = Mock(has_profiles=True, owner_user_id="owner")
+        profiles.list_users.return_value = [{"user_id": "owner", "name": "주인"}]
+        profiles.identify_detailed.side_effect = [
+            SimpleNamespace(accepted=True, user_id="owner"),
+            SimpleNamespace(accepted=False, similarity=0.4, window_ratio=0.2, snr_db=25),
+        ]
+        asked, _, _ = self.run_voice(["우유 사기 할 일 추가해"], carried="오늘 일정 알려줘",
+                                     access="owner", profiles=profiles)
+        self.assertEqual(asked, ["오늘 일정 알려줘"])
+        for call in profiles.identify_detailed.call_args_list:
+            self.assertEqual(call.kwargs["required_user_id"], "owner")
+
+    def test_failed_speaker_match_blocks_inline_and_followup_capture(self):
+        profiles = Mock(has_profiles=True, owner_user_id="owner")
+        profiles.list_users.return_value = [{"user_id": "owner", "name": "주인"}]
+        profiles.identify_detailed.return_value = SimpleNamespace(accepted=False, similarity=0.5,
+                                                                window_ratio=0.2, snr_db=25)
+        asked, captures, _ = self.run_voice(["지금 몇 시야"], access="owner",
+                                            carried="오늘 일정 알려줘", profiles=profiles)
+        self.assertEqual(asked, [])
+        self.assertEqual(len(captures), 1)
+        self.assertEqual(profiles.identify_detailed.call_count, 2)
+        profiles.reinforce.assert_not_called()
+
+    def test_initial_silence_or_empty_transcription_prompts_once(self):
+        for missed in (None, ""):
+            with self.subTest(missed=missed):
+                spoken = []
+                asked, captures, _ = self.run_voice([missed, None, "내일 일정 알려줘"], spoken=spoken)
+                self.assertFalse(asked)
+                self.assertEqual(len(captures), 2)
+                self.assertEqual(len(spoken), 1)
+                self.assertEqual(captures[0]["no_speech_timeout"], 5)
 
     def test_one_character_replies_and_spoken_choices_are_valid(self):
         for text in ("응", "응.", "네", "네!", "예", "어", "켜", "꺼", "1", "2", "0"):

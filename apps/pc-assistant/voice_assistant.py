@@ -11,7 +11,7 @@ AI 처리는 로컬 모델과 중앙 서버에 위임하며 유료 AI 호출은 
 """
 
 import builtins
-import concurrent.futures
+from concurrent.futures import Future
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -39,6 +39,7 @@ import sounddevice as sd
 import soundfile as sf
 from openai import OpenAI
 from time_utils import now_local
+from aria_core.home_audio import home_audio_status, home_audio_status_message
 
 from audio_input import VAD_COMPATIBLE_SAMPLE_RATES, audio_device_session, choose_input_stream_config, resample_audio
 from audio_enhancement import audio_quality_stats, enhance_for_stt, is_impulsive_noise
@@ -184,10 +185,13 @@ def _acknowledge_wake() -> bool:
     """Give immediate feedback right after wake detection."""
     from aria_core.home_audio import home_audio_allowed
     if not home_audio_allowed():
-        logger.info("Wake acknowledgement skipped: away mode")
+        logger.info("Wake acknowledgement skipped: home audio disabled")
         return False
     started = time.monotonic()
-    pause_media_for_wake()
+    try:
+        pause_media_for_wake()
+    except Exception:
+        logger.warning("Could not pause media before wake acknowledgement", exc_info=True)
     played = play_wake_ack(
         WAKE_ACK_MODE,
         WAKE_ACK_TEXT,
@@ -196,6 +200,8 @@ def _acknowledge_wake() -> bool:
     )
     logger.info("Wake acknowledgement result: mode=%s played=%s elapsed_ms=%s", WAKE_ACK_MODE, played,
                 int((time.monotonic() - started) * 1000))
+    if not played and WAKE_ACK_MODE != "none" and home_audio_allowed():
+        logger.warning("호출을 감지했지만 확인음을 재생하지 못했어요. 출력 장치와 음량을 확인해 주세요.")
     return bool(played)
 
 
@@ -1247,6 +1253,27 @@ def _run_tool(name: str, args: dict, user_text: str = "") -> str:
     return "알 수 없는 도구입니다."
 
 
+def _verify_recorded_command(profiles, audio_path: Path, required_user_id: str | None):
+    """Check every recorded turn, including follow-ups and interruptions."""
+    try:
+        profiles.refresh_registration()
+        audio, rate = sf.read(str(audio_path), dtype="float32")
+        if audio.ndim > 1:
+            audio = audio[:, 0]
+        match = profiles.identify_detailed(audio, rate, required_user_id=required_user_id)
+    except Exception:
+        error_logger.exception("화자를 확인할 수 없어 명령을 중단했어요.")
+        return None
+    if not match.accepted:
+        logger.info("화자 불일치로 명령 차단 · 유사도 %.0f%%", match.similarity * 100)
+        return None
+    try:
+        profiles.reinforce(match.user_id, audio, rate)
+    except Exception:
+        logger.warning("화자 프로필 보강 실패", exc_info=True)
+    return match
+
+
 def _data_user_id_for_speaker(speaker_id: str, owner_id: str | None = "owner") -> str:
     """Keep speaker authentication IDs separate from the primary app account."""
     primary = os.getenv("ARIA_PRIMARY_USER_ID", "default").strip() or "default"
@@ -1260,13 +1287,15 @@ def _assistant_answer(user_text: str, history: list[dict], user_id: str,
     try:
         if USE_REMOTE_SERVER:
             payload = RemoteServerClient().assistant_respond(
-                user_text, user_id=user_id, history=history, session_id=session_id,
+                user_text, user_id=user_id, history=history, session_id=session_id, voice=True,
             )
         else:
+            from aria_core.ai_policy import rule_based_turn
             from apps.server.assistant_service import respond_to_user_text
-            payload = respond_to_user_text(
-                user_text, user_id=user_id, history=history, session_id=session_id,
-            )
+            with rule_based_turn():
+                payload = respond_to_user_text(
+                    user_text, user_id=user_id, history=history, session_id=session_id,
+                )
     except Exception:
         logger.exception("Assistant request failed")
         return "서버 응답을 확인하지 못했어요. 저장 여부를 화면에서 확인한 뒤 다시 말씀해 주세요."
@@ -1304,7 +1333,7 @@ def _wait_for_voice_result(fetch, watch):
     from threading import Event, Thread
 
     cancelled = Event()
-    result = concurrent.futures.Future()
+    result = Future()
 
     def run():
         try:
@@ -1469,16 +1498,13 @@ def _print_startup_banner(remote_server: RemoteServerClient | None) -> None:
     profile = get_desktop_platform_profile()
     print("=" * 50)
     print("  ARIA Desktop Voice Client")
-    print("  wake word + microphone + speaker + server bridge")
+    print("  로컬 음성 인식 · 규칙 기반 명령 · 시스템 음성 출력")
     print(f"  Platform: {profile.os_label}")
 
     if USE_REMOTE_SERVER and remote_server:
         health = remote_server.safe_health()
-        diagnostics = remote_server.safe_diagnostics()
         if health and health.get("ok"):
             print(f"  Remote server: {ARIA_SERVER_URL} connected")
-            if diagnostics and diagnostics.get("summary"):
-                print(f"  Server readiness: {diagnostics.get('summary')}")
         else:
             print(f"  Remote server: {ARIA_SERVER_URL} unavailable")
     else:
@@ -1496,6 +1522,8 @@ def _print_startup_banner(remote_server: RemoteServerClient | None) -> None:
 
 
 def main():
+    import local_tts
+    local_tts.use_offline_voice()
     api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
     remote_server = RemoteServerClient() if USE_REMOTE_SERVER else None
     needs_openai_api, api_reasons = _client_needs_openai_api()
@@ -1560,9 +1588,9 @@ def main():
             "off": "제한 없음",
         }[_voice_access_mode]
         print(f"  🔐 화자 식별 활성: {names} · 접근={access_label}")
-    else:
-        print("  🔓 화자 보호 비활성: 등록된 프로필이 없습니다")
-        print("     먼저 python voice_registrar.py --name 이름 으로 주인 목소리를 등록하세요")
+    elif _voice_access_mode != "off":
+        print("  🔒 화자 확인을 준비할 수 없어 음성 명령을 잠갔어요.")
+        print("     Mac 터미널에서 ./run-pc-assistant.sh --enroll-owner 로 등록하세요.")
 
     # ── 웨이크워드 초기화 ────────────────────────────────────────────────
     import threading as _threading
@@ -1580,7 +1608,11 @@ def main():
 
         def _wake_speaker_gate(audio, sample_rate: int) -> bool | dict:
             """웨이크 세그먼트가 등록된 목소리인지 검사. 프로필 없으면 통과."""
-            if not _voice_profiles.has_profiles or _voice_access_mode == "off":
+            if _voice_access_mode == "off":
+                return True
+            _voice_profiles.refresh_registration()
+            if not _voice_profiles.has_profiles:
+                # Allow only the setup prompt. Command dispatch checks again.
                 return True
             try:
                 from config import WAKE_SPEAKER_MIN_SIM
@@ -1832,6 +1864,9 @@ def main():
     def _handle_transcribed_text(transcribed: str, session_id: str | None = None) -> bool:
         """인식된 텍스트 처리. 반환값: 연속 대화를 이어갈지 여부."""
         nonlocal history, history_user_id
+        from aria_core.home_audio import home_audio_allowed
+        if not home_audio_allowed():
+            return False
 
         if not transcribed or not transcribed.strip():
             print("   음성이 감지되지 않았습니다.")
@@ -1991,6 +2026,18 @@ def main():
         if _wake_listener:
             _wake_listener.stop()
         try:
+            status = home_audio_status()
+            if status != "home":
+                logger.info("호출 처리 보류 · %s", home_audio_status_message(status))
+                return
+            if _voice_access_mode != "off":
+                _voice_profiles.refresh_registration()
+                if not _voice_profiles.has_profiles:
+                    message = "주인 목소리가 확인되지 않아 명령이 잠겨 있어요. 먼저 Mac에서 목소리를 등록해 주세요."
+                    print(message)
+                    if TTS_ENABLED:
+                        _speak_tts_interruptible(message)
+                    return
             if wake_payload is not None:
                 _acknowledge_wake()
             return _process_command_impl(prefilled_text, wake_payload, lead_in_audio)
@@ -2008,12 +2055,9 @@ def main():
         wake_payload: dict | None = None,
         lead_in_audio: np.ndarray | None = None,
     ):
-        """녹음 → 화자 인증 → Whisper → GPT → TTS 공통 처리"""
+        """호출 한 번에 이어지는 명령 녹음, 인증, 규칙 실행과 답변."""
         nonlocal history
         from aria_core.home_audio import home_audio_allowed
-        if not home_audio_allowed():
-            logger.info("Ignoring home wake command while away mode is active")
-            return
 
         from config import FOLLOW_UP_WINDOW_SEC
         carry_over_handled = False
@@ -2032,6 +2076,16 @@ def main():
             carry_over_text = prefilled_text.strip()
             carry_over_score = float((wake_payload or {}).get("match_score") or 0.0)
             verified_speaker = (wake_payload or {}).get("speaker_user_id")
+            if verified_speaker and _voice_access_mode != "off":
+                # The wake threshold is intentionally lower. A combined
+                # command must pass the same check as a separately spoken one.
+                clip = wake_payload.get("command_audio")
+                expected_id = _required_speaker_id() or verified_speaker
+                verified_speaker = None
+                if clip is not None:
+                    match = _voice_profiles.identify_detailed(clip, SAMPLE_RATE, required_user_id=expected_id)
+                    if match.accepted:
+                        verified_speaker = match.user_id
             if _voice_profiles.has_profiles and _voice_access_mode != "off" and not verified_speaker:
                 logger.info(
                     "Wake carry-over ignored because speaker identification is active. text=%r",
@@ -2064,7 +2118,11 @@ def main():
                 time.sleep(0.18)
 
         first_turn = not carry_over_handled
+        retry_available = first_turn and wake_payload is not None and TTS_ENABLED
         while True:
+            if not home_audio_allowed():
+                break
+            awaiting_command = first_turn
             if first_turn:
                 first_turn = False
                 audio_path = record_audio_vad(
@@ -2072,8 +2130,16 @@ def main():
                     silence_duration=COMMAND_END_SILENCE_SEC,
                     vad_aggressiveness=2,
                     lead_in_audio=lead_in_audio,
+                    no_speech_timeout=5.0 if wake_payload is not None else None,
                 )
                 if audio_path is None:
+                    if retry_available and home_audio_allowed():
+                        retry_available = False
+                        _speak_tts_interruptible("듣고 있어요. 명령을 다시 말씀해 주세요.")
+                        lead_in_audio = _last_barge_in_audio[0]
+                        _last_barge_in_audio[0] = None
+                        first_turn = True
+                        continue
                     print("   ↩ 말소리를 확인하지 못해 대기 모드로 돌아갑니다.")
                     break
             else:
@@ -2147,72 +2213,23 @@ def main():
                     continue  # 다음 샘플을 바로 이어서 녹음
                 break
 
-            transcribed = ""
-
-            # ── 화자 식별 + STT 병렬 실행 ───────────────────────────────────
-            if _voice_profiles.has_profiles and _voice_access_mode != "off":
-                try:
-                    audio_data, sr = sf.read(str(audio_path), dtype="float32")
-                    if audio_data.ndim > 1:
-                        audio_data = audio_data[:, 0]
-
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-                        identify_future = executor.submit(
-                            _voice_profiles.identify_detailed,
-                            audio_data,
-                            sr,
-                            required_user_id=_required_speaker_id(),
-                        )
-                        stt_future = executor.submit(transcribe_with_whisper, client, audio_path, session_id)
-
-                        speaker_match = identify_future.result()
-
-                        if not speaker_match.accepted:
-                            stt_future.cancel()
-                            print(
-                                "   🔒 대상 목소리가 아닙니다. "
-                                f"(유사도 {speaker_match.similarity:.0%}, "
-                                f"구간 일치 {speaker_match.window_ratio:.0%}, "
-                                f"SNR {speaker_match.snr_db:.1f}dB)"
-                            )
-                            audio_path.unlink(missing_ok=True)
-                            break
-
-                        identified_uid = speaker_match.user_id
-                        identified_name = speaker_match.name
-                        _current_user_id[0] = identified_uid
-                        if identified_uid != _voice_profiles.owner_user_id:
-                            print(f"   👤 {identified_name} 으로 인식됨 (유사도: {speaker_match.similarity:.0%})")
-                        else:
-                            print(
-                                "   🔐 주인 목소리 확인 "
-                                f"(유사도 {speaker_match.similarity:.0%}, "
-                                f"구간 일치 {speaker_match.window_ratio:.0%})"
-                            )
-
-                        transcribed = stt_future.result()
-
-                        # 고신뢰도 발화로 프로필 자동 강화
-                        try:
-                            _voice_profiles.reinforce(identified_uid, audio_data, sr)
-                        except Exception:
-                            pass
-
-                except Exception:
-                    error_logger.exception("Speaker identification path failed")
-                    if _voice_profiles.has_profiles and _voice_access_mode != "off":
-                        audio_path.unlink(missing_ok=True)
-                        print("   🔒 화자 식별 중 오류가 생겨 이번 명령은 처리하지 않았어요.")
+            try:
+                if _voice_access_mode != "off":
+                    match = _verify_recorded_command(_voice_profiles, audio_path, _required_speaker_id())
+                    if match is None:
                         break
-            else:
-                try:
-                    transcribed = transcribe_with_whisper(client, audio_path, session_id=session_id)
-                finally:
-                    audio_path.unlink(missing_ok=True)
-
-            if audio_path.exists():
+                    _current_user_id[0] = match.user_id
+                transcribed = transcribe_with_whisper(client, audio_path, session_id=session_id)
+            finally:
                 audio_path.unlink(missing_ok=True)
 
+            if not (transcribed or "").strip() and awaiting_command and retry_available and home_audio_allowed():
+                retry_available = False
+                _speak_tts_interruptible("잘 듣지 못했어요. 한 번 더 말씀해 주세요.")
+                lead_in_audio = _last_barge_in_audio[0]
+                _last_barge_in_audio[0] = None
+                first_turn = True
+                continue
             keep_going = _handle_transcribed_text(transcribed, session_id=session_id)
             if keep_going is False or FOLLOW_UP_WINDOW_SEC <= 0:
                 break
@@ -2231,7 +2248,7 @@ def main():
                 _wake_event.wait(timeout=0.05)
                 if _wake_listener.is_ready and wake_state != "ready":
                     wake_state = "ready"
-                    print('  ✅ 웨이크워드 준비 완료 — "아리아"라고 부르세요.', flush=True)
+                    print("  마이크 준비 완료 · " + home_audio_status_message(home_audio_status()), flush=True)
                 elif _wake_listener.error and wake_state != "failed":
                     wake_state = "failed"
                     next_wake_retry = time.monotonic() + 15

@@ -18,6 +18,7 @@ import logging
 import json
 import os
 import pickle
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
@@ -30,6 +31,20 @@ logger = logging.getLogger("voice_profiles")
 PROFILES_PATH = data_dir() / "voice_profiles.pkl"
 LEGACY_PATH = data_dir() / "voice_profile.pkl"   # 이전 단일 프로필 자동 마이그레이션용
 CALIBRATION_PATH = data_dir() / "voice_calibration.json"
+
+
+def save_profiles(profiles: dict) -> None:
+    """Readers see either the previous complete registration or the new one."""
+    PROFILES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=PROFILES_PATH.parent, delete=False) as output:
+        temporary = output.name
+        try:
+            pickle.dump({"profiles": profiles}, output)
+            output.close()
+            os.replace(temporary, PROFILES_PATH)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
 
 IDENTIFY_THRESHOLD = 0.78   # 식별 최소 유사도 (verify보다 약간 낮음)
 MAX_POOL = 25               # 프로필당 최대 임베딩 수
@@ -113,6 +128,7 @@ class VoiceProfileManager:
             "VOICE_VERIFY_MIN_PROFILE_MARGIN", "min_profile_margin", 0.025
         )
         self._load_encoder()
+        self._profile_revision = self._disk_revision()
         self._load_profiles()
 
     # ── 초기화 ──────────────────────────────────────────────────────────────
@@ -176,6 +192,7 @@ class VoiceProfileManager:
                 return
             except Exception:
                 logger.exception("voice_profiles.pkl 로드 실패")
+                return
 
         # 기존 단일 주인 프로필 → owner로 마이그레이션
         if LEGACY_PATH.exists():
@@ -202,9 +219,7 @@ class VoiceProfileManager:
                 logger.exception("기존 프로필 마이그레이션 실패")
 
     def _save(self) -> None:
-        PROFILES_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(PROFILES_PATH, "wb") as f:
-            pickle.dump({"profiles": self._profiles}, f)
+        save_profiles(self._profiles)
 
     # ── 공개 프로퍼티 ────────────────────────────────────────────────────────
 
@@ -214,9 +229,25 @@ class VoiceProfileManager:
 
     @property
     def owner_user_id(self) -> str:
-        if "owner" in self._profiles:
-            return "owner"
-        return next(iter(self._profiles), "default")
+        return "owner"
+
+    @staticmethod
+    def _disk_revision():
+        try:
+            info = PROFILES_PATH.stat()
+            return info.st_ino, info.st_mtime_ns, info.st_size
+        except FileNotFoundError:
+            return None
+
+    def refresh_registration(self) -> None:
+        """Apply local registrations and revocations before accepting speech."""
+        revision = self._disk_revision()
+        if revision == self._profile_revision:
+            return
+        self._profiles = {}
+        self._profile_revision = revision
+        if revision is not None:
+            self._load_profiles()
 
     def list_users(self) -> list[dict]:
         return [
@@ -294,11 +325,11 @@ class VoiceProfileManager:
         """Identify a speaker using full-clip and overlapping-window consistency."""
         if not self.has_profiles:
             return SpeakerMatch(
-                user_id=self.owner_user_id,
-                name="기본 사용자",
-                accepted=True,
-                similarity=1.0,
-                median_similarity=1.0,
+                user_id="unknown",
+                name="알 수 없음",
+                accepted=False,
+                similarity=0.0,
+                median_similarity=0.0,
                 threshold=0.0,
                 window_ratio=1.0,
                 checked_windows=0,
@@ -454,7 +485,7 @@ class VoiceProfileManager:
         Returns
         -------
         (user_id, name, similarity)
-            프로필 없거나 resemblyzer 미설치 → (owner_user_id, ?, 1.0) 패스스루
+            프로필 또는 인코더가 없으면 unknown 반환
             임계값 미달 → ("unknown", "알 수 없음", score)
         """
         match = self.identify_detailed(audio, sr)

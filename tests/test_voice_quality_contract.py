@@ -25,7 +25,7 @@ class VoiceQualityTests(unittest.TestCase):
             self.assertFalse(voice_assistant._acknowledge_wake())
         pause.assert_not_called()
         ack.assert_not_called()
-        self.assertTrue(any("skipped: away mode" in line for line in logs.output))
+        self.assertTrue(any("skipped: home audio disabled" in line for line in logs.output))
 
     def test_wake_confirmation_reports_failed_audio_instead_of_completion(self):
         with patch("aria_core.home_audio.home_audio_allowed", return_value=True), patch.object(voice_assistant, "pause_media_for_wake"), patch.object(voice_assistant, "play_wake_ack", return_value=False), self.assertLogs("assistant", level="INFO") as logs:

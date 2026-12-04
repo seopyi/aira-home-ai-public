@@ -28,7 +28,7 @@ import sounddevice as sd
 import soundfile as sf
 from app_runtime import data_dir
 from audio_input import VAD_COMPATIBLE_SAMPLE_RATES, choose_input_stream_config
-from voice_profiles import PROFILES_PATH
+from voice_profiles import PROFILES_PATH, save_profiles
 
 # ── config ──────────────────────────────────────────────────────────────────
 from config import SAMPLE_RATE, CHANNELS, INPUT_DEVICE
@@ -113,9 +113,7 @@ def _sync_owner_profile(data: dict) -> None:
         "registered_at": datetime.now().isoformat(),
         "last_seen_at": datetime.now().isoformat(),
     }
-    PROFILES_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(PROFILES_PATH, "wb") as f:
-        pickle.dump({"profiles": profiles}, f)
+    save_profiles(profiles)
 
 
 # ── 등록 ─────────────────────────────────────────────────────────────────────
@@ -258,8 +256,7 @@ def delete_profile() -> None:
                 stored = pickle.load(f)
             profiles = stored.get("profiles", {}) if isinstance(stored, dict) else {}
             profiles.pop("owner", None)
-            with open(PROFILES_PATH, "wb") as f:
-                pickle.dump({"profiles": profiles}, f)
+            save_profiles(profiles)
         except Exception:
             pass
     print(f"✅ 프로필 삭제 완료: {PROFILE_PATH}")

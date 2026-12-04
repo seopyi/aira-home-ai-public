@@ -105,30 +105,14 @@ def main() -> int:
     signal.signal(signal.SIGTERM, stop)
     try:
         if ollama_binary and env.get("LOCAL_LLM_CHAT_MODEL"):
-            from aria_core.local_ai import keep_alive, request as local_request
+            from aria_core.local_ai import request as local_request
             try:
                 local_request("/api/version", timeout=0.5)
             except Exception:
                 ollama_process = subprocess.Popen([ollama_binary, "serve"], cwd=ROOT, env=env)
                 children.append(ollama_process)
-                deadline = time.monotonic() + 10
-                while time.monotonic() < deadline and ollama_process.poll() is None:
-                    try:
-                        local_request("/api/version", timeout=0.5)
-                        break
-                    except Exception:
-                        time.sleep(0.2)
-            # Warm the downloaded model before opening the microphone. A missing
-            # model leaves deterministic commands usable, never a paid fallback.
-            try:
-                from apps.server.local_language import SYSTEM, SCHEMA
-                local_request("/api/chat", {"model": env["LOCAL_LLM_CHAT_MODEL"],
-                    "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "준비"}],
-                    "format": SCHEMA, "stream": False,
-                    "think": False, "keep_alive": keep_alive(), "options": {"num_ctx": 4096, "num_predict": 1}}, timeout=30)
-                print(f"무료 로컬 언어 모델 준비: {env['LOCAL_LLM_CHAT_MODEL']}", flush=True)
-            except Exception:
-                print("로컬 언어 모델을 준비하지 못했어요. 기본 명령은 사용 가능하며 유료 폴백은 차단됩니다.", flush=True)
+            # Web chat can load its model on demand. Voice uses the rule
+            # endpoint and can open its microphone independently of Ollama.
         if args.keep_awake and sys.platform == "darwin":
             sleep_guard = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
         if not is_aria_server(url):
@@ -183,9 +167,6 @@ def main() -> int:
                     return 1
                 if server is not None and server.poll() is not None:
                     print("서버가 종료되어 음성 클라이언트도 종료합니다.", flush=True)
-                    return 1
-                if ollama_process is not None and ollama_process.poll() is not None:
-                    print("로컬 AI가 종료되어 상시 실행을 다시 시작합니다.", flush=True)
                     return 1
                 time.sleep(0.25)
             return voice.returncode

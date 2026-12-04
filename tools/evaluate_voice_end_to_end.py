@@ -25,7 +25,7 @@ import local_tts
 import voice_assistant as voice
 from apps.server import assistant_service as service, local_actions, local_language, schedule_commands, command_plan, daily_plan_conversation
 from apps.server.nlp import date_parser
-from aria_core import local_ai
+from aria_core.ai_policy import rule_based_turn
 from aria_core.db import daily_plan
 from aria_core.db.calendar import add_event, add_task, list_events, list_tasks, list_alarms
 from audio_input import resample_audio
@@ -71,13 +71,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if not local_ai.model_name():
-        parser.error("Set LOCAL_LLM_CHAT_MODEL to the installed runtime command model")
     local_stt.preload()
     results = []
     with tempfile.TemporaryDirectory(prefix="aria-synthetic-voice-audit-") as folder:
         for name, phrases, expectation in CASES:
-            with temporary_sqlite_database(), ExitStack() as stack:
+            with temporary_sqlite_database(), rule_based_turn(), ExitStack() as stack:
                 for module in (service, local_actions, local_language, schedule_commands, command_plan, daily_plan_conversation, daily_plan, date_parser):
                     stack.enter_context(patch.object(module, "now_local", return_value=NOW))
                 stack.enter_context(patch.object(service, "ensure_proactive_alarms", return_value={}))
@@ -104,7 +102,7 @@ def main():
                 results.append(result)
                 print(json.dumps(result, ensure_ascii=False), flush=True)
     report = {"fixture": "macOS Yuna synthetic Korean, real local STT and assistant, temporary SQLite per case",
-              "command_model": local_ai.model_name(), "physical_voice_verified": False,
+              "command_routing": "rules", "physical_voice_verified": False,
               "total": len(results), "passed": sum(row["passed"] for row in results), "results": results}
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     return 0 if report["total"] == report["passed"] else 1

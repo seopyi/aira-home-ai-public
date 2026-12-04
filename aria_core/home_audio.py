@@ -30,9 +30,9 @@ def _condition_allowed(condition) -> bool:
         return False
 
 
-def home_audio_allowed(user_id: str | None = None) -> bool:
+def home_audio_status(user_id: str | None = None) -> str:
     if not _condition_allowed(_playback_condition.get()):
-        return False
+        return "cancelled"
     owner=user_id or os.getenv("ARIA_PRIMARY_USER_ID","default").strip() or "default"
     try:
         address=os.getenv("ARIA_SERVER_URL","").rstrip("/")
@@ -43,10 +43,25 @@ def home_audio_allowed(user_id: str | None = None) -> bool:
         else:
             from aria_core.db.home_mode import get_home_mode
             state=get_home_mode(owner)
-        return state.get("mode")=="home"
+        mode = state.get("mode")
+        return mode if mode in ("home", "away") else "unavailable"
     except Exception:
         logger.warning("Home mode unavailable; keeping the home speaker quiet")
-        return False
+        return "unavailable"
+
+
+def home_audio_allowed(user_id: str | None = None) -> bool:
+    return home_audio_status(user_id) == "home"
+
+
+def home_audio_status_message(status: str) -> str:
+    if status == "away":
+        return "외출 모드라 호출음과 음성 답변이 꺼져 있어요. 앱에서 ‘집에 있어요’를 누르면 다시 응답해요."
+    if status == "unavailable":
+        return "집 상태를 읽지 못해 스피커를 음소거했어요. 서버 연결과 저장소 설정을 확인해 주세요."
+    if status == "cancelled":
+        return "재생이 취소됐어요."
+    return "집 모드예요. 호출음과 음성 답변을 사용할 수 있어요."
 
 
 @contextmanager

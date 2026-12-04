@@ -140,7 +140,7 @@ class ConversationControlTests(unittest.TestCase):
         self.assertFalse(keep_listening)
         self.assertEqual(answer, payload["answer"])
         server.return_value.assistant_respond.assert_called_once_with(
-            "아니야 아니야 조용해", user_id="default", history=[], session_id="voice-quiet")
+            "아니야 아니야 조용해", user_id="default", history=[], session_id="voice-quiet", voice=True)
 
     def test_casual_calls_reply_without_entering_command_or_model_routing(self):
         phrases = ("그냥 불러봤어", "그냥 불러 봤어.", "그냥 불러갔어.",
@@ -233,7 +233,7 @@ class ConversationControlTests(unittest.TestCase):
         self.assertFalse(keep_listening)
         self.assertEqual(history[-1]["content"], answer)
         server.return_value.assistant_respond.assert_called_once_with(
-            "응? 안 불렀어", user_id="guest", history=[], session_id="voice-session")
+            "응? 안 불렀어", user_id="guest", history=[], session_id="voice-session", voice=True)
 
     def test_voice_casual_call_returns_to_standby_after_the_short_reply(self):
         payload = {"handled": True, "intent": "conversation_casual_call", "answer": "네, 여기 있어요.", "mutated": False}
@@ -244,7 +244,7 @@ class ConversationControlTests(unittest.TestCase):
         self.assertEqual(answer, payload["answer"])
         self.assertFalse(keep_listening)
         server.return_value.assistant_respond.assert_called_once_with(
-            "그냥 불러봤어", user_id="default", history=[], session_id="voice-session")
+            "그냥 불러봤어", user_id="default", history=[], session_id="voice-session", voice=True)
 
 
 if __name__ == "__main__":

@@ -3,10 +3,27 @@ from __future__ import annotations
 
 import ipaddress
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import urlsplit
 
 
 FREE_ONLY = True
+_rules_only = ContextVar("aria_rules_only", default=False)
+
+
+def rules_only() -> bool:
+    return _rules_only.get()
+
+
+@contextmanager
+def rule_based_turn():
+    """Scope voice routing to one turn, including nested command handlers."""
+    token = _rules_only.set(True)
+    try:
+        yield
+    finally:
+        _rules_only.reset(token)
 
 
 def paid_ai_allowed() -> bool:

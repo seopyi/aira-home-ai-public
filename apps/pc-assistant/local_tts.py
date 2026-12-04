@@ -41,6 +41,12 @@ DEFAULT_VOICE = LOCAL_TTS_VOICE
 _PLAYBACK_ACTIVE = threading.Event()
 
 
+def use_offline_voice() -> None:
+    """Select system speech in the interactive microphone process."""
+    global LOCAL_TTS_ENGINE
+    LOCAL_TTS_ENGINE = "macos" if sys.platform == "darwin" else "pyttsx3"
+
+
 def _uses_macos_tts() -> bool:
     return LOCAL_TTS_ENGINE == "macos" or (
         LOCAL_TTS_ENGINE == "auto" and sys.platform == "darwin"
@@ -145,7 +151,7 @@ def synth_pcm(text: str, voice: str = DEFAULT_VOICE, *, timeout: float = 30):
     로컬 엔진 합성 결과를 재생하지 않고 (float32 numpy, samplerate)로 반환.
     풀듀플렉스 경로에서 AEC 참조 신호로 쓰기 위함. 실패 시 None.
     """
-    if not text or not text.strip():
+    if LOCAL_TTS_ENGINE == "pyttsx3" or not text or not text.strip():
         return None
     started = time.monotonic()
     try:

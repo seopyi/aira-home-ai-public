@@ -6,7 +6,7 @@ import os
 import threading
 import urllib.request
 
-from aria_core.ai_policy import require_local_model, require_local_url
+from aria_core.ai_policy import require_local_model, require_local_url, rules_only
 
 _generation_lock = threading.Lock()
 
@@ -17,6 +17,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def model_name() -> str:
+    if rules_only():
+        return ""
     name = (os.getenv("LOCAL_LLM_CHAT_MODEL") or "").strip()
     return require_local_model(name) if name else ""
 
@@ -32,6 +34,8 @@ def keep_alive() -> str:
 
 
 def request(path: str, payload: dict | None = None, timeout: float = 20) -> dict:
+    if rules_only():
+        raise RuntimeError("음성 명령은 규칙으로 처리해요.")
     if path not in {"/api/chat", "/api/tags", "/api/show", "/api/version"}:
         raise ValueError("Unsupported local AI endpoint")
     if path == "/api/chat":

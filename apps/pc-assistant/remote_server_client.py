@@ -58,6 +58,7 @@ class RemoteServerClient:
         history: list[dict[str, Any]] | None = None,
         session_id: str | None = None,
         request_id: str | None = None,
+        voice: bool = False,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "user_text": user_text,
@@ -70,7 +71,8 @@ class RemoteServerClient:
             body["session_id"] = session_id
         # Local model generation can exceed the old five-second health timeout.
         # Keep one request in flight: retrying a mutation could execute it twice.
-        return self._request("/server/assistant/respond", method="POST", body=body,
+        path = "/server/assistant/voice" if voice else "/server/assistant/respond"
+        return self._request(path, method="POST", body=body,
                              timeout=max(self.timeout, 30.0))
 
     def today(self, user_id: str = "default") -> dict[str, Any]:
