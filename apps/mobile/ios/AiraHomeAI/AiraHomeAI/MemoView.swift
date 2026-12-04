@@ -86,9 +86,10 @@ struct MemoView: View {
     @State private var showPurchased = false
     @State private var draft: CaptureItem?
     @State private var result: String?
+    @State private var choosing = false   // ARIA가 담을 곳을 못 정해 돌려받은 글
     @FocusState private var focused: Bool
     private let store = PendingInputStore()
-    private let draftScope = AppSettings.shared.connectionScope + "/memo/draft"
+    private let draftScope = MemoDraft.scope(AppSettings.shared.connectionScope)
     private let timer = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
 
     private var todayItems: [DayPlanItem] { plan.snapshot?.date == plan.day ? plan.snapshot?.items ?? [] : [] }
@@ -120,7 +121,11 @@ struct MemoView: View {
             AriaHeaderBar(onSettings: onSettings).background(AriaTheme.bg).ariaInset(active: isActive)
         }
         .tint(AriaTheme.mint)
-        .onAppear { draft = store.load(scope: draftScope).first }
+        .onAppear {
+            draft = store.load(scope: draftScope).first
+            takeReturnedDraft()
+        }
+        .onChange(of: ariaVm.memoChoiceID) { _, _ in takeReturnedDraft() }
         .task(id: "\(isActive)-\(scenePhase == .active)") {
             if isActive, scenePhase == .active { await refresh() }
         }
@@ -175,7 +180,7 @@ struct MemoView: View {
             AriaSmallOrb(diameter: 28, active: ariaVm.isSending)
             VStack(alignment: .leading, spacing: 0) {
                 if !text.isEmpty {
-                    Text("어디에 담을까요? 보내기를 누르면 ARIA가 알아서 나눠요.")
+                    Text(choosing ? "ARIA가 담을 곳을 정하지 못했어요. 골라 주세요." : "어디에 담을까요? 보내기를 누르면 ARIA가 알아서 나눠요.")
                         .font(.system(size: 15)).tracking(-0.1).lineSpacing(2)
                         .foregroundStyle(AriaTheme.textPrimary).fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 18) {
@@ -351,6 +356,15 @@ struct MemoView: View {
         guard value != (draft?.text ?? "") else { return }
         draft = value.isEmpty ? nil : CaptureItem(text: value, createdAt: Date())
         store.save(draft.map { [$0] } ?? [], scope: draftScope)
+        choosing = false
+    }
+
+    /// 뷰모델이 입력칸 저장소에 돌려놓은 글을 화면에 올린다.
+    private func takeReturnedDraft() {
+        guard ariaVm.memoChoiceID != nil else { return }
+        ariaVm.memoChoiceID = nil
+        draft = store.load(scope: draftScope).first
+        choosing = draft != nil
     }
 
     private func add(to destination: Destination) {

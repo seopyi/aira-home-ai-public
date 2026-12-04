@@ -251,7 +251,8 @@ final class HomeFlowModel: ObservableObject {
     private var planningAt = Date.distantPast, lifelogAt = Date.distantPast, nightAt = Date.distantPast
     private var loadingPlanning = false, loadingLifelog = false, loadingNight = false
 
-    func refresh(force: Bool = false, night: Bool) {
+    /// `conditionDate`: 새벽에 전날을 돌아볼 때 그날 컨디션을 읽는다. nil이면 오늘.
+    func refresh(force: Bool = false, night: Bool, conditionDate: String? = nil) {
         let now = Date()
         if !loadingPlanning, force || now.timeIntervalSince(planningAt) > 120 {
             loadingPlanning = true
@@ -275,7 +276,11 @@ final class HomeFlowModel: ObservableObject {
             loadingNight = true
             Task {
                 defer { loadingNight = false }
-                if let status = try? await api.todayStatus() { selfCondition = status.selfReportedCondition?.score }
+                if let conditionDate {
+                    if let score = try? await api.selfCondition(date: conditionDate) { selfCondition = score }
+                } else if let status = try? await api.todayStatus() {
+                    selfCondition = status.selfReportedCondition?.score
+                }
                 if let sleep = try? await api.activeSleep() { sleepActive = sleep.active }
                 nightAt = Date()
             }
@@ -283,12 +288,13 @@ final class HomeFlowModel: ObservableObject {
     }
 
     /// 좋았어요 8 · 보통 5 · 힘들었어요 3 (서버가 8 이상 좋음, 5 이상 보통으로 나눈다).
-    func recordMood(_ score: Int) async {
+    /// `date`가 있으면 그날(새벽에 돌아보는 전날) 기록으로 남긴다.
+    func recordMood(_ score: Int, date: String? = nil) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
         do {
-            _ = try await api.addCondition(score, note: "밤 돌아보기")
+            _ = try await api.addCondition(score, note: "밤 돌아보기", date: date)
             selfCondition = score
             message = nil
             AriaHaptics.success()

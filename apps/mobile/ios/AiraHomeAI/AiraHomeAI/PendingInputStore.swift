@@ -2,6 +2,11 @@ import Foundation
 
 enum InputChannel: String, Codable { case conversation, capture }
 
+/// 메모 탭 입력칸이 쓰는 저장 위치. ARIA가 담을 곳을 못 정한 글도 여기로 돌아온다.
+enum MemoDraft {
+    static func scope(_ connectionScope: String) -> String { connectionScope + "/memo/draft" }
+}
+
 struct PendingInputStore {
     let defaults: UserDefaults
 

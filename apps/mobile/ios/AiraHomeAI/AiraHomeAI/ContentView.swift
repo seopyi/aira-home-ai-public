@@ -9,6 +9,7 @@ struct ContentView: View {
     @State private var showBriefing = false
     @State private var showSettings = false
     @State private var goalNotificationError: String?
+    @State private var keyboardShown = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -40,7 +41,16 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .id(settings.connectionScope)
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { AriaTabBar(selected: $selectedTab) }
+        // 키보드가 올라와 있는 동안은 탭바를 내려 입력칸이 키보드 바로 위에 붙게 한다.
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !keyboardShown { AriaTabBar(selected: $selectedTab) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            withAnimation(.easeOut(duration: 0.2)) { keyboardShown = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            withAnimation(.easeOut(duration: 0.2)) { keyboardShown = false }
+        }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showCapture) {
             CaptureView(vm: ariaVm)

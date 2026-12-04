@@ -41,7 +41,17 @@ struct HomeView: View {
         if let mode = UserDefaults.standard.string(forKey: "aria_home_mode") { return mode == "night" }
         #endif
         let hour = ScheduleClock.calendar.component(.hour, from: date)
-        return hour >= 21 || hour < 4
+        return hour >= 21 || hour < dawnEndHour
+    }
+
+    /// 이 시각 전까지 아직 일어난 기록이 없으면 "안 자고 있는 전날 밤"으로 본다. 서버 planning_service와 같은 값.
+    static let dawnEndHour = 5
+
+    /// 밤 화면이 돌아보는 날. 새벽이고 오늘 기상 기록이 없으면 전날, 아니면 달력 오늘.
+    static func reviewDay(now: Date, wokeToday: Bool) -> Date {
+        let calendar = GoalReminderClock.calendar
+        guard calendar.component(.hour, from: now) < dawnEndHour, !wokeToday else { return now }
+        return calendar.date(byAdding: .day, value: -1, to: now) ?? now
     }
 
     // MARK: 데이터
@@ -56,6 +66,14 @@ struct HomeView: View {
             planning: flow.planning, now: now
         )
     }
+
+    private var wokeToday: Bool { flow.lifelog.contains { $0["kind"] as? String == "wake" } }
+    /// todayPlan이 다루는 날. 밤 화면은 새벽이면 전날, 낮 화면은 늘 달력 오늘.
+    private var planDay: Date { night ? HomeView.reviewDay(now: now, wokeToday: wokeToday) : now }
+    private var nextDay: Date { GoalReminderClock.calendar.date(byAdding: .day, value: 1, to: planDay) ?? planDay }
+    /// 새벽인데 아직 전날을 이어서 보는 중.
+    private var lateNight: Bool { !GoalReminderClock.calendar.isDate(planDay, inSameDayAs: now) }
+    private var nextDayLabel: String { "내일(" + GoalReminderClock.format(nextDay, pattern: "M월 d일") + ")" }
 
     private var todayItems: [DayPlanItem] { todayPlan.snapshot?.date == todayPlan.day ? todayPlan.snapshot?.items ?? [] : [] }
     private var tomorrowSnapshot: DayPlanResponse? { tomorrowPlan.snapshot?.date == tomorrowPlan.day ? tomorrowPlan.snapshot : nil }
@@ -144,8 +162,12 @@ struct HomeView: View {
                     if night {
                         HomeNightSection(
                             flow: flow, todayPlan: todayPlan, tomorrowPlan: tomorrowPlan,
-                            doneEvents: items.filter { $0.kind == .event && $0.isPast(at: nowMinute) }.map(\.title),
+                            doneEvents: lateNight
+                                ? (todayPlan.snapshot?.date == todayPlan.day ? todayPlan.snapshot?.events.map(\.title) ?? [] : [])
+                                : items.filter { $0.kind == .event && $0.isPast(at: nowMinute) }.map(\.title),
                             tomorrowSnapshot: tomorrowSnapshot,
+                            nextDayLabel: nextDayLabel,
+                            moodDate: lateNight ? GoalReminderClock.day(planDay) : nil,
                             onChangeWake: { showWake = true }, onOpenSchedule: onOpenSchedule
                         )
                         .padding(.horizontal, AriaTheme.pageInset).padding(.top, 16)
@@ -164,12 +186,14 @@ struct HomeView: View {
             ConversationHistoryView(vm: vm, initialMessageID: nil).presentationDragIndicator(.visible)
         }
         .sheet(item: $editingEvent) { event in
-            EventEditorView(event: event, selectedDate: event.start) { _ in vm.refreshTodayLine(force: true); flow.refresh(force: true, night: night) }
+            EventEditorView(event: event, selectedDate: event.start) { _ in vm.refreshTodayLine(force: true); refreshFlow(force: true) }
         }
         .sheet(isPresented: $showWake) { DayPlanWakeSheet(vm: tomorrowPlan) }
         .onAppear { refreshAll(force: true) }
         .onChange(of: isActive) { _, active in if active { refreshAll(force: true) } }
         .onChange(of: night) { _, _ in refreshAll(force: true) }
+        // 기상 기록이 들어오거나 5시를 넘기면 돌아보는 날이 바뀐다.
+        .onChange(of: GoalReminderClock.day(planDay)) { _, _ in reloadPlans(); refreshFlow(force: true) }
         .onChange(of: scenePhase) { _, phase in if phase == .active && isActive { refreshAll(force: true) } }
         .onChange(of: vm.isSending) { was, sending in
             if was, !sending, let card = vm.receipts.first, card.subtitle != "…" { reply = card.subtitle; replyAt = Date() }
@@ -177,14 +201,14 @@ struct HomeView: View {
         .onReceive(NotificationCenter.default.publisher(for: .ariaConnectionChanged)) { _ in refreshAll(force: true) }
         .onReceive(NotificationCenter.default.publisher(for: .ariaDataChanged)) { _ in
             vm.refreshTodayLine(force: true)
-            flow.refresh(force: true, night: night)
+            refreshFlow(force: true)
             reloadPlans()
         }
         .onReceive(refreshTimer) { _ in
             guard scenePhase == .active, isActive else { return }
             now = Date()
             vm.refreshTodayLine()
-            flow.refresh(night: night)
+            refreshFlow()
         }
         .onReceive(planTimer) { _ in if scenePhase == .active, isActive { reloadPlans() } }
     }
@@ -215,7 +239,7 @@ struct HomeView: View {
             HStack(alignment: .center, spacing: 12) {
                 AriaSmallOrb(diameter: 64, active: vm.isSending)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(AriaClock.fullDay(now) + " · " + dayPart)
+                    Text(lateNight ? AriaClock.fullDay(planDay) + " · 늦은 밤" : AriaClock.fullDay(now) + " · " + dayPart)
                         .font(.system(size: 12, weight: .semibold)).foregroundStyle(AriaTheme.gold)
                     Text(heroLine)
                         .font(.system(size: 17, weight: .medium)).tracking(-0.2).lineSpacing(4)
@@ -383,7 +407,7 @@ struct HomeView: View {
     @ViewBuilder private var composer: some View {
         if night {
             AriaComposerBar(
-                text: $nightDraft, placeholder: "내일 할 일 적기", isSending: tomorrowPlan.busy, isActive: isActive,
+                text: $nightDraft, placeholder: nextDayLabel + " 할 일 적기", isSending: tomorrowPlan.busy, isActive: isActive,
                 inputID: "tomorrow-draft", sendID: "tomorrow-add", note: tomorrowPlan.error ?? flow.message
             ) {
                 let text = nightDraft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -410,13 +434,17 @@ struct HomeView: View {
         now = Date()
         vm.refreshTodayLine(force: force)
         vm.loadChatHistory()
-        flow.refresh(force: force, night: night)
+        refreshFlow(force: force)
         reloadPlans()
     }
 
+    private func refreshFlow(force: Bool = false) {
+        flow.refresh(force: force, night: night, conditionDate: lateNight ? GoalReminderClock.day(planDay) : nil)
+    }
+
     private func reloadPlans() {
-        let today = Date()
-        let tomorrow = GoalReminderClock.calendar.date(byAdding: .day, value: 1, to: today) ?? today
+        let today = planDay
+        let tomorrow = nextDay
         if todayPlan.day != GoalReminderClock.day(today) { todayPlan.date = today }
         if tomorrowPlan.day != GoalReminderClock.day(tomorrow) { tomorrowPlan.date = tomorrow }
         if !todayPlan.busy, !todayPlan.loading { Task { await todayPlan.load() } }

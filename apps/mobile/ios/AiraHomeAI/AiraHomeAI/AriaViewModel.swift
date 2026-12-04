@@ -110,6 +110,8 @@ class AriaViewModel: ObservableObject {
     @Published var streamingText = ""
     @Published var urgentItem: UrgentItem? = nil
     @Published var pendingCaptures: [CaptureItem] = []
+    /// ARIA가 담을 곳을 정하지 못해 메모 입력칸으로 돌려보낸 글. 메모 탭이 받아 가면 nil로 비운다.
+    @Published var memoChoiceID: UUID?
     @Published var composerDraft = "" {
         didSet { pendingStore.saveDraft(composerDraft, scope: scope, channel: .conversation) }
     }
@@ -283,6 +285,17 @@ class AriaViewModel: ObservableObject {
         pendingStore.save(pendingCaptures, scope: scope)
     }
 
+    /// 메모 탭 입력칸이 비어 있을 때만 옮긴다. 쓰던 글을 덮어쓰지 않도록, 아니면 처리 대기에 남긴다.
+    private func returnToMemoDraft(_ item: CaptureItem) -> Bool {
+        let draftScope = MemoDraft.scope(scope)
+        let current = pendingStore.load(scope: draftScope).first?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard current.isEmpty else { return false }
+        pendingStore.save([CaptureItem(id: item.id, text: item.text, createdAt: Date())], scope: draftScope)
+        removeCapture(item)
+        memoChoiceID = item.id
+        return true
+    }
+
     @discardableResult
     func send(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -402,7 +415,11 @@ class AriaViewModel: ObservableObject {
                 guard scope == startingScope else { return }
                 let answer = result["answer"] as? String ?? "처리했어요."
                 guard result["saved"] as? Bool == true else {
-                    receipts.insert(ReceiptCard(title: "추가 확인 필요", subtitle: answer), at: 0)
+                    if result["intent"] as? String == "capture_choose", returnToMemoDraft(item) {
+                        receipts.insert(ReceiptCard(title: "담을 곳 선택", subtitle: "메모 입력칸에 돌려놨어요. 담을 곳을 골라 주세요."), at: 0)
+                    } else {
+                        receipts.insert(ReceiptCard(title: "추가 확인 필요", subtitle: answer), at: 0)
+                    }
                     onDone?()
                     return
                 }
@@ -469,6 +486,7 @@ class AriaViewModel: ObservableObject {
         case "task_add":     return "할일 추가됨"
         case "task_done":    return "할일 완료됨"
         case "memo":         return "메모 저장됨"
+        case "shopping_add": return "장보기"
         default:             return "처리됨"
         }
     }

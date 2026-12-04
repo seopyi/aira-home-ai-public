@@ -381,16 +381,25 @@ struct AriaAPI {
         ])
     }
 
+    /// `date`("yyyy-MM-dd")를 주면 그날 컨디션으로 남긴다. 서버는 오늘·어제만 받는다.
     func addCondition(
         _ score: Int,
         note: String? = nil,
+        date: String? = nil,
         userId: String? = nil
     ) async throws -> [String: Any] {
         var body: [String: Any] = ["score": score, "user_id": userId ?? self.userId]
         if let note, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             body["note"] = note
         }
+        if let date { body["date"] = date }
         return try await request(method: "POST", path: "api/health/condition", body: body)
+    }
+
+    /// 그날 직접 남긴 컨디션 점수 (없으면 nil).
+    func selfCondition(date: String) async throws -> Int? {
+        let value = try await getDict("api/health/condition", params: ["user_id": userId, "date": date])
+        return HomeFlowBuilder.intValue(value["score"])
     }
 
     func activeSleep(userId: String? = nil) async throws -> ActiveSleepResponse {
@@ -406,12 +415,14 @@ struct AriaAPI {
         try await request(method: "POST", path: "api/sleep/end", body: ["user_id": userId ?? self.userId])
     }
 
+    /// 서버가 담을 곳을 정하지 못하면 저장하지 않고 `capture_choose`로 돌려준다.
     func capture(text: String, userId: String? = nil, source: String = "ios", requestId: String? = nil) async throws -> [String: Any] {
         try await request(method: "POST", path: "server/capture", body: [
             "text": text,
             "user_id": userId ?? self.userId,
             "source": source,
             "request_id": requestId as Any? ?? NSNull(),
+            "ask_destination": true,
         ])
     }
 

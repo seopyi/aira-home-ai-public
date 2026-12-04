@@ -1,12 +1,15 @@
 import SwiftUI
 
 /// 홈의 밤 화면: 오늘 돌아보기 → 내일 기상 → 내일 챙길 것.
+/// 새벽에 아직 안 잤으면 "오늘"은 전날, "내일"은 달력 오늘이다 (todayPlan·tomorrowPlan 날짜로 정해진다).
 struct HomeNightSection: View {
     @ObservedObject var flow: HomeFlowModel
     @ObservedObject var todayPlan: DailyPlanViewModel
     @ObservedObject var tomorrowPlan: DailyPlanViewModel
     let doneEvents: [String]
     let tomorrowSnapshot: DayPlanResponse?
+    let nextDayLabel: String      // "내일(12월 4일)"
+    let moodDate: String?         // 새벽에 전날을 돌아볼 때 그 날짜
     let onChangeWake: () -> Void
     let onOpenSchedule: () -> Void
     @State private var showDone = false
@@ -22,8 +25,8 @@ struct HomeNightSection: View {
     }
     private var wakeClock: String? { tomorrowSnapshot?.wakeTime ?? recommendedWake }
     private var wakeLabel: String {
-        if tomorrowSnapshot?.wakeTime != nil { return "내일 기상 · 맞춰 둠" }
-        return recommendedWake != nil ? "내일 기상 · ARIA 권장" : "내일 기상 · 아직 없음"
+        if tomorrowSnapshot?.wakeTime != nil { return nextDayLabel + " 기상 · 맞춰 둠" }
+        return nextDayLabel + (recommendedWake != nil ? " 기상 · ARIA 권장" : " 기상 · 아직 없음")
     }
 
     var body: some View {
@@ -107,7 +110,7 @@ struct HomeNightSection: View {
             Spacer(minLength: 8)
             ForEach(Array(choices.enumerated()), id: \.offset) { index, choice in
                 if index > 0 { Rectangle().fill(Color.white.opacity(0.16)).frame(width: 1, height: 12) }
-                Button(choice.label) { Task { await flow.recordMood(choice.score) } }
+                Button(choice.label) { Task { await flow.recordMood(choice.score, date: moodDate) } }
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(current == choice.score ? AriaTheme.mint : Color.white.opacity(0.9))
                     .padding(.leading, 14).padding(.trailing, index == choices.count - 1 ? 0 : 14)
@@ -162,7 +165,7 @@ struct HomeNightSection: View {
         let items = tomorrowSnapshot?.items ?? []
         return VStack(alignment: .leading, spacing: 0) {
             Button(action: onOpenSchedule) {
-                AriaSectionLabel(title: "내일 챙길 것", detail: "일정 \(events.count) · 할 일 \(items.count) · 캘린더", underline: true)
+                AriaSectionLabel(title: nextDayLabel + " 챙길 것", detail: "일정 \(events.count) · 할 일 \(items.count) · 캘린더", underline: true)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
