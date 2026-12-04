@@ -20,6 +20,25 @@ _KR_DAY_OFFSET: dict[str, int] = {
 }
 
 
+# 주 단위 표현 → 이번 주 기준 몇 주 뒤인지.
+# 긴 표현부터 본다. "다다음 주"가 "다음 주"보다 먼저 걸려야 한다.
+# 띄어쓰기는 STT·사용자마다 달라서 \s*로 받는다 ("다다음주", "다다음 주", "다음 다음 주").
+_WEEK_OFFSET_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"(?:다음\s*다음|다다음)\s*주"), 2),
+    (re.compile(r"다음\s*주"), 1),
+    (re.compile(r"이번\s*주"), 0),
+    (re.compile(r"지난\s*주"), -1),
+)
+
+
+def _week_offset(text: str) -> Optional[int]:
+    """'이번 주/다음 주/다다음 주/지난 주'를 주 오프셋으로 바꾼다. 없으면 None."""
+    for pattern, offset in _WEEK_OFFSET_PATTERNS:
+        if pattern.search(text):
+            return offset
+    return None
+
+
 def _kr_num(text: str, fallback: int = 1) -> int:
     """텍스트에서 한국어 숫자 또는 아라비아 숫자를 찾아 반환."""
     m = re.search(r"(\d+)", text)
@@ -70,25 +89,14 @@ def parse_date_range(text: str, now: Optional[datetime] = None) -> Optional[tupl
         return start, end
 
     # ── 주말 범위 ─────────────────────────────────
-    if "다음주말" in text or "다음 주말" in text:
-        sat = today - timedelta(days=today.weekday()) + timedelta(days=12)
-        return sat, sat + timedelta(days=1)
+    week_offset = _week_offset(text)
 
-    if "이번주말" in text or "이번 주말" in text or "주말" in text:
-        sat = today - timedelta(days=today.weekday()) + timedelta(days=5)
+    if "주말" in text:
+        # 주 표현 없이 "주말"만 있으면 이번 주말이다.
+        sat = today - timedelta(days=today.weekday()) + timedelta(days=5, weeks=week_offset or 0)
         return sat, sat + timedelta(days=1)
 
     # ── 주 범위 ──────────────────────────────────
-    week_offset: Optional[int] = None
-    if "다음다음주" in text or "다다음주" in text:
-        week_offset = 2
-    elif "다음주" in text or "다음 주" in text:
-        week_offset = 1
-    elif "이번주" in text or "이번 주" in text:
-        week_offset = 0
-    elif "지난주" in text or "지난 주" in text:
-        week_offset = -1
-
     if week_offset is not None and "요일" not in text:
         days_since_mon = today.weekday()
         week_start = today - timedelta(days=days_since_mon) + timedelta(weeks=week_offset)
@@ -262,14 +270,9 @@ def _extract_all(text: str, now: datetime) -> dict:
             result["date_offset"] = 0
 
     # ── 주 오프셋 ──────────────────────────────
-    if "다음다음주" in text or "다다음주" in text:
-        result["week_offset"] = 2
-    elif "다음주" in text or "다음 주" in text:
-        result["week_offset"] = 1
-    elif "이번주" in text or "이번 주" in text:
-        result["week_offset"] = 0
-    elif "지난주" in text or "지난 주" in text:
-        result["week_offset"] = -1
+    week_offset = _week_offset(text)
+    if week_offset is not None:
+        result["week_offset"] = week_offset
 
     # ── 주말 ───────────────────────────────────
     if "주말" in text:
