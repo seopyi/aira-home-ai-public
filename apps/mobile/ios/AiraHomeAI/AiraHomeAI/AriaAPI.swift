@@ -147,6 +147,7 @@ struct AriaAPI {
     let baseUrl: String
     let userId: String
     private let session: URLSession
+    private let deviceTokens: DeviceTokenStore
 
     private static let defaultSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -160,10 +161,11 @@ struct AriaAPI {
         return makeServerSession(configuration: configuration)
     }()
 
-    init(baseUrl: String, userId: String? = nil, session: URLSession? = nil) {
+    init(baseUrl: String, userId: String? = nil, session: URLSession? = nil, deviceTokens: DeviceTokenStore = .shared) {
         self.baseUrl = AppSettings.normalize(baseUrl)
         self.userId = userId ?? AppSettings.shared.userId
         self.session = session ?? Self.defaultSession
+        self.deviceTokens = deviceTokens
     }
 
     func health() async throws -> HealthResponse {
@@ -579,6 +581,35 @@ struct AriaAPI {
         ])
     }
 
+    // MARK: - Device token
+
+    /// 초대 코드로 이 기기를 등록하고 받은 토큰을 키체인에 저장한다.
+    /// 400이면 서버 문장(`detail`)이 그대로 `AriaError.serverError`로 올라온다.
+    @discardableResult
+    func registerDevice(inviteCode: String, deviceName: String) async throws -> DeviceCredential {
+        let req = try makeRequest(method: "POST", path: "api/auth/register", body: [
+            "invite_code": inviteCode.trimmingCharacters(in: .whitespacesAndNewlines),
+            "device_name": deviceName.trimmingCharacters(in: .whitespacesAndNewlines),
+        ])
+        let (data, resp) = try await session.data(for: req)
+        try Self.validate(resp, data: data)
+        return try deviceTokens.save(DeviceRegistration.parse(data), for: baseUrl)
+    }
+
+    /// 서버에서 이 기기 토큰을 폐기하고 키체인에서 지운다.
+    /// 서버가 401이면 이미 폐기·만료된 토큰이므로 로컬만 지운다. 연결 실패 등은 토큰을 남기고 오류를 올린다.
+    func unregisterDevice() async throws {
+        guard deviceTokens.load(for: baseUrl) != nil else { return }
+        do {
+            let req = try makeRequest(method: "DELETE", path: "api/auth/devices/current")
+            let (data, resp) = try await session.data(for: req)
+            try Self.validate(resp, data: data)
+        } catch AriaError.httpError(let code) where code == 401 {
+            // 서버는 이미 이 토큰을 모른다. 로컬 사본만 정리한다.
+        }
+        try deviceTokens.remove(for: baseUrl)
+    }
+
     // MARK: - Helpers
 
     private func buildURL(_ path: String, params: [String: String] = [:]) throws -> URL {
@@ -626,6 +657,7 @@ struct AriaAPI {
     ) throws -> URLRequest {
         var req = URLRequest(url: try buildURL(path, params: params))
         ServerAccessStore.load(for: baseUrl)?.authorize(&req)
+        deviceTokens.load(for: baseUrl)?.authorize(&req)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if let body {
