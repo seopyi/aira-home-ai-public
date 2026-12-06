@@ -13,7 +13,8 @@ venv/
 .idea/
 .vscode/
 *.swp
-.claude/
+.claude/*
+!.claude/skills/
 node_modules/
 xcuserdata/
 *.xcuserstate
