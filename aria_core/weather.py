@@ -32,12 +32,12 @@ def _fallback_location() -> HomeLocation:
     return HomeLocation(address="기본 위치", lat=0.0, lon=0.0, nx=int(KMA_NX or 0), ny=int(KMA_NY or 0))
 
 
-def _resolve_weather_location(address: Optional[str] = None) -> HomeLocation:
+def _resolve_weather_location(address: Optional[str] = None, user_id: Optional[str] = None) -> HomeLocation:
     if address and address.strip():
         resolved = resolve_reference_location(address, use_saved_home=False)
         if resolved:
             return resolved
-    resolved = resolve_reference_location(None, use_saved_home=True)
+    resolved = resolve_reference_location(None, use_saved_home=True, user_id=user_id)
     if resolved:
         return resolved
     return _fallback_location()
@@ -309,12 +309,13 @@ def get_weather_report(
     address: Optional[str] = None,
     *,
     location: Optional[HomeLocation] = None,
+    user_id: Optional[str] = None,
 ) -> Optional[dict[str, object]]:
     reference_dt = now_local()
     safe_hours = max(0, int(hours_ahead))
     target_dt = reference_dt + dt.timedelta(hours=safe_hours)
     if location is None:
-        location = _resolve_weather_location(address)
+        location = _resolve_weather_location(address, user_id)
     nx = location.nx or int(KMA_NX or 0)
     ny = location.ny or int(KMA_NY or 0)
     if not nx or not ny:

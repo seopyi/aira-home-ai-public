@@ -165,6 +165,16 @@ def init_db():
     from aria_core.db.daily_quotes import seed_quotes
     seed_quotes()
 
+    # 공유 파일이던 집 위치·장소 기억을 사용자별 테이블로 한 번 옮긴다 (이미 있으면 그대로 둠).
+    try:
+        from aria_core.db.user_places import import_legacy_files
+        from aria_core.location import HOME_FILE, LEGACY_PLACE_MEMORY_FILE, normalize_place_alias
+        imported = import_legacy_files(HOME_FILE, LEGACY_PLACE_MEMORY_FILE, normalize_place_alias)
+        if any(imported.values()):
+            print(f"  [user places] 파일에서 옮김: {imported}")
+    except Exception as exc:
+        print(f"  [skip user places import] {exc}")
+
 
 if __name__ == "__main__":
     init_db()
