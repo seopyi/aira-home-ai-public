@@ -81,6 +81,7 @@ struct HomeModeCard: View {
         .foregroundColor(AriaTheme.textPrimary).padding(16).ariaSurface()
         .task { await vm.refresh() }
         .onReceive(timer) { _ in if scenePhase == .active && isActive { Task { await vm.refresh() } } }
+        .onReceive(NotificationCenter.default.publisher(for: .ariaHomeModeChanged)) { _ in Task { await vm.refresh() } }
         .onChange(of: scenePhase) { _, phase in if phase == .active && isActive { Task { await vm.refresh() } } }
         .onChange(of: vm.state?.mode) { _, mode in if let mode { Task { await reminders.modeChanged(mode) } } }
     }
@@ -92,5 +93,36 @@ struct HomeModeCard: View {
                 .background(Capsule().fill(vm.state?.mode == mode ? AriaTheme.mint.opacity(0.9) : Color.clear))
         }
         .buttonStyle(.plain).disabled(vm.isSaving || vm.state == nil).accessibilityIdentifier("home-mode-\(mode)")
+    }
+}
+
+struct HomeGeofenceCard: View {
+    @ObservedObject private var geo = HomeGeofence.shared
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: Binding(get: { geo.enabled }, set: { geo.setEnabled($0) })) {
+                Label("집 위치 자동 전환", systemImage: "location.circle").font(.system(size: 13, weight: .medium))
+            }.tint(AriaTheme.mint).accessibilityIdentifier("geofence-toggle")
+            Text("집 반경에 들어오면 ‘집에 있어요’, 나가면 ‘외출 중’으로 바꿔요. 직접 누른 모드는 다음에 집을 드나들 때까지 유지돼요. 집 위치는 이 휴대폰에만 저장돼요.")
+                .font(.system(size: 11)).foregroundColor(AriaTheme.textSecondary)
+            if geo.enabled {
+                HStack {
+                    Text("반경 \(Int(geo.radius))m").font(.system(size: 12))
+                    Stepper("", value: $geo.radius, in: 100...1000, step: 50).labelsHidden()
+                }
+                Button(geo.home == nil ? "지금 위치를 집으로 등록" : "지금 위치로 집 다시 등록") { geo.registerCurrentLocationAsHome() }
+                    .font(.system(size: 12)).foregroundColor(AriaTheme.mint).accessibilityIdentifier("geofence-register")
+                if !geo.hasAlwaysPermission {
+                    Text("휴대폰이 잠겨 있어도 동작하려면 위치 권한을 ‘항상 허용’으로 바꿔 주세요.")
+                        .font(.system(size: 11)).foregroundColor(AriaTheme.rose)
+                    Button("위치 권한 설정") { if let url = URL(string: "app-settings:") { openURL(url) } }
+                        .font(.system(size: 12)).foregroundColor(AriaTheme.mint)
+                }
+            }
+            if !geo.message.isEmpty { Text(geo.message).font(.system(size: 11)).foregroundColor(AriaTheme.textSecondary) }
+        }
+        .foregroundColor(AriaTheme.textPrimary).padding(16).ariaSurface()
     }
 }

@@ -63,6 +63,8 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        // 집 반경 이벤트로 백그라운드 재실행되면 위치 델리게이트를 바로 살려야 이벤트를 받는다.
+        HomeGeofence.shared.start()
         UNUserNotificationCenter.current().setNotificationCategories([
             UNNotificationCategory(identifier: "ARIA_PRACTICE", actions: [
                 UNNotificationAction(identifier: "practice_done", title: "오늘 했어요", options: [.foreground]),
