@@ -18,6 +18,8 @@ import argparse
 from datetime import datetime, timedelta
 from typing import Optional
 
+from aria_core.time_utils import now_local
+
 
 
 def get_weekly_report_text(user_id: str = "default", weeks_ago: int = 0) -> str:
@@ -25,7 +27,7 @@ def get_weekly_report_text(user_id: str = "default", weeks_ago: int = 0) -> str:
     주간 리포트 텍스트 생성.
     weeks_ago=0: 이번 주 / weeks_ago=1: 지난 주
     """
-    now = datetime.now()
+    now = now_local()  # 서버 시스템 시간대(UTC일 수 있음)가 아니라 앱 기준 한국 시간
     # 이번 주 월요일 기준
     monday = now - timedelta(days=now.weekday()) - timedelta(weeks=weeks_ago)
     monday = monday.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -124,7 +126,7 @@ def get_weekly_report_text(user_id: str = "default", weeks_ago: int = 0) -> str:
 
 def get_monthly_report_text(user_id: str = "default", months_ago: int = 0) -> str:
     """월간 리포트 텍스트 생성."""
-    now = datetime.now()
+    now = now_local()  # 서버 시스템 시간대(UTC일 수 있음)가 아니라 앱 기준 한국 시간
     year = now.year
     month = now.month - months_ago
     while month <= 0:
