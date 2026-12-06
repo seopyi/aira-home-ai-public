@@ -1,5 +1,9 @@
 # 아이폰 기기 토큰은 키체인(AfterFirstUnlockThisDeviceOnly)에 서버 origin별로 둔다
 
+- 날짜: 2026-12-06
+- 상태: accepted
+- 관련 코드/커밋: PR #8 · `DeviceTokenStore.swift`, `AriaAPI.swift`
+
 C안([기기별 토큰 + 범위](2026-12-05-device-scoped-auth.md))의 2단계. 1단계 서버([토큰 해시 저장·초대 코드](2026-12-05-device-token-storage-and-invites.md))가 주는 `aria_dev_` 토큰을 아이폰 앱이 받아 보관하고 모든 요청에 붙이면서 정한 것들이다.
 
 ## Problem
