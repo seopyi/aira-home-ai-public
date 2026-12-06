@@ -275,6 +275,27 @@ struct AriaAPI {
         return (try JSONDecoder().decode(DeskNote.self, from: data), nil)
     }
 
+    /// 메모 한 장에서 일정·할 일이 될 만한 줄. 서버는 아무것도 저장하지 않는다.
+    func memoSchedulePreview(key: String) async throws -> MemoSchedulePreview {
+        let data = try await fetch("api/notes/\(Self.encodePathComponent(key))/schedule", params: ["user_id": userId])
+        return try JSONDecoder().decode(MemoSchedulePreview.self, from: data)
+    }
+
+    /// 확인 화면에서 고른 줄만 등록한다. 같은 줄은 서버가 두 번 만들지 않는다.
+    func applyMemoSchedule(key: String, items: [[String: Any]]) async throws -> MemoScheduleApplyResult {
+        let json = try await request(method: "POST", path: "api/notes/\(Self.encodePathComponent(key))/schedule",
+                                     body: ["user_id": userId, "items": items])
+        let data = try JSONSerialization.data(withJSONObject: json)
+        return try JSONDecoder().decode(MemoScheduleApplyResult.self, from: data)
+    }
+
+    /// 메모 끝에 덧붙인다(메모 탭의 '받은 메모'). 같은 requestId로 다시 보내도 한 번만 붙는다.
+    func appendDeskNote(key: String, text: String, requestId: String) async throws -> DeskNote {
+        let json = try await request(method: "POST", path: "api/notes/\(Self.encodePathComponent(key))/append",
+                                     body: ["user_id": userId, "text": text, "request_id": requestId])
+        return try JSONDecoder().decode(DeskNote.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
     func saveDayPlanWake(date: String, enabled: Bool, time: String) async throws {
         _ = try await request(method: "PUT", path: "api/day-plan/wake", body: [
             "user_id": userId, "date": date, "enabled": enabled, "time": time])
