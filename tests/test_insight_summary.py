@@ -93,6 +93,16 @@ class InsightSummaryTests(unittest.TestCase):
             report = get_weekly_report_text('weekly')
         self.assertIn('일정: 1개 중 1개 완료', report)
 
+    def test_weekly_report_week_follows_app_time_not_server_clock(self):
+        # CI 서버는 UTC다. 한국 월요일 01:36은 UTC로 아직 일요일이라, 서버 시계를 쓰면 지난주가 나온다.
+        monday_early = datetime(2026, 12, 7, 1, 36)
+        with temporary_sqlite_database(), patch('aria_core.reports.weekly.now_local', return_value=monday_early):
+            event_id = add_event('weekly-tz', '월요일 일정', '2026-12-07T08:00:00', '2026-12-07T09:00:00')
+            update_event(event_id, is_completed=1)
+            report = get_weekly_report_text('weekly-tz')
+        self.assertIn('(12/07~12/13)', report)
+        self.assertIn('일정: 1개 중 1개 완료', report)
+
 
 if __name__ == '__main__':
     unittest.main()
