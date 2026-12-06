@@ -359,19 +359,19 @@ def server_replan_summary(user_id: str = "default") -> dict[str, object]:
 
 
 @app.get("/server/location/home")
-def server_home_location() -> dict[str, object]:
-    location = get_current_home_location()
+def server_home_location(user_id: str = "default") -> dict[str, object]:
+    location = get_current_home_location(user_id)
     return {
         "ok": bool(location),
         "checked_at": now_iso(),
-        "description": describe_current_home_location(),
+        "description": describe_current_home_location(user_id),
         "location": location.to_dict() if location else None,
     }
 
 
 @app.get("/server/weather")
-def server_weather(hours_ahead: int = 0, address: str | None = None) -> dict[str, object]:
-    report = get_weather_report(hours_ahead=hours_ahead, address=address)
+def server_weather(hours_ahead: int = 0, address: str | None = None, user_id: str = "default") -> dict[str, object]:
+    report = get_weather_report(hours_ahead=hours_ahead, address=address, user_id=user_id)
     return {
         "ok": bool(report),
         "checked_at": now_iso(),

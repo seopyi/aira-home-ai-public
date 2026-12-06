@@ -121,8 +121,8 @@ def build_today_schedule_snapshot(user_id: str = "default") -> dict[str, Any]:
             overdue_tasks.append(task)
 
     conflict_items = _build_event_conflicts(events)
-    weather_now = get_weather_report(hours_ahead=0)
-    weather_later = get_weather_report(hours_ahead=3)
+    weather_now = get_weather_report(hours_ahead=0, user_id=user_id)
+    weather_later = get_weather_report(hours_ahead=3, user_id=user_id)
     next_event_weather = None
     if next_event and next_event.get("location"):
         next_event_weather = get_weather_report(
@@ -140,7 +140,7 @@ def build_today_schedule_snapshot(user_id: str = "default") -> dict[str, Any]:
         "due_today_count": len(due_today),
         "overdue_task_count": len(overdue_tasks),
         "conflict_count": len(conflict_items),
-        "home_location": describe_current_home_location(),
+        "home_location": describe_current_home_location(user_id),
         "weather_now": weather_now,
         "weather_later": weather_later,
         "next_event_weather": next_event_weather,

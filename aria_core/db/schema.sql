@@ -476,3 +476,30 @@ CREATE TABLE IF NOT EXISTS sync_sources (
     created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
     FOREIGN KEY (user_id) REFERENCES users(id)
 );
+
+-- 사용자별 집 위치와 장소 기억 (전에는 home_location.json, place_memory.json 파일을 모두가 공유)
+CREATE TABLE IF NOT EXISTS user_home_locations (
+    user_id TEXT PRIMARY KEY,
+    address TEXT NOT NULL,
+    lat DOUBLE PRECISION NOT NULL DEFAULT 0,
+    lon DOUBLE PRECISION NOT NULL DEFAULT 0,
+    nx INTEGER NOT NULL DEFAULT 0,
+    ny INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_places (
+    user_id TEXT NOT NULL,
+    alias_key TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    address TEXT NOT NULL DEFAULT '',
+    lat DOUBLE PRECISION NOT NULL,
+    lon DOUBLE PRECISION NOT NULL,
+    category TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'auto_resolved',
+    created_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL,
+    use_count INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (user_id, alias_key)
+);

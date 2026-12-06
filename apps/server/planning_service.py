@@ -239,7 +239,7 @@ def _build_departure_plan(snapshot: dict[str, Any], *, user_id: str, score) -> d
     if not start_dt or not location:
         return None
 
-    origin = get_current_home_address()
+    origin = get_current_home_address(user_id)
     route_times = get_route_times(origin=origin, destination=location)
     transport = _choose_transport(route_times)
     commute_minutes = int(route_times.get(transport) or 30)
@@ -471,7 +471,7 @@ def _build_sleep_plan(*, user_id: str, score) -> dict[str, Any] | None:
         return None
 
     location = str(tomorrow_event.get("location") or "").strip()
-    route_times = get_route_times(origin=get_current_home_address(), destination=location)
+    route_times = get_route_times(origin=get_current_home_address(user_id), destination=location)
     transport = _choose_transport(route_times)
     commute_minutes = int(route_times.get(transport) or 20)
     prep_minutes = 20 if (score.total is not None and score.total < 55) else 15

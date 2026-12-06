@@ -223,6 +223,24 @@ def revoke_device(device_id: str, *, now: datetime | None = None) -> bool:
         conn.close()
 
 
+def set_device_role(device_id: str, role: str) -> bool:
+    """이미 등록된 기기의 역할을 바꾼다. 관리자로 올리는 유일한 길이며, 이 Mac에서만 부른다.
+
+    초대 코드로는 관리자를 만들 수 없다. 주인이 자기 기기를 등록한 뒤 이 Mac에서 직접 올린다.
+    폐기된 기기는 바꾸지 않는다 (없거나 폐기됐으면 False).
+    """
+    if role not in {"user", "admin"}:
+        raise ValueError("역할은 user 또는 admin이에요.")
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(Q("UPDATE auth_devices SET role = ? WHERE id = ? AND revoked_at IS NULL"), (role, device_id))
+        conn.commit()
+        return cur.rowcount == 1
+    finally:
+        conn.close()
+
+
 def list_devices(user_id: str | None = None) -> list[dict]:
     """관리 화면용 목록. 토큰 해시는 돌려주지 않는다."""
     sql = ("SELECT id, user_id, device_name, scopes, role, created_at, expires_at, revoked_at, last_used_at"

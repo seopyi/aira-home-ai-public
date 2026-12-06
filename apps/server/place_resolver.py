@@ -1,20 +1,15 @@
 from __future__ import annotations
 
-import json
 import math
 import re
 from dataclasses import asdict, dataclass
-from datetime import datetime
 from difflib import SequenceMatcher
-from pathlib import Path
 from typing import Any
 
 
-from aria_core.runtime_config import data_dir
-from aria_core.location import HomeLocation, search_place_candidates
+from aria_core.db import user_places
+from aria_core.location import HomeLocation, normalize_place_alias, search_place_candidates
 
-
-PLACE_MEMORY_FILE = data_dir() / "place_memory.json"
 AUTO_SELECT_SCORE = 74.0
 AUTO_SELECT_GAP = 12.0
 STRONG_AUTO_SELECT_SCORE = 88.0
@@ -45,11 +40,7 @@ class ResolvedPlace:
         return asdict(self)
 
 
-def _normalize(text: str) -> str:
-    text = (text or "").lower()
-    text = re.sub(r"\s+", "", text)
-    text = re.sub(r"[^\w가-힣]", "", text)
-    return text
+_normalize = normalize_place_alias
 
 
 def _region_tokens(text: str) -> set[str]:
@@ -70,54 +61,19 @@ def _distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> int:
     return int(earth_m * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a)))
 
 
-def _load_memory() -> dict[str, Any]:
-    if not PLACE_MEMORY_FILE.exists():
-        return {}
-    try:
-        return json.loads(PLACE_MEMORY_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-
-
-def _save_memory(data: dict[str, Any]) -> None:
-    PLACE_MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    PLACE_MEMORY_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
 def _memory_records(user_id: str) -> list[dict[str, Any]]:
-    data = _load_memory()
-    user_data = data.get(user_id) if isinstance(data.get(user_id), dict) else {}
-    records = user_data.get("places") if isinstance(user_data.get("places"), list) else []
-    return [record for record in records if isinstance(record, dict)]
+    """이 사용자가 기억시킨 장소만 (사용자별 DB, aria_core/db/user_places.py)."""
+    try:
+        return user_places.list_places(user_id)
+    except Exception:
+        return []
 
 
 def remember_place(user_id: str, alias: str, place: ResolvedPlace) -> None:
-    normalized_alias = _normalize(alias)
-    if not normalized_alias or not place.label:
+    alias_key = _normalize(alias)
+    if not alias_key or not place.label:
         return
-
-    data = _load_memory()
-    user_data = data.setdefault(user_id, {})
-    records = user_data.setdefault("places", [])
-    now = datetime.now().isoformat(timespec="seconds")
-
-    for record in records:
-        if _normalize(str(record.get("alias") or "")) == normalized_alias:
-            record.update({
-                "alias": alias,
-                "name": place.name,
-                "address": place.address,
-                "lat": place.lat,
-                "lon": place.lon,
-                "category": place.category,
-                "source": "auto_resolved",
-                "last_used_at": now,
-                "use_count": int(record.get("use_count") or 0) + 1,
-            })
-            _save_memory(data)
-            return
-
-    records.append({
+    user_places.upsert_place(user_id, alias_key, {
         "alias": alias,
         "name": place.name,
         "address": place.address,
@@ -125,11 +81,7 @@ def remember_place(user_id: str, alias: str, place: ResolvedPlace) -> None:
         "lon": place.lon,
         "category": place.category,
         "source": "auto_resolved",
-        "created_at": now,
-        "last_used_at": now,
-        "use_count": 1,
     })
-    _save_memory(data)
 
 
 def _memory_candidates(query: str, user_id: str) -> list[dict[str, Any]]:

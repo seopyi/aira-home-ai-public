@@ -6,7 +6,9 @@
 기상청 격자(nx, ny)와 함께 저장한다.
 
 저장된 집 정보는 날씨, 출발 시간 추천, 서버 API에서
-공통 기준 위치로 사용한다.
+기준 위치로 사용한다. 집은 사용자마다 따로 저장한다 (`aria_core/db/user_places.py`).
+`user_id`를 주지 않으면 소유자(`ARIA_OWNER_USER_ID`, 기본 `default`)의 집이다.
+환경 변수 `HOME_ADDRESS`·`KMA_NX/NY`는 소유자의 기본값이라 다른 사용자에게는 쓰지 않는다.
 """
 
 from __future__ import annotations
@@ -39,7 +41,26 @@ KMA_NX = env_int("KMA_NX", 60)
 KMA_NY = env_int("KMA_NY", 127)
 
 DATA_DIR = data_dir()
+# 예전 공유 파일. 지금은 init_db가 한 번 DB로 옮길 때만 읽는다.
 HOME_FILE = DATA_DIR / "home_location.json"
+LEGACY_PLACE_MEMORY_FILE = DATA_DIR / "place_memory.json"
+
+
+def normalize_place_alias(text: str) -> str:
+    """장소 별칭 비교용: 소문자, 공백·기호 제거."""
+    text = (text or "").lower()
+    text = re.sub(r"\s+", "", text)
+    return re.sub(r"[^\w가-힣]", "", text)
+
+
+def _user(user_id: Optional[str]) -> str:
+    from aria_core.db.user_places import owner_user_id
+    return str(user_id).strip() if user_id and str(user_id).strip() else owner_user_id()
+
+
+def _is_owner(user_id: str) -> bool:
+    from aria_core.db.user_places import owner_user_id
+    return user_id == owner_user_id()
 
 
 @dataclass
@@ -258,27 +279,27 @@ def search_place_candidates(
     return candidates[:limit]
 
 
-def save_home_location(location: HomeLocation) -> None:
-    HOME_FILE.write_text(
-        json.dumps(location.to_dict(), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+def save_home_location(location: HomeLocation, user_id: Optional[str] = None) -> None:
+    from aria_core.db.user_places import save_home
+    save_home(_user(user_id), address=location.address, lat=location.lat, lon=location.lon,
+              nx=location.nx, ny=location.ny)
 
 
-def load_home_location() -> Optional[HomeLocation]:
-    if not HOME_FILE.exists():
-        return None
+def load_home_location(user_id: Optional[str] = None) -> Optional[HomeLocation]:
+    from aria_core.db.user_places import get_home
     try:
-        data = json.loads(HOME_FILE.read_text(encoding="utf-8"))
-        return HomeLocation(
-            address=str(data.get("address", "")).strip(),
-            lat=float(data.get("lat", 0.0)),
-            lon=float(data.get("lon", 0.0)),
-            nx=int(data.get("nx", 0)),
-            ny=int(data.get("ny", 0)),
-        )
+        row = get_home(_user(user_id))
     except Exception:
         return None
+    if not row:
+        return None
+    return HomeLocation(
+        address=str(row.get("address") or "").strip(),
+        lat=float(row.get("lat") or 0.0),
+        lon=float(row.get("lon") or 0.0),
+        nx=int(row.get("nx") or 0),
+        ny=int(row.get("ny") or 0),
+    )
 
 
 def resolve_address_to_location(address: str) -> Optional[HomeLocation]:
@@ -326,16 +347,22 @@ def resolve_reference_location(
     address: Optional[str] = None,
     *,
     use_saved_home: bool = True,
+    user_id: Optional[str] = None,
 ) -> Optional[HomeLocation]:
     if address and address.strip():
         resolved = resolve_address_to_location(address)
         if resolved:
             return resolved
 
+    user = _user(user_id)
     if use_saved_home:
-        saved = load_home_location()
+        saved = load_home_location(user)
         if saved and saved.address:
             return saved
+
+    if not _is_owner(user):
+        # 환경 변수의 집 주소는 소유자 것이다. 다른 사용자에게 알려 주지 않는다.
+        return None
 
     fallback_address = (HOME_ADDRESS or "").strip()
     if not fallback_address:
@@ -352,7 +379,7 @@ def resolve_reference_location(
     )
 
 
-def set_home_from_address(address: str) -> str:
+def set_home_from_address(address: str, user_id: Optional[str] = None) -> str:
     """주소를 집 기준 위치로 저장하고 결과 메시지를 반환한다."""
     cleaned_address = _clean_address_text(address)
     if not cleaned_address:
@@ -362,7 +389,7 @@ def set_home_from_address(address: str) -> str:
     if not location:
         return "말씀해 주신 주소를 지도에서 못 찾겠어요. 조금 더 구체적으로 말해 줄래요?"
 
-    save_home_location(location)
+    save_home_location(location, user_id)
     return (
         f"집 위치를 '{location.address}'로 저장해 뒀어요. "
         f"위도는 {location.lat:.5f}, 경도는 {location.lon:.5f}이고, "
@@ -370,26 +397,26 @@ def set_home_from_address(address: str) -> str:
     )
 
 
-def get_current_home_location() -> Optional[HomeLocation]:
-    return resolve_reference_location(None, use_saved_home=True)
+def get_current_home_location(user_id: Optional[str] = None) -> Optional[HomeLocation]:
+    return resolve_reference_location(None, use_saved_home=True, user_id=user_id)
 
 
-def get_current_home_address() -> str:
-    location = get_current_home_location()
+def get_current_home_address(user_id: Optional[str] = None) -> str:
+    location = get_current_home_location(user_id)
     if location and location.address:
         return location.address
-    return (HOME_ADDRESS or "").strip()
+    return (HOME_ADDRESS or "").strip() if _is_owner(_user(user_id)) else ""
 
 
-def get_current_grid() -> Optional[Tuple[int, int]]:
-    location = get_current_home_location()
+def get_current_grid(user_id: Optional[str] = None) -> Optional[Tuple[int, int]]:
+    location = get_current_home_location(user_id)
     if not location or not location.nx or not location.ny:
         return None
     return location.nx, location.ny
 
 
-def get_current_home_latlon() -> Optional[Tuple[float, float]]:
-    location = get_current_home_location()
+def get_current_home_latlon(user_id: Optional[str] = None) -> Optional[Tuple[float, float]]:
+    location = get_current_home_location(user_id)
     if not location:
         return None
     if not location.lat and not location.lon:
@@ -397,8 +424,8 @@ def get_current_home_latlon() -> Optional[Tuple[float, float]]:
     return location.lat, location.lon
 
 
-def describe_current_home_location() -> Optional[str]:
-    location = get_current_home_location()
+def describe_current_home_location(user_id: Optional[str] = None) -> Optional[str]:
+    location = get_current_home_location(user_id)
     if not location or not location.address:
         return None
     if location.lat or location.lon:

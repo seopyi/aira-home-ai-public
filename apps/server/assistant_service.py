@@ -23,6 +23,7 @@ from .planning_service import (
     ensure_proactive_alarms,
 )
 from .place_resolver import ResolvedPlace, remember_place, resolve_place
+from .tool_permissions import admin_tool, admin_tool_refusal, tool_scope_refusal
 from .runtime import runtime_snapshot
 from .sqlite_backup import backup_runtime_config, create_backup, list_backups
 from .schedule_planner import (
@@ -441,6 +442,7 @@ def _handle_now_time(_: str, user_id: str) -> tuple[str, bool]:
     return f"지금은 {_format_korean_time(now)}{'이에요' if now.minute else '예요'}.", False
 
 
+@admin_tool("server_runtime_status")
 def _handle_server_runtime_status(_: str, user_id: str) -> tuple[str, bool]:
     snapshot = runtime_snapshot()
     backup = backup_runtime_config()
@@ -464,6 +466,7 @@ def _handle_server_runtime_status(_: str, user_id: str) -> tuple[str, bool]:
     return " ".join([alarm_message, proactive_message, watchdog_message, bridge_message, backup_message]), False
 
 
+@admin_tool("server_diagnostics")
 def _handle_server_diagnostics(_: str, user_id: str) -> tuple[str, bool]:
     diagnostics = build_server_diagnostics()
     return build_server_diagnostics_summary(diagnostics), False
@@ -587,7 +590,7 @@ _STATIC_PERSONA = (
 
 def _build_dynamic_context(user_id: str, query_text: str | None = None) -> str:
     """시각·집·일정·기억 등 요청마다 달라지는 컨텍스트 (두 번째 시스템 메시지)."""
-    home_description = describe_current_home_location() or "집 위치는 아직 저장되지 않았어요."
+    home_description = describe_current_home_location(user_id) or "집 위치는 아직 저장되지 않았어요."
     now = now_local()
     hour = now.hour
     time_context = (
@@ -1018,8 +1021,27 @@ def _parse_tool_datetime(value: str | None) -> datetime | None:
         return None
 
 
+# 대화 도구 → 필요한 권한. 대화를 보낸 기기의 권한으로 실행한다 (tool_permissions 참고).
+_TOOL_SCOPES = {
+    "add_event": "events:write",
+    "add_task": "tasks:write",
+    "set_alarm": "alarms:write",
+    "add_routine": "routines:write",
+    "get_today_briefing": "plan:read",
+    "shopping_list": "shopping:write",
+}
+_ADMIN_TOOLS = frozenset({"play_music", "music_control", "set_volume", "smart_plug"})
+
+
 def _execute_tool(name: str, args: dict[str, Any], user_id: str) -> tuple[str, bool]:
     """도구 실행. (결과 문장, mutated) 반환. 예외는 문장으로 흡수."""
+    scope = _TOOL_SCOPES.get(name)
+    if name == "shopping_list" and str(args.get("action") or "list") == "list":
+        scope = "shopping:read"
+    refusal = admin_tool_refusal(name) if name in _ADMIN_TOOLS else (
+        tool_scope_refusal(name, scope) if scope else None)
+    if refusal:
+        return refusal, False
     try:
         if name == "add_event":
             start_dt = _parse_tool_datetime(args.get("start_datetime"))
@@ -1218,6 +1240,7 @@ def _quoted_command_explanation(text: str) -> str | None:
     return None
 
 
+@admin_tool("backup_status")
 def _handle_backup_status(_: str, user_id: str) -> tuple[str, bool]:
     config = backup_runtime_config()
     backups = list_backups(limit=3)
@@ -1238,6 +1261,7 @@ def _handle_backup_status(_: str, user_id: str) -> tuple[str, bool]:
     ), False
 
 
+@admin_tool("backup_now")
 def _handle_backup_now(_: str, user_id: str) -> tuple[str, bool]:
     result = create_backup(tag="manual")
     if not result.get("ok"):
@@ -1270,8 +1294,10 @@ def _handle_today_briefing(text: str, user_id: str) -> tuple[str, bool]:
 
 
 def _tapo_trigger_async(mode: str) -> None:
-    """외출/취침 시 Tapo 기기 백그라운드 제어."""
+    """외출/취침 시 Tapo 기기 백그라운드 제어. 관리자가 아니면 브리핑만 하고 기기는 건드리지 않는다."""
     import threading
+    if admin_tool_refusal(f"smart_plug_{mode}_mode"):
+        return
     def _run():
         try:
             from aria_core.integrations.tapo import get_controller
@@ -1308,8 +1334,8 @@ def _handle_replan(_: str, user_id: str) -> tuple[str, bool]:
 def _handle_weather_query(text: str, user_id: str) -> tuple[str, bool]:
     address = _extract_weather_query_location(text)
     hours_ahead = _extract_weather_horizon_hours(text)
-    report = get_weather_report(hours_ahead=hours_ahead, address=address)
-    address_label = address or get_current_home_address()
+    report = get_weather_report(hours_ahead=hours_ahead, address=address, user_id=user_id)
+    address_label = address or get_current_home_address(user_id)
     if not report:
         return f"{address_label} 기준으로 날씨 정보를 가져오지 못했어요. 잠시 후에 다시 한 번 물어봐 줄래요?", False
     resolved_address = str(report.get("address") or address_label)
@@ -1365,10 +1391,10 @@ def _extract_route_origin(text: str) -> str:
     return origin.strip(" ?.!,'\"")
 
 
-def _resolve_route_origin_location(text: str) -> Any | None:
+def _resolve_route_origin_location(text: str, user_id: str | None = None) -> Any | None:
     origin_text = _extract_route_origin(text)
     if not origin_text or re.search(r"^(우리\s*집|집|현재\s*위치|여기)$", origin_text):
-        return get_current_home_location()
+        return get_current_home_location(user_id)
     return resolve_place_to_location(origin_text)
 
 
@@ -1467,7 +1493,7 @@ def _build_route_client_action(
     destination = _extract_route_destination(text)
     if not destination:
         return None
-    origin_location = _resolve_route_origin_location(text)
+    origin_location = _resolve_route_origin_location(text, user_id)
     if not origin_location or not origin_location.lat or not origin_location.lon:
         return None
     if place_result is None:
@@ -1559,9 +1585,9 @@ def _handle_route_time_query(text: str, user_id: str, session_id: str | None = N
     if not destination:
         return "목적지를 잘 못 알아들었어요. '우리 집에서 강남역까지 몇 분 걸려?'처럼 말해 주세요.", False, None
 
-    origin_location = _resolve_route_origin_location(text)
+    origin_location = _resolve_route_origin_location(text, user_id)
     origin_text = _extract_route_origin(text)
-    origin = str(getattr(origin_location, "address", "") or get_current_home_address())
+    origin = str(getattr(origin_location, "address", "") or get_current_home_address(user_id))
     if not origin_location or not origin_location.lat or not origin_location.lon:
         if not origin_text or re.search(r"^(우리\s*집|집|현재\s*위치|여기)$", origin_text):
             return "집 주소가 아직 없어요. 먼저 '우리 집은 부천시 상동이야'처럼 한 번만 알려 주세요.", False, None
@@ -1613,17 +1639,17 @@ def _handle_set_home_location(text: str, user_id: str) -> tuple[str, bool]:
     if not addr:
         return "집 위치를 잘 못 알아들었어요. '우리 집은 부천시 상동이야'처럼 말해 주면 저장할게요.", False
 
-    msg = set_home_from_address(addr)
+    msg = set_home_from_address(addr, user_id)
     if "날씨" in text or "기온" in text:
         weather_hours = _extract_weather_horizon_hours(text)
-        report = get_weather_report(hours_ahead=weather_hours)
+        report = get_weather_report(hours_ahead=weather_hours, user_id=user_id)
         if report and report.get("summary"):
             msg += f" 그리고 {report['address']} 기준으로 {report['summary']}"
     return msg, True
 
 
 def _handle_home_location_query(_: str, user_id: str) -> tuple[str, bool]:
-    description = describe_current_home_location()
+    description = describe_current_home_location(user_id)
     if description:
         return description, False
     return "아직 집 주소를 서버에 저장하지 않았어요. '우리 집은 경기 부천시 상동이야'처럼 한 번만 알려주면 기억해 둘게요.", False
@@ -1656,7 +1682,7 @@ def _handle_transport_selection(text: str, user_id: str) -> tuple[str, bool]:
         return "오늘 남은 일정이 없어서 출발 시간 추천은 어렵네요.", False
 
     location = next_event.get("location") or ""
-    route_times = get_route_times(origin=get_current_home_address(), destination=location, user_text=text)
+    route_times = get_route_times(origin=get_current_home_address(user_id), destination=location, user_text=text)
     commute_min = int(route_times.get(transport) or 30)
     dep_iso, dep_korean = calculate_departure_time(next_event["start_at"], commute_minutes=commute_min, prep_minutes=10)
     if not dep_korean:
@@ -2416,6 +2442,7 @@ def _dispatch_nlp_intent(
     return "", False
 
 
+@admin_tool("music_play")
 def _handle_music_play(text: str, user_id: str) -> tuple[str, bool]:
     query = re.sub(
         r"(틀어줘|틀어|재생해줘|재생해|켜줘|켜|플레이해줘|노래\s*틀어|음악\s*틀어)",
@@ -2432,6 +2459,7 @@ def _handle_music_play(text: str, user_id: str) -> tuple[str, bool]:
         return f"음악 재생 중 오류가 생겼어요: {e}", False
 
 
+@admin_tool("music_pause")
 def _handle_music_pause(_: str, user_id: str) -> tuple[str, bool]:
     try:
         from aria_core.integrations.music import pause
@@ -2441,6 +2469,7 @@ def _handle_music_pause(_: str, user_id: str) -> tuple[str, bool]:
         return "일시정지 중 오류가 생겼어요.", False
 
 
+@admin_tool("music_resume")
 def _handle_music_resume(_: str, user_id: str) -> tuple[str, bool]:
     try:
         from aria_core.integrations.music import resume
@@ -2450,6 +2479,7 @@ def _handle_music_resume(_: str, user_id: str) -> tuple[str, bool]:
         return "재생 재개 중 오류가 생겼어요.", False
 
 
+@admin_tool("music_stop")
 def _handle_music_stop(_: str, user_id: str) -> tuple[str, bool]:
     try:
         from aria_core.integrations.music import stop
@@ -2459,6 +2489,7 @@ def _handle_music_stop(_: str, user_id: str) -> tuple[str, bool]:
         return "음악 종료 중 오류가 생겼어요.", False
 
 
+@admin_tool("volume")
 def _handle_volume(text: str, user_id: str) -> tuple[str, bool]:
     try:
         from aria_core.integrations.music import volume_up, volume_down, volume as set_volume
@@ -2712,6 +2743,7 @@ def _handle_shopping_price(text: str, user_id: str) -> tuple[str, bool]:
     return f"장바구니 최저가 기준 약 {total:,}원이에요:\n" + "\n".join(lines), False
 
 
+@admin_tool("smart_plug_on")
 def _handle_tapo_on(text: str, user_id: str) -> tuple[str, bool]:
     try:
         from aria_core.integrations.tapo import get_controller
@@ -2730,6 +2762,7 @@ def _handle_tapo_on(text: str, user_id: str) -> tuple[str, bool]:
         return f"스마트 플러그 제어 중 오류: {e}", False
 
 
+@admin_tool("smart_plug_off")
 def _handle_tapo_off(text: str, user_id: str) -> tuple[str, bool]:
     try:
         from aria_core.integrations.tapo import get_controller
@@ -2748,6 +2781,7 @@ def _handle_tapo_off(text: str, user_id: str) -> tuple[str, bool]:
         return f"스마트 플러그 제어 중 오류: {e}", False
 
 
+@admin_tool("smart_plug_status")
 def _handle_tapo_status(text: str, user_id: str) -> tuple[str, bool]:
     try:
         from aria_core.integrations.tapo import get_controller
