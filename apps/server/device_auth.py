@@ -5,10 +5,17 @@
 - `log` (기본): 토큰을 읽어 `request.state.auth`에 두고, 문제가 있으면 기록만 하고 통과시킨다.
   기록하는 것: 토큰 없음, 잘못된·폐기된·만료된 토큰, 범위 밖, 쿼리·본문 `user_id`와 토큰 사용자 불일치,
   범위 표에 없는 경로.
-- `enforce`: 아직 구현 전이다. 지금은 log처럼 동작하고 그 사실을 오류 로그로 남긴다.
+  log 모드는 동작을 바꾸지 않는다. 요청의 `user_id`도 그대로 둔다 (불일치는 기록만).
+- `enforce`: 같은 검사를 하고 막는다.
+  - 토큰 없음·모르는·폐기된·만료된 토큰 → 401, 범위 밖·범위 표에 없는 경로 → 403.
+  - 유효한 토큰이면 쿼리·JSON 본문의 `user_id`를 토큰 사용자로 덮어쓴다. 그래서 남의 자원은
+    "내 것 중에 없음"이 되어 각 API가 404를 돌려준다.
+  - 401·403 응답에는 `error`(기계용 코드)와 `X-ARIA-Auth-Error` 헤더를 붙여
+    Cloudflare 외부 연결 키 문제와 구분할 수 있게 한다.
 
-이 Mac에서 직접 온 요청(`is_direct_local_request`)은 지금처럼 믿고 기록하지 않는다.
+이 Mac에서 직접 온 요청(`is_direct_local_request`)은 어느 모드에서나 믿고 통과시킨다.
 돈 관리 전용 토큰(`ARIA_FINANCE_API_TOKEN`)은 `finance_service`가 따로 검사하므로 기기 토큰으로 보지 않는다.
+enforce에서는 돈 관리 경로(`finance:*`)에서만 통한다.
 """
 from __future__ import annotations
 
@@ -19,21 +26,23 @@ import os
 from dataclasses import dataclass, field
 from datetime import timedelta
 
+from urllib.parse import parse_qsl, urlencode
+
 from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from aria_core.db import device_auth as store
 
-from .auth_scopes import PRESETS, PUBLIC, SELF, UNMAPPED, required_scope, validate_scopes
+from .auth_scopes import ADMIN, PRESETS, PUBLIC, SELF, UNMAPPED, required_scope, validate_scopes
 from .security import is_direct_local_request
 
 logger = logging.getLogger("aria.auth")
 
 AUTH_MODES = ("off", "log", "enforce")
 DEFAULT_AUTH_MODE = "log"
-MAX_INSPECTED_BODY = 256 * 1024
+MAX_INSPECTED_BODY = 1024 * 1024
 _MISSING = object()
-_warned_enforce = False
 
 
 def auth_mode() -> str:
@@ -115,18 +124,79 @@ def build_context(request: Request, mode: str, body_user=_MISSING) -> AuthContex
 
 
 def _log(context: AuthContext, method: str, path: str) -> None:
-    label = "enforce(미구현→log)" if context.mode == "enforce" else context.mode
     who = f"device={context.device.device_id}" if context.device else f"principal={context.principal}"
     for problem in context.problems:
-        logger.warning("auth[%s] %s %s %s %s %s", label, problem.kind, method, path, who, problem.detail)
+        logger.warning("auth[%s] %s %s %s %s %s", context.mode, problem.kind, method, path, who, problem.detail)
 
+
+# ── 강제 모드 판정 ──
+
+@dataclass(frozen=True)
+class Denial:
+    status: int
+    error: str  # 기계가 읽는 코드. 클라이언트는 이걸로 Cloudflare 문제와 구분한다.
+    message: str
+
+
+_NOT_CLOUDFLARE = " 외부 연결 키(Cloudflare) 문제가 아니라 ARIA 기기 토큰 문제예요."
+_TOKEN_DENIALS = {
+    "missing": Denial(401, "device_token_missing",
+                      "이 기기는 ARIA에 등록되지 않았어요. 설정에서 초대 코드로 기기를 등록해 주세요." + _NOT_CLOUDFLARE),
+    "unknown": Denial(401, "device_token_invalid",
+                      "알 수 없는 기기 토큰이에요. 초대 코드로 기기를 다시 등록해 주세요." + _NOT_CLOUDFLARE),
+    "revoked": Denial(401, "device_token_revoked",
+                      "이 기기의 토큰은 폐기됐어요. 새 초대 코드로 다시 등록해 주세요." + _NOT_CLOUDFLARE),
+    "expired": Denial(401, "device_token_expired",
+                      "이 기기의 토큰이 만료됐어요. 새 초대 코드로 다시 등록해 주세요." + _NOT_CLOUDFLARE),
+}
+
+
+def _scope_denial(scope: str) -> Denial:
+    if scope == UNMAPPED:
+        return Denial(403, "route_not_mapped", "권한 표에 없는 경로라 기기 토큰으로는 열 수 없어요.")
+    if scope == ADMIN:
+        return Denial(403, "admin_required", "관리 기능은 이 Mac이나 관리자 기기에서만 쓸 수 있어요.")
+    return Denial(403, "scope_denied", f"이 기기에는 '{scope}' 권한이 없어요.")
+
+
+def enforcement(context: AuthContext) -> Denial | None:
+    """enforce 모드에서 이 요청을 막아야 하면 이유를, 통과면 None을 돌려준다."""
+    required = context.required_scope
+    if context.mode != "enforce" or context.principal == "local" or required == PUBLIC:
+        return None
+    if context.principal == "finance-token":
+        # 돈 관리 토큰은 돈 관리 경로 전용이다. 다른 경로에서는 토큰이 없는 것과 같다.
+        return None if required.startswith("finance:") else _TOKEN_DENIALS["missing"]
+    for problem in context.problems:
+        if problem.kind == "invalid_token":
+            return _TOKEN_DENIALS.get(problem.detail, _TOKEN_DENIALS["unknown"])
+    if context.device is None:
+        return _TOKEN_DENIALS["missing"]
+    if required == SELF:
+        return None
+    if required == UNMAPPED:
+        return None if context.device.role == "admin" else _scope_denial(UNMAPPED)
+    if not context.device.allows(required):
+        return _scope_denial(required)
+    return None
+
+
+def denial_response(denial: Denial) -> JSONResponse:
+    headers = {"X-ARIA-Auth-Error": denial.error}
+    if denial.status == 401:
+        headers["WWW-Authenticate"] = f'Bearer realm="aria-device", error="{denial.error}"'
+    return JSONResponse(status_code=denial.status, headers=headers,
+                        content={"detail": denial.message, "error": denial.error, "auth": "device_token"})
+
+
+# ── 요청 본문·쿼리 ──
 
 def _is_json(headers) -> bool:
     return "json" in headers.get("content-type", "").lower()
 
 
 async def _buffer_body(receive):
-    """본문을 다 읽고, 아래 앱이 같은 본문을 다시 받을 수 있게 돌려준다."""
+    """본문을 다 읽는다. 아래 앱에 넘길 receive는 `_replay`로 만든다."""
     messages = []
     while True:
         message = await receive()
@@ -134,26 +204,43 @@ async def _buffer_body(receive):
         if message["type"] != "http.request" or not message.get("more_body", False):
             break
     body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.request")
+    return body, messages
+
+
+def _replay(body: bytes, messages: list, receive):
+    """아래 앱이 (바뀌었을 수도 있는) 본문을 한 번에 받게 하고, 그 뒤로는 원래 receive를 쓴다."""
+    tail = [m for m in messages if m["type"] != "http.request"]
+    pending = [{"type": "http.request", "body": body, "more_body": False}, *tail]
 
     async def replay():
-        if messages:
-            return messages.pop(0)
+        if pending:
+            return pending.pop(0)
         # 본문을 다 넘긴 뒤에는 원래 receive로 연결 끊김 등을 기다린다 (스트리밍 응답).
         return await receive()
 
-    return body, replay
+    return replay
 
 
-def _body_user_id(body: bytes):
-    if not body or len(body) > MAX_INSPECTED_BODY:
+def _json_payload(body: bytes):
+    """JSON 본문을 읽는다. 비었거나 JSON이 아니면 _MISSING, 너무 크면 None."""
+    if not body:
         return _MISSING
+    if len(body) > MAX_INSPECTED_BODY:
+        return None
     try:
-        payload = json.loads(body)
+        return json.loads(body)
     except (ValueError, UnicodeDecodeError):
         return _MISSING
-    if isinstance(payload, dict) and "user_id" in payload:
-        return payload["user_id"]
-    return _MISSING
+
+
+def _pinned_query(query_string: bytes, user_id: str) -> bytes:
+    pairs = [(k, v) for k, v in parse_qsl(query_string.decode("latin-1"), keep_blank_values=True) if k != "user_id"]
+    pairs.append(("user_id", user_id))
+    return urlencode(pairs).encode("latin-1")
+
+
+def _with_header(headers: list, name: bytes, value: bytes) -> list:
+    return [(k, v) for k, v in headers if k.lower() != name] + [(name, value)]
 
 
 class DeviceAuthMiddleware:
@@ -168,18 +255,36 @@ class DeviceAuthMiddleware:
         mode = auth_mode()
         if mode == "off":
             return await self.app(scope, receive, send)
-        global _warned_enforce
-        if mode == "enforce" and not _warned_enforce:
-            _warned_enforce = True
-            logger.error("ARIA_AUTH_MODE=enforce 는 아직 구현 전이라 요청을 막지 않고 log 모드처럼 기록만 합니다.")
         request = Request(scope)
-        body_user = _MISSING
+        body = None
+        payload = _MISSING
         if request.method in {"POST", "PUT", "PATCH", "DELETE"} and _is_json(request.headers):
-            body, receive = await _buffer_body(receive)
-            body_user = _body_user_id(body)
+            body, messages = await _buffer_body(receive)
+            payload = _json_payload(body)
+        body_user = payload["user_id"] if isinstance(payload, dict) and "user_id" in payload else _MISSING
         context = await run_in_threadpool(build_context, request, mode, body_user)
         scope.setdefault("state", {})["auth"] = context
         _log(context, request.method, request.url.path)
+
+        denial = enforcement(context)
+        if denial is None and mode == "enforce" and context.device is not None and payload is None:
+            denial = Denial(413, "body_too_large", "본문이 너무 커서 사용자 확인을 할 수 없어요.")
+        if denial is not None:
+            logger.warning("auth[enforce] denied %s %s %s %s", denial.error, request.method, request.url.path,
+                           f"device={context.device.device_id}" if context.device else f"principal={context.principal}")
+            return await denial_response(denial)(scope, receive, send)
+
+        if mode == "enforce" and context.device is not None and context.required_scope != ADMIN:
+            # 사용자는 토큰이 정한다. 클라이언트가 보낸 user_id는 버리고 토큰 사용자로 덮어쓴다.
+            user_id = context.device.user_id
+            scope = dict(scope)
+            scope["query_string"] = _pinned_query(scope.get("query_string", b""), user_id)
+            if isinstance(payload, dict):
+                payload = {**payload, "user_id": user_id}
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                scope["headers"] = _with_header(list(scope["headers"]), b"content-length", str(len(body)).encode())
+        if body is not None:
+            receive = _replay(body, messages, receive)
         await self.app(scope, receive, send)
 
 

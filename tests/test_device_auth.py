@@ -216,12 +216,104 @@ class LogModeTests(DeviceAuthTestCase):
         with patch.dict(os.environ, {"ARIA_AUTH_MODE": "off"}), self.assertNoLogs("aria.auth", "WARNING"):
             self.assertEqual(self.client.get("/api/events").status_code, 200)
 
-    def test_enforce_is_not_implemented_yet_and_says_so(self):
-        with patch.dict(os.environ, {"ARIA_AUTH_MODE": "enforce"}), \
-                patch("apps.server.device_auth._warned_enforce", False), \
-                self.assertLogs("aria.auth", "WARNING") as logs:
-            self.assertEqual(self.client.get("/api/events").status_code, 200)
-        self.assertTrue(any("ERROR" in line and "구현 전" in line for line in logs.output))
+    def test_log_mode_does_not_rewrite_user_id(self):
+        """log는 동작을 바꾸지 않는다. 불일치는 기록만 하고 enforce 전에 설정 실수를 찾는 데 쓴다."""
+        device = self.register()
+        with self.assertLogs("aria.auth", "WARNING"):
+            self.client.post("/api/tasks", headers={"Authorization": f"Bearer {device['token']}"},
+                             json={"user_id": "bob", "title": "로그 모드"})
+        self.assertIn("로그 모드", [t["title"] for t in local_client().get("/api/tasks", params={"user_id": "bob"}).json()])
+
+
+class EnforceModeTests(DeviceAuthTestCase):
+    def setUp(self):
+        super().setUp()
+        mode = patch.dict(os.environ, {"ARIA_AUTH_MODE": "enforce"})
+        mode.start()
+        self.addCleanup(mode.stop)
+
+    def bearer(self, device: dict) -> dict:
+        return {"Authorization": f"Bearer {device['token']}"}
+
+    def assertDenied(self, response, status: int, error: str):
+        self.assertEqual(response.status_code, status, response.text)
+        self.assertEqual(response.json()["error"], error)
+        self.assertEqual(response.headers["X-ARIA-Auth-Error"], error)
+        self.assertIn("Cache-Control", response.headers)  # 바깥 보안 미들웨어를 그대로 거친다
+
+    def test_missing_unknown_revoked_and_expired_tokens_get_distinct_401s(self):
+        self.assertDenied(self.client.get("/api/tasks"), 401, "device_token_missing")
+        unknown = self.client.get("/api/tasks", headers={"Authorization": "Bearer aria_dev_nope"})
+        self.assertDenied(unknown, 401, "device_token_invalid")
+        revoked = self.register()
+        store.revoke_device(revoked["device_id"])
+        self.assertDenied(self.client.get("/api/tasks", headers=self.bearer(revoked)), 401, "device_token_revoked")
+        expired = self.register()
+        with patch.object(store, "utcnow", return_value=datetime.now(timezone.utc) + timedelta(days=400)):
+            response = self.client.get("/api/tasks", headers=self.bearer(expired))
+        self.assertDenied(response, 401, "device_token_expired")
+        missing = self.client.get("/api/tasks")
+        self.assertIn("Cloudflare", missing.json()["detail"])
+        self.assertIn('realm="aria-device"', missing.headers["WWW-Authenticate"])
+
+    def test_out_of_scope_is_403_and_admin_routes_say_so(self):
+        device = self.register()
+        self.assertDenied(self.client.get("/api/memory", headers=self.bearer(device)), 403, "scope_denied")
+        self.assertDenied(self.client.post("/server/assistant/respond", headers=self.bearer(device),
+                                           json={"text": "안녕"}), 403, "scope_denied")
+        self.assertDenied(self.client.get("/server/runtime", headers=self.bearer(device)), 403, "scope_denied")
+
+    def test_unmapped_route_is_closed_for_devices(self):
+        device = self.register()
+        self.assertDenied(self.client.get("/api/healthz", headers=self.bearer(device)), 403, "route_not_mapped")
+        self.assertDenied(self.client.get("/api/healthz"), 401, "device_token_missing")
+
+    def test_public_local_and_self_routes(self):
+        self.assertEqual(self.client.get("/health").status_code, 200)
+        self.assertEqual(local_client().get("/api/tasks").status_code, 200)
+        device = self.register()
+        self.assertEqual(self.client.delete("/api/auth/devices/current", headers=self.bearer(device)).status_code, 200)
+        self.assertDenied(self.client.delete("/api/auth/devices/current", headers=self.bearer(device)),
+                          401, "device_token_revoked")
+
+    def test_register_stays_public_and_new_token_works(self):
+        invite = local_client().post("/server/admin/auth/invites", json={"user_id": "alice", "preset": "pc"}).json()
+        registered = self.client.post("/api/auth/register", json={"invite_code": invite["code"], "device_name": "PC"})
+        self.assertEqual(registered.status_code, 201, registered.text)
+        self.assertEqual(self.client.get("/api/tasks", headers=self.bearer(registered.json())).status_code, 200)
+
+    def test_token_user_replaces_query_and_body_user_id(self):
+        alice = self.register("alice")
+        created = self.client.post("/api/tasks", headers=self.bearer(alice), json={"user_id": "bob", "title": "끼워 넣기"})
+        self.assertEqual(created.status_code, 201, created.text)
+        no_user = self.client.post("/api/tasks", headers=self.bearer(alice), json={"title": "user_id 없이"})
+        self.assertEqual(no_user.status_code, 201, no_user.text)
+        local = local_client()
+        bob_titles = [t["title"] for t in local.get("/api/tasks", params={"user_id": "bob"}).json()]
+        alice_titles = [t["title"] for t in local.get("/api/tasks", params={"user_id": "alice"}).json()]
+        default_titles = [t["title"] for t in local.get("/api/tasks").json()]
+        self.assertEqual(bob_titles, [])
+        self.assertEqual(default_titles, [])
+        self.assertCountEqual(alice_titles, ["끼워 넣기", "user_id 없이"])
+        listed = self.client.get("/api/tasks", params={"user_id": "bob"}, headers=self.bearer(alice))
+        self.assertCountEqual([t["title"] for t in listed.json()], ["끼워 넣기", "user_id 없이"])
+
+    def test_other_users_resources_are_404(self):
+        from aria_core.db import calendar
+        victim_task = calendar.add_task(user_id="bob", title="bob 할 일")
+        alice = self.register("alice")
+        done = self.client.patch(f"/api/tasks/{victim_task}/done", params={"user_id": "bob"}, headers=self.bearer(alice))
+        deleted = self.client.delete(f"/api/tasks/{victim_task}", params={"user_id": "bob"}, headers=self.bearer(alice))
+        self.assertEqual(done.status_code, 404, done.text)
+        self.assertEqual(deleted.status_code, 404, deleted.text)
+        remaining = calendar.list_tasks(user_id="bob")
+        self.assertEqual([(t["title"], bool(t.get("completed"))) for t in remaining], [("bob 할 일", False)])
+
+    def test_finance_token_only_opens_finance_routes(self):
+        headers = {"Authorization": "Bearer finance-secret"}
+        with patch.dict(os.environ, {"ARIA_FINANCE_API_TOKEN": "finance-secret"}):
+            self.assertNotEqual(self.client.get("/api/finance/summary", headers=headers).status_code, 401)
+            self.assertDenied(self.client.get("/api/tasks", headers=headers), 401, "device_token_missing")
 
 
 class MiddlewareStateTests(DeviceAuthTestCase):
