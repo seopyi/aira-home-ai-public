@@ -27,6 +27,7 @@ from .daily_plan_api import router as daily_plan_router
 from .shopping_api import router as shopping_router
 from .reflections_api import router as reflections_router
 from .desk_sync_api import router as desk_sync_router
+from .device_auth import DeviceAuthMiddleware, router as device_auth_router
 
 from .api_router import api_router  # noqa: E402
 from .finance_service import is_finance_request, require_finance_access, router as finance_router
@@ -56,6 +57,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# 먼저 등록한 미들웨어가 안쪽에 놓인다. 주소·관리 경로 검사(아래)를 통과한 요청만 토큰을 본다.
+app.add_middleware(DeviceAuthMiddleware)
+
+
 @app.middleware("http")
 async def private_uncached_responses(request, call_next):
     if not is_allowed_host(request):
@@ -79,6 +84,7 @@ app.include_router(shopping_router)
 app.include_router(reflections_router)
 app.include_router(desk_sync_router)
 app.include_router(finance_router)
+app.include_router(device_auth_router)
 app.mount("/web-assets", StaticFiles(directory=WEB_DIR), name="web-assets")
 
 
