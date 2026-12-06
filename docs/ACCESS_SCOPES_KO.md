@@ -118,3 +118,4 @@ ARIA는 "맥미니 한 대, 사용자는 나 혼자"로 시작했다. 서버는 
 | 2026-12-04 | 바탕화면 쓰기가 범위 제한 없이 먼저 들어감 ("바꾸기 전" 상태. "쓰기 전에 범위를 정한다"던 계획과 다르게 진행됨) | "지금 상태", still-focus-desktop `Aria.cs` |
 | 2026-12-05 | 바꾸기 전 시험: 지금 갈래(`8bb3eec`)에서 바깥 요청이 `user_id`만 바꿔 남의 일정·할 일·기억을 읽기·쓰기·삭제(기억 전부 지우기 포함) → 8개 중 8개 뚫림. 인증 갈래(`2878a37`) 계약 테스트 10개 통과 | [`docs/evaluation/2026-12-05-access-scopes-before.json`](evaluation/2026-12-05-access-scopes-before.json), 시험 스크립트는 같은 이름 폴더 |
 | 2026-12-05 | C안 1단계(서버, 기록 모드): 기기 토큰·일회용 초대 코드 저장소, 등록·폐기 API, 범위 표, `ARIA_AUTH_MODE=log` 미들웨어. 아직 막지 않음 | [결정](decision_log/2026-12-05-device-token-storage-and-invites.md), `tests/test_device_auth.py` |
+| 2026-12-07 | C안 4단계(서버, 강제 모드): `ARIA_AUTH_MODE=enforce`에서 401/403, 토큰 사용자로 `user_id` 고정, 오류 코드로 Cloudflare 문제와 구분. 바꿔치기 재시험 24개 중 0개 뚫림. 기본값은 아직 `log` | [결정](decision_log/2026-12-07-auth-enforce-mode.md), [`after.json`](evaluation/2026-12-07-access-scopes-after.json), [전환 절차](operations/AUTH_CUTOVER_KO.md) |
