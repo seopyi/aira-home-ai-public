@@ -71,7 +71,7 @@ private final class ShoppingListModel: ObservableObject {
 
 struct MemoView: View {
     private enum Filter: String { case all, plan, shopping }
-    private enum Destination { case today, tomorrow, shopping }
+    private enum Destination { case today, tomorrow, shopping, inbox }
 
     @ObservedObject var ariaVm: AriaViewModel
     let isActive: Bool
@@ -184,7 +184,9 @@ struct MemoView: View {
                         .font(.system(size: 15)).tracking(-0.1).lineSpacing(2)
                         .foregroundStyle(AriaTheme.textPrimary).fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 18) {
-                        let order: [Destination] = filter == .shopping ? [.shopping, .today, .tomorrow] : [.today, .tomorrow, .shopping]
+                        let base: [Destination] = filter == .shopping ? [.shopping, .today, .tomorrow] : [.today, .tomorrow, .shopping]
+                        // ARIA가 담을 곳을 못 정했을 때만 '받은 메모'(바탕화면 메모와 같이 보는 곳)를 더한다.
+                        let order = choosing ? base + [.inbox] : base
                         ForEach(Array(order.enumerated()), id: \.offset) { index, destination in
                             if index == 0 {
                                 Button(label(destination)) { add(to: destination) }
@@ -336,6 +338,7 @@ struct MemoView: View {
         case .today: return "오늘 할 일"
         case .tomorrow: return "내일 할 일"
         case .shopping: return "장보기"
+        case .inbox: return "받은 메모"
         }
     }
 
@@ -344,6 +347,7 @@ struct MemoView: View {
         case .today: return "today"
         case .tomorrow: return "tomorrow"
         case .shopping: return "shopping"
+        case .inbox: return "inbox"
         }
     }
 
@@ -376,6 +380,7 @@ struct MemoView: View {
             case .today: saved = await plan.add(value, requestID: item.id)
             case .tomorrow: saved = await tomorrowPlan.add(value, requestID: item.id)
             case .shopping: saved = await shopping.add(value, requestID: item.id)
+            case .inbox: saved = await Self.appendToInbox(value, requestID: item.id)
             }
             guard saved else {
                 result = "담지 못했어요. 연결을 확인하고 다시 눌러 주세요."
@@ -385,6 +390,16 @@ struct MemoView: View {
             focused = false
             result = "‘\(value)’ → \(label(destination))에 담았어요."
             AriaHaptics.success()
+        }
+    }
+
+    private static func appendToInbox(_ value: String, requestID: UUID) async -> Bool {
+        do {
+            _ = try await AriaAPI(baseUrl: AppSettings.shared.serverUrl)
+                .appendDeskNote(key: "inbox", text: value, requestId: requestID.uuidString)
+            return true
+        } catch {
+            return false
         }
     }
 
