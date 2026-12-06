@@ -46,6 +46,16 @@ curl -s http://127.0.0.1:8000/server/admin/auth/devices
 
 아이폰·PC가 `revoked_at` 없이 보이면 된다. 기기 ID만 보이고 토큰 값은 서버에 없다.
 
+## 4-1. 주인 아이폰을 관리자로 올리기
+
+대화로 스마트플러그·음악·볼륨·백업·서버 진단을 쓰려면 관리자 기기여야 한다. 초대 코드로는 관리자를 만들 수 없으므로, 등록한 뒤 **이 Mac에서** 역할을 올린다. 4번 목록에서 아이폰의 `id`를 확인한다.
+
+```bash
+curl -s -X PUT http://127.0.0.1:8000/server/admin/auth/devices/<아이폰 기기 ID>/role -H 'Content-Type: application/json' -d '{"role":"admin"}'
+```
+
+되돌릴 때는 `{"role":"user"}`. PC나 친구 기기는 올리지 않는다.
+
 ## 5. 로그가 깨끗한지 확인 (최소 하루)
 
 기록 모드는 문제를 `auth[log] <종류> ...` 한 줄로 남긴다. 등록한 뒤 **하루 이상** 평소처럼 쓰고 본다.
@@ -63,6 +73,8 @@ docker compose logs --since 24h aria-server | grep 'auth\[log\]' | awk '{for(i=1
 | `user_mismatch` | **예** | 기기가 보내는 `user_id`와 토큰 사용자가 다르다. enforce에서는 토큰 사용자로 바뀌므로 초대를 다시 발급한다. |
 | `scope_denied` | 되도록 | 그 기기가 범위 밖 기능을 쓰고 있다. enforce에서는 403이 된다. 필요하면 범위를 넓혀 다시 발급한다. (예: PC의 목표 수정 `PATCH /api/goals/{id}`는 `goals:write`라 PC 범위 밖) |
 | `unmapped_route` | 예 | 범위 표에 없는 경로. 서버 코드(`apps/server/auth_scopes.py`)를 고쳐야 한다. |
+| `tool_admin_denied` | **예** | 관리자가 아닌 기기가 대화로 집 기기·서버 명령을 썼다. 주인 기기면 4-1로 올리고, 아니면 enforce 뒤 거절된다. |
+| `tool_scope_denied` | 되도록 | 대화 속 도구가 그 기기 범위 밖이다 (예: PC 토큰으로 알람 만들기). |
 
 ## 6. enforce로 전환
 
