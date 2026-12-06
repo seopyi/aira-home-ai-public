@@ -484,20 +484,36 @@ def server_recover_life_capture(payload: dict[str, object] = Body(...)) -> dict[
     return recover_capture(str(payload.get("user_id") or "default"), text, recorded_on)
 
 
+def _keep_as_memo(text: str, user_id: str) -> dict:
+    """Keep text nobody could place in the inbox note the phone and desktop both show.
+
+    Before, it became a hidden `[캡처]` task that no screen listed. A task is
+    still the fallback when the inbox is full, so nothing captured is lost.
+    """
+    from aria_core.db import desk_sync
+
+    try:
+        note = desk_sync.append_to_note(user_id, desk_sync.INBOX, text)
+        return {"saved_to": "inbox", "note_version": note["version"]}
+    except ValueError:
+        from aria_core.db.calendar import add_task
+
+        return {"saved_to": "task", "memo_id": add_task(user_id=user_id, title=f"[캡처] {text}")}
+
+
 def _capture_long_memo(text: str, user_id: str, source: str) -> dict:
     """Keep a long paste verbatim; it is a note, never a command to interpret."""
-    from aria_core.db.calendar import add_task
-
-    memo_id = add_task(user_id=user_id, title=f"[캡처] {text}")
+    kept = _keep_as_memo(text, user_id)
+    where = "받은 메모에" if kept["saved_to"] == "inbox" else "받은 메모가 가득 차서 캡처 할 일로"
     return {
         "ok": True,
         "saved": True,
         "source": source,
         "text": text,
         "intent": "capture_memo",
-        "answer": "긴 글이라 해석하지 않고 원문 그대로 캡처 메모로 저장했어요. 할 일 목록에서 확인할 수 있어요.",
+        "answer": f"긴 글이라 해석하지 않고 원문 그대로 {where} 저장했어요.",
         "mutated": True,
-        "memo_id": memo_id,
+        **kept,
     }
 
 
@@ -534,14 +550,12 @@ def _capture_once(text: str, user_id: str, source: str, *, ask_destination: bool
             from .memo_capture import ASK_ANSWER
 
             return {"ok": True, "saved": False, "intent": "capture_choose", "answer": ASK_ANSWER, "text": text}
-        from aria_core.db.calendar import add_task
-
-        memo_id = add_task(user_id=user_id, title=f"[캡처] {text}")
+        kept = _keep_as_memo(text, user_id)
         result.update({
             "intent": "capture_memo",
-            "answer": "원문을 캡처 메모로 저장했어요.",
+            "answer": "원문을 받은 메모에 적어 뒀어요." if kept["saved_to"] == "inbox" else "받은 메모가 가득 차서 원문을 캡처 할 일로 저장했어요.",
             "mutated": True,
-            "memo_id": memo_id,
+            **kept,
         })
     return {
         "ok": True,
@@ -553,6 +567,7 @@ def _capture_once(text: str, user_id: str, source: str, *, ask_destination: bool
         "mutated": result.get("mutated", False),
         "confidence": nlp.confidence,
         "parsed": nlp.to_dict(),
+        **{field: result[field] for field in ("saved_to", "memo_id", "note_version") if field in result},
     }
 
 
