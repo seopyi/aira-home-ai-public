@@ -68,6 +68,29 @@ _CORRECTIONS: dict[str, str] = {
     "어전": "오전", "어후": "오후",
 }
 
+# 뒤에 "하다/되다"가 붙는 명사. STT는 "취쇼해줘"처럼 어미까지 붙여서 내보낸다.
+# 이 명사로 교정되는 경우에만 붙은 어미를 떼고 본다.
+# 단어 안 아무 데서나 바꾸면 "이정도"→"일정도", "네일샵"→"내일샵"처럼 멀쩡한 말이 깨진다.
+_HADA_NOUNS = frozenset({
+    "취소", "추가", "삭제", "완료", "확인", "예약", "등록", "변경", "수정", "조회", "메모",
+})
+# 그 자체로 흔한 말이라 어미가 붙어도 교정하지 않는다.
+# 예: "하긴해"(하긴 해), "사게해줘"(사게 해 줘 → "삭제해줘"가 되면 지우기 명령이 된다)
+_AMBIGUOUS_WRONG = frozenset({"하긴", "사게"})
+_HADA_ENDING = re.compile(r"^(?:하|해|했|할|한|합|함|됐|돼|되|된|될|됨)[가-힣]*$")
+
+
+def _correct_with_ending(clean: str) -> str | None:
+    """'취쇼해줘'처럼 오인식 명사 + 하다/되다 어미면 명사만 고쳐서 돌려준다."""
+    for wrong in sorted(_CORRECTIONS, key=len, reverse=True):
+        right = _CORRECTIONS[wrong]
+        if wrong == right or right not in _HADA_NOUNS or wrong in _AMBIGUOUS_WRONG:
+            continue
+        if clean.startswith(wrong) and _HADA_ENDING.match(clean[len(wrong):]):
+            return right + clean[len(wrong):]
+    return None
+
+
 # ─────────────────────────────────────────────
 # 한글 자모 분해 (자모 레벨 유사도용)
 # ─────────────────────────────────────────────
@@ -152,6 +175,13 @@ def correct(text: str) -> str:
         clean = re.sub(r"[^\w가-힣]", "", word)
         if clean in _CORRECTIONS:
             corrected.append(_CORRECTIONS[clean])
+            changed = True
+            continue
+
+        # 단계 1-1: 사전 단어 + 하다/되다 어미 ("취쇼해줘" → "취소해줘")
+        with_ending = _correct_with_ending(clean)
+        if with_ending is not None:
+            corrected.append(with_ending)
             changed = True
             continue
 
