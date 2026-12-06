@@ -14,6 +14,7 @@
 
 최신이 위. 새 기록을 쓰면 여기 한 줄을 더한다.
 
+- [2026-12-07: 메모를 일정·할 일·대화와 연결](2026-12-07-memo-to-schedule-link.md) — 버튼으로 해석하고 확인한 줄만 등록, 줄↔일정 연결은 따로 저장해 중복 방지·[다시 반영]. 자유 메모는 숨은 할 일 대신 받은 메모로.
 - [2026-12-07: 대화 도구 권한과 사용자별 장소 기억](2026-12-07-tool-permissions-and-per-user-places.md) — 대화 도구는 보낸 기기의 권한으로 실행하고, 집 위치·장소 기억은 사용자별 DB로 옮긴다.
 - [2026-12-07: 기기 토큰 강제 모드](2026-12-07-auth-enforce-mode.md) — log→enforce 단계적 전환. 기본값은 log, enforce에서 사용자를 토큰으로 고정한다.
 - [2026-12-06: 아이폰 기기 토큰 키체인 저장](2026-12-06-ios-device-token-keychain.md) — 서버 origin별로 `AfterFirstUnlockThisDeviceOnly` 키체인에 둔다.
