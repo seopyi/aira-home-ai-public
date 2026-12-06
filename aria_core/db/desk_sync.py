@@ -3,6 +3,11 @@
 Both clients keep a local copy and work offline, so every row carries what a
 client needs to notice that someone else wrote first: notes a version counter,
 subscriptions a client-chosen id that makes saving the same row twice harmless.
+
+A note is the source; events and tasks made from its lines are derived data.
+``desk_note_links`` remembers which line became which item, so the same line is
+never registered twice and the note itself is never rewritten by the server
+(except the ``inbox`` note, which the server appends captured text to).
 """
 from __future__ import annotations
 
@@ -13,7 +18,9 @@ from datetime import date
 from aria_core.db.connection import Q, atomic, fetchall, fetchone, get_conn
 from aria_core.time_utils import now_local
 
-NOTE_KEY = re.compile(r"^(?:memo|date:\d{4}-\d{2}-\d{2})$")
+# memo: the desktop memo panel. inbox: text the phone's memo tab could not place.
+NOTE_KEY = re.compile(r"^(?:memo|inbox|date:\d{4}-\d{2}-\d{2})$")
+INBOX = "inbox"
 NOTE_LIMIT = 10_000
 CURRENCIES = {"KRW", "USD", "EUR", "JPY"}
 CYCLES = {"month", "year"}
@@ -62,6 +69,21 @@ def _ensure_tables() -> None:
             PRIMARY KEY (user_id, id)
         )
     """))
+    # One row per note line that became an event or a task. The line text is the
+    # key: line numbers shift as the note is edited, the words of a line do not.
+    cur.execute(Q("""
+        CREATE TABLE IF NOT EXISTS desk_note_links (
+            user_id    TEXT NOT NULL,
+            note_key   TEXT NOT NULL,
+            line_text  TEXT NOT NULL,
+            line_no    INTEGER NOT NULL,
+            kind       TEXT NOT NULL,
+            item_id    TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, note_key, line_text)
+        )
+    """))
     conn.commit()
     conn.close()
     _TABLES_READY = True
@@ -87,6 +109,46 @@ def list_notes(user_id: str) -> list[dict]:
         return [_note(row) for row in fetchall(cur)]
     finally:
         conn.close()
+
+
+def get_note(user_id: str, key: str) -> dict | None:
+    _ensure_tables()
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(Q("SELECT note_key, body, version, updated_at FROM desk_notes WHERE user_id=? AND note_key=?"), (user_id, key))
+        row = fetchone(cur)
+        return _note(row) if row else None
+    finally:
+        conn.close()
+
+
+def append_to_note(user_id: str, key: str, text: str) -> dict:
+    """Add ``text`` as new lines at the end of a note, bumping its version.
+
+    The server writes here without a base version because it only appends: a
+    device holding the older version gets a conflict on its next save and
+    merges, exactly as if another device had added the lines.
+    """
+    text = text.strip()
+    if not NOTE_KEY.match(key) or not text:
+        raise ValueError("덧붙일 메모를 확인해 주세요.")
+    _ensure_tables()
+    with atomic() as conn:
+        cur = conn.cursor()
+        cur.execute(Q("SELECT note_key, body, version, updated_at FROM desk_notes WHERE user_id=? AND note_key=?"), (user_id, key))
+        row = fetchone(cur)
+        body = f"{row['body'].rstrip()}\n{text}" if row and row["body"].strip() else text
+        if len(body) > NOTE_LIMIT:
+            raise ValueError(f"메모가 {NOTE_LIMIT:,}자를 넘어요. 바탕화면 메모에서 정리해 주세요.")
+        saved = {"note_key": key, "body": body, "version": (row["version"] if row else 0) + 1, "updated_at": _now()}
+        if row:
+            cur.execute(Q("UPDATE desk_notes SET body=?, version=?, updated_at=? WHERE user_id=? AND note_key=?"),
+                        (body, saved["version"], saved["updated_at"], user_id, key))
+        else:
+            cur.execute(Q("INSERT INTO desk_notes (user_id, note_key, body, version, updated_at) VALUES (?,?,?,?,?)"),
+                        (user_id, key, body, saved["version"], saved["updated_at"]))
+        return _note(saved)
 
 
 def save_note(user_id: str, key: str, body: str, base_version: int) -> dict:
@@ -125,6 +187,60 @@ def save_note(user_id: str, key: str, body: str, base_version: int) -> dict:
             cur.execute(Q("INSERT INTO desk_notes (user_id, note_key, body, version, updated_at) VALUES (?,?,?,?,?)"),
                         (user_id, key, body, saved["version"], saved["updated_at"]))
         return _note(saved)
+
+
+# ── Note line → event/task links ─────────────────────────────────────────────
+
+def list_links(user_id: str, key: str) -> list[dict]:
+    _ensure_tables()
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(Q("SELECT line_text, line_no, kind, item_id, created_at, updated_at FROM desk_note_links "
+                      "WHERE user_id=? AND note_key=? ORDER BY line_no"), (user_id, key))
+        return fetchall(cur)
+    finally:
+        conn.close()
+
+
+def claim_link(user_id: str, key: str, line_text: str, line_no: int, kind: str) -> dict | None:
+    """Reserve a line before its item exists. Returns the existing link if the line was already taken.
+
+    Must run inside ``atomic()`` together with creating the item, so a failed
+    create releases the reservation.
+    """
+    _ensure_tables()
+    now = _now()
+    conn = get_conn()
+    cur = conn.cursor()
+    # ON CONFLICT DO NOTHING lets two taps on [등록] race safely: only one inserts.
+    cur.execute(Q("INSERT INTO desk_note_links (user_id, note_key, line_text, line_no, kind, item_id, created_at, updated_at) "
+                  "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (user_id, note_key, line_text) DO NOTHING"),
+                (user_id, key, line_text, line_no, kind, "", now, now))
+    if cur.rowcount == 1:
+        return None
+    cur.execute(Q("SELECT line_text, line_no, kind, item_id, created_at, updated_at FROM desk_note_links "
+                  "WHERE user_id=? AND note_key=? AND line_text=?"), (user_id, key, line_text))
+    return fetchone(cur)
+
+
+def set_link(user_id: str, key: str, line_text: str, *, line_no: int, kind: str, item_id: str,
+             old_text: str | None = None) -> None:
+    """Point a line at its item. ``old_text`` moves an existing link to the line's new words."""
+    _ensure_tables()
+    conn = get_conn()
+    cur = conn.cursor()
+    if old_text is not None and old_text != line_text:
+        cur.execute(Q("DELETE FROM desk_note_links WHERE user_id=? AND note_key=? AND line_text=?"), (user_id, key, line_text))
+        cur.execute(Q("UPDATE desk_note_links SET line_text=?, line_no=?, kind=?, item_id=?, updated_at=? "
+                      "WHERE user_id=? AND note_key=? AND line_text=?"),
+                    (line_text, line_no, kind, item_id, _now(), user_id, key, old_text))
+    else:
+        cur.execute(Q("UPDATE desk_note_links SET line_no=?, kind=?, item_id=?, updated_at=? "
+                      "WHERE user_id=? AND note_key=? AND line_text=?"),
+                    (line_no, kind, item_id, _now(), user_id, key, line_text))
+    conn.commit()
+    conn.close()
 
 
 # ── Subscriptions ────────────────────────────────────────────────────────────

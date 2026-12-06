@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from tests.test_support import temporary_sqlite_database
 from apps.server.assistant_service import MAX_UTTERANCE_CHARS
 from apps.server.main import MAX_CAPTURE_CHARS, app
+from aria_core.db import desk_sync
 from aria_core.db.calendar import list_tasks
 
 
@@ -103,8 +104,10 @@ class InputLengthTests(unittest.TestCase):
             self.assertTrue(first.json()["saved"])
             self.assertEqual(first.json()["intent"], "capture_memo")
             self.assertEqual(again.json(), first.json())
-            self.assertEqual([task["title"] for task in list_tasks(user_id="owner", include_completed=True)],
-                             ["[캡처] " + note.strip()])
+            # 숨은 [캡처] 할 일이 아니라 바탕화면·아이폰이 같이 보는 받은 메모에 남는다.
+            self.assertEqual(first.json()["saved_to"], "inbox")
+            self.assertEqual(desk_sync.get_note("owner", "inbox")["body"], note.strip())
+            self.assertEqual(list_tasks(user_id="owner", include_completed=True), [])
 
     def test_capture_and_recovery_have_hard_upper_bounds(self):
         local = on_this_mac()

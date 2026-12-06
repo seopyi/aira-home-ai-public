@@ -2342,6 +2342,57 @@ def _handle_memory_forget(text: str, user_id: str) -> tuple[str, bool]:
         return "기억 삭제 중 오류가 생겼어요.", False
 
 
+_MEMO_SEARCH_RE = (
+    r"메모(?:장)?\s*(?:에서|에는|에도|에|엔)\s*.*(?:뭐|뭘|무엇|찾아|검색|있(?:어|나|니|는지|던가|었)|적었|썼|적어\s*놨|써\s*놨|적어\s*뒀|써\s*뒀|보여|알려)"
+    r"|(?:내|바탕화면|받은)\s*메모(?:장)?\s*(?:좀\s*)?(?:보여|알려|읽어|뭐|찾아)"
+    r"|메모(?:장)?\s*(?:좀\s*)?(?:보여|읽어)\s*줘"
+)
+_MEMO_QUERY_WORDS = re.compile(
+    r"(?:내|바탕화면|받은)?\s*메모(?:장)?(?:에서|에는|에도|에|엔)?|찾아\s*(?:줘|봐|볼래)?|검색\s*(?:해\s*줘|해)?"
+    r"|있(?:어|나|니|는지|던가|었)\S*|적었\S*|썼\S*|(?:적어|써)\s*(?:놨|뒀)\S*|뭐라고|뭐|뭘|무엇|보여\s*줘?|알려\s*줘?|읽어\s*줘?"
+    r"|관련(?:된)?|내용|좀|거|[?？.!~]"
+)
+
+
+def _memo_label(key: str) -> str:
+    if key.startswith("date:"):
+        day = datetime.strptime(key[5:], "%Y-%m-%d")
+        return f"{day.month}월 {day.day}일 메모"
+    return "받은 메모" if key == "inbox" else "메모"
+
+
+def _handle_memo_search(text: str, user_id: str) -> tuple[str, bool]:
+    """물어볼 때만 사용자 본인의 바탕화면 메모를 찾는다 (aria-sync.md 4장). 규칙만 쓰고 AI는 부르지 않는다."""
+    refusal = tool_scope_refusal("memo_search", "desk:read")
+    if refusal:
+        return refusal, False
+    from aria_core.db.desk_sync import list_notes
+
+    notes = [note for note in list_notes(user_id) if note["body"].strip()]
+    if not notes:
+        return "바탕화면 메모가 비어 있어요.", False
+    # 메모·받은 메모 먼저, 날짜 메모는 최근 날짜부터.
+    dated = sorted((note for note in notes if note["key"].startswith("date:")), key=lambda note: note["key"], reverse=True)
+    notes = [note for note in notes if not note["key"].startswith("date:")] + dated
+    keyword = re.sub(r"\s+", " ", _MEMO_QUERY_WORDS.sub(" ", text)).strip()
+    keyword = re.sub(r"(?<=\S)(?:이|가|을|를|은|는|이랑|랑)$", "", keyword).strip()
+    if keyword:
+        terms = keyword.lower().split()
+        found = [(note["key"], line.strip()) for note in notes for line in note["body"].splitlines()
+                 if line.strip() and all(term in line.lower() for term in terms)]
+        if not found:
+            return f"메모에서 '{keyword}'를 찾지 못했어요.", False
+        shown = " / ".join(f"[{_memo_label(key)}] {line}" for key, line in found[:5])
+        more = f" 외 {len(found) - 5}줄" if len(found) > 5 else ""
+        return f"메모에서 '{keyword}'가 들어간 줄 {len(found)}개예요: {shown}{more}", False
+    parts = []
+    for note in notes[:3]:
+        lines = [line.strip() for line in note["body"].splitlines() if line.strip()]
+        more = f" 외 {len(lines) - 3}줄" if len(lines) > 3 else ""
+        parts.append(f"{_memo_label(note['key'])}: {' / '.join(lines[:3])}{more}")
+    return "바탕화면 메모예요. " + " · ".join(parts), False
+
+
 def _handle_nlp_memo_save(result: ParseResult, user_id: str) -> tuple[str, bool]:
     title = result.title or result.raw_text
     add_task(user_id=user_id, title=f"[메모] {title}")
@@ -3290,6 +3341,8 @@ def _match_rule(text: str, user_id: str, session_id: str | None = None) -> tuple
         return "server_diagnostics", _handle_server_diagnostics(text, user_id)
 
     rules: list[tuple[str, str, Any, tuple[str, ...]]] = [
+        # 바탕화면 메모는 물어볼 때만 찾는다. "메모해줘"(저장)는 여기 걸리지 않는다.
+        ("memo_search", _MEMO_SEARCH_RE, _handle_memo_search, ("추가해", "적어줘", "적어 줘", "남겨", "저장해", "넣어", "메모해")),
         # 목표는 사용자가 등록하거나 챙겨 달라고 한 항목만 추적한다.
         ("goal_query", r"(내\s*)?(목표|챙겨\s*달라고\s*한\s*(것|거)).*(뭐|목록|보여|알려|현황|상태|있어)", _handle_goal_query, ()),
         ("goal_complete", r"목표.*(완료|달성|끝냈)|.+목표를?\s*(완료|달성)|.+(완료|달성|끝냈).*(목표)", _handle_goal_complete, ()),

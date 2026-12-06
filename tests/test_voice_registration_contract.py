@@ -218,7 +218,8 @@ class VoiceRegistrationTests(unittest.TestCase):
         with temporary_sqlite_database():
             result = self.client.post("/server/capture", json={"text": "아이디어: 파란색 현관 선반"}).json()
             self.assertTrue(result["saved"])
-            self.assertTrue(any("파란색 현관 선반" in row["title"] for row in self.client.get("/api/tasks").json()))
+            notes = self.client.get("/api/notes").json()["notes"]
+            self.assertTrue(any(n["key"] == "inbox" and "파란색 현관 선반" in n["body"] for n in notes))
             with patch("apps.server.main.respond_to_user_text", return_value={"handled": False, "reason": "server_fast_error"}):
                 failed = self.client.post("/server/capture", json={"text": "실패 캡처"})
                 self.assertEqual(failed.status_code, 500)

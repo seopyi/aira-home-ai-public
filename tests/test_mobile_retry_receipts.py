@@ -29,7 +29,9 @@ class MobileRetryReceiptTests(unittest.TestCase):
             second = client.post("/server/capture", json=body)
             self.assertEqual(first.status_code, 200)
             self.assertEqual(first.json(), second.json())
-            self.assertEqual(len(client.get("/api/tasks?user_id=capture-retry").json()), 1)
+            # 다시 보내도 받은 메모에 한 줄만 남는다.
+            notes = client.get("/api/notes?user_id=capture-retry").json()["notes"]
+            self.assertEqual([(n["key"], n["body"]) for n in notes], [("inbox", "단순히 보관할 원문")])
             self.assertEqual(client.post("/server/capture", json={**body, "text": "다른 내용"}).status_code, 409)
 
     def test_concurrent_retry_executes_write_once(self):

@@ -80,6 +80,7 @@ ARIA는 "맥미니 한 대, 사용자는 나 혼자"로 시작했다. 서버는 
 `GET /api/events`, `GET /api/tasks`, `GET /api/goals`, `POST /api/tasks`, `PATCH /api/tasks/{id}/done`, `DELETE /api/tasks/{id}`, `POST /api/events`, `PATCH /api/goals/{id}`, `POST /api/goals/{id}/checkins`.
 
 - `feat/desk-sync`가 배포되면: `GET /api/notes`, `PUT /api/notes/{key}`, `GET /api/subscriptions`, `PUT`·`DELETE /api/subscriptions/{uuid}`.
+- 메모 → 일정 연결(2026-12-07): `GET /api/notes/{key}/schedule`(미리보기, `desk:read`), `POST /api/notes/{key}/schedule`(등록, `desk:write` + 일정이면 `events:write`·할 일이면 `tasks:write`), `POST /api/notes/{key}/append`(덧붙이기, `desk:write`). PC 묶음에 이미 모두 있다.
 - 기능이 생길 때: `GET /api/alarms`·`GET /api/mobile/reminders`(알람), `GET /api/changes/stream`(변경 알림), `/server/assistant/*`·음성 API(음성 대화).
 
 ## 확인할 것
