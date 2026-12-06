@@ -36,6 +36,7 @@ from aria_core.db import device_auth as store
 
 from .auth_scopes import ADMIN, PRESETS, PUBLIC, SELF, UNMAPPED, required_scope, validate_scopes
 from .security import is_direct_local_request
+from .tool_permissions import caller_from_auth, reset_caller, set_caller
 
 logger = logging.getLogger("aria.auth")
 
@@ -285,7 +286,12 @@ class DeviceAuthMiddleware:
                 scope["headers"] = _with_header(list(scope["headers"]), b"content-length", str(len(body)).encode())
         if body is not None:
             receive = _replay(body, messages, receive)
-        await self.app(scope, receive, send)
+        # 대화가 부르는 도구가 이 요청자의 권한으로 실행되게 한다 (tool_permissions).
+        caller = set_caller(caller_from_auth(context))
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            reset_caller(caller)
 
 
 # ── API ──
@@ -323,6 +329,20 @@ def revoke_device(device_id: str) -> dict:
     if not store.revoke_device(device_id):
         raise HTTPException(404, "그 기기가 없거나 이미 폐기됐어요.")
     return {"revoked": device_id}
+
+
+@router.put("/server/admin/auth/devices/{device_id}/role")
+def change_device_role(device_id: str, payload: dict = Body(...)) -> dict:
+    """등록된 기기를 관리자로 올리거나 내린다. `/server/admin` 아래라 이 Mac에서 직접 온 요청만 닿는다."""
+    role = str(payload.get("role") or "")
+    try:
+        changed = store.set_device_role(device_id, role)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+    if not changed:
+        raise HTTPException(404, "그 기기가 없거나 이미 폐기됐어요.")
+    logger.warning("auth role changed device=%s role=%s", device_id, role)
+    return {"device_id": device_id, "role": role}
 
 
 @router.post("/api/auth/register", status_code=201)
