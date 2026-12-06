@@ -1,5 +1,9 @@
 # 기기 토큰은 해시만 저장하고, 기기 등록은 일회용 초대 코드로 한다
 
+- 날짜: 2026-12-05
+- 상태: accepted
+- 관련 코드/커밋: PR #6 · `aria_core/db/device_auth.py`, `apps/server/device_auth.py`
+
 C안([기기별 토큰 + 범위](2026-12-05-device-scoped-auth.md))의 첫 단계. 서버에 토큰 저장소·등록 API·기록 모드 미들웨어를 만들면서 정한 것들이다.
 
 ## Problem

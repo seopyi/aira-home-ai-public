@@ -1,5 +1,9 @@
 # 기기 토큰 강제 모드: 미들웨어에서 막고, 사용자는 토큰으로 고정한다
 
+- 날짜: 2026-12-07
+- 상태: accepted
+- 관련 코드/커밋: PR #12 · `apps/server/device_auth.py`
+
 C안([기기별 토큰 + 범위](2026-12-05-device-scoped-auth.md))의 4단계. 1단계 기록 모드(`ARIA_AUTH_MODE=log`)가 남기던 문제를 `ARIA_AUTH_MODE=enforce`에서 실제로 막는다. **기본값은 계속 `log`**이고, 운영 서버 전환은 [AUTH_CUTOVER_KO.md](../operations/AUTH_CUTOVER_KO.md) 절차대로 사용자가 직접 한다.
 
 ## Problem

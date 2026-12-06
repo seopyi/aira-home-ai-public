@@ -40,6 +40,12 @@ struct SettingsView: View {
 
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            AriaSectionHeader(title: "집 / 외출")
+                            HomeModeCard()
+                            HomeGeofenceCard()
+                        }
+
                         if let onOpenScreen {
                             VStack(alignment: .leading, spacing: 8) {
                                 AriaSectionHeader(title: "더 보기")

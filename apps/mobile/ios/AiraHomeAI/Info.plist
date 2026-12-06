@@ -27,6 +27,10 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>집 위치를 등록하고, 집에 들어오거나 나갈 때 아리아의 집/외출 모드를 자동으로 바꾸는 데 사용해요.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>휴대폰이 잠겨 있어도 집 반경을 드나드는 순간 집/외출 모드를 바꾸려면 ‘항상 허용’이 필요해요. 위치는 이 휴대폰에만 저장되고 서버로 보내지 않아요.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>ARIA connects to your local server on the same Wi-Fi for personal testing.</string>
 	<key>UIApplicationSceneManifest</key>
