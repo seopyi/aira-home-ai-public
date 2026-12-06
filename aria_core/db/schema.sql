@@ -390,6 +390,38 @@ CREATE TABLE IF NOT EXISTS device_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_device_tokens_user ON device_tokens(user_id, is_active);
 
+-- 앱 API 인증: 기기별 ARIA 토큰 (위 device_tokens는 FCM 푸시용이라 이름을 나눴다)
+-- 토큰 원문은 저장하지 않고 SHA-256 해시만 둔다. scopes는 JSON 문자열 배열.
+CREATE TABLE IF NOT EXISTS auth_devices (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    device_name TEXT NOT NULL,
+    scopes TEXT NOT NULL DEFAULT '[]',
+    role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
+    invite_id TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT,
+    revoked_at TEXT,
+    last_used_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_devices_user ON auth_devices(user_id, revoked_at);
+
+-- 기기 등록용 일회용 초대 코드. 사용자가 코드에 고정되고 관리자 역할은 발급하지 않는다.
+CREATE TABLE IF NOT EXISTS auth_invites (
+    id TEXT PRIMARY KEY,
+    code_hash TEXT NOT NULL UNIQUE,
+    user_id TEXT NOT NULL,
+    scopes TEXT NOT NULL DEFAULT '[]',
+    role TEXT NOT NULL DEFAULT 'user' CHECK (role = 'user'),
+    note TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT,
+    used_by_device_id TEXT
+);
+
 -- API 사용량 로그 (GPT / STT / TTS 비용 추적)
 CREATE TABLE IF NOT EXISTS api_usage_logs (
     id TEXT PRIMARY KEY,

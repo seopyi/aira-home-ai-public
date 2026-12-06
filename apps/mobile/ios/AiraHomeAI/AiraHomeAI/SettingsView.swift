@@ -25,6 +25,10 @@ struct SettingsView: View {
     @State private var showConnectionImport = false
     @State private var connectionVerified = false
     @State private var testTask: Task<Void, Never>?
+    @State private var inviteCode = ""
+    @State private var deviceName = DeviceTokenStore.defaultDeviceName()
+    @State private var deviceCredential: DeviceCredential?
+    @State private var isUpdatingDevice = false
 
     var body: some View {
         ZStack {
@@ -126,6 +130,42 @@ struct SettingsView: View {
                                 Button("연결 키 저장", action: saveAccess).buttonStyle(PrimarySmallButtonStyle())
                                     .disabled(accessClientId.isEmpty || accessSecret.isEmpty)
                                 Button("연결 키 삭제", action: removeAccess).buttonStyle(SecondarySmallButtonStyle())
+                            }
+                        }
+                        .padding(.top, 4)
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            AriaSectionHeader(title: "기기 인증")
+                            if let deviceCredential {
+                                // 토큰 값은 화면에 보이지 않는다. 기기 이름과 사용자만 보여 준다.
+                                Text("이 기기는 '\(deviceCredential.deviceName)'(사용자 \(deviceCredential.userId))로 등록돼 있어요.")
+                                    .font(AriaTheme.caption()).foregroundColor(AriaTheme.textDim)
+                                    .accessibilityIdentifier("device-auth-registered")
+                                Button(action: unregisterDevice) {
+                                    if isUpdatingDevice { ProgressView().scaleEffect(0.8) } else { Text("기기 해제") }
+                                }
+                                .buttonStyle(SecondarySmallButtonStyle())
+                                .disabled(isUpdatingDevice)
+                                .accessibilityIdentifier("device-auth-unregister")
+                            } else {
+                                Text("맥미니에서 받은 초대 코드를 넣으면 이 기기 전용 ARIA 토큰을 받아 안전하게 보관해요.")
+                                    .font(AriaTheme.caption()).foregroundColor(AriaTheme.textDim)
+                                TextField("초대 코드 (XXXX-XXXX-XXXX-XXXX)", text: $inviteCode)
+                                    .textInputAutocapitalization(.characters).autocorrectionDisabled()
+                                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                    .textFieldStyle(.roundedBorder)
+                                    .accessibilityIdentifier("device-auth-invite-code")
+                                TextField("기기 이름", text: $deviceName)
+                                    .autocorrectionDisabled()
+                                    .textFieldStyle(.roundedBorder)
+                                    .accessibilityIdentifier("device-auth-device-name")
+                                Button(action: registerDevice) {
+                                    if isUpdatingDevice { ProgressView().tint(AriaTheme.bg).scaleEffect(0.8) } else { Text("기기 등록") }
+                                }
+                                .buttonStyle(PrimarySmallButtonStyle())
+                                .disabled(isUpdatingDevice || inviteCode.trimmingCharacters(in: .whitespaces).isEmpty
+                                          || deviceName.trimmingCharacters(in: .whitespaces).isEmpty)
+                                .accessibilityIdentifier("device-auth-register")
                             }
                         }
                         .padding(.top, 4)
@@ -265,7 +305,11 @@ struct SettingsView: View {
             sleepBriefing = settings.sleepBriefingEnabled
             hapticResponse = settings.hapticResponseEnabled
             accessClientId = ServerAccessStore.load(for: settings.serverUrl)?.clientId ?? ""
+            deviceCredential = DeviceTokenStore.shared.load(for: settings.serverUrl)
             loadProfile()
+        }
+        .onChange(of: settings.serverUrl) { _, address in
+            deviceCredential = DeviceTokenStore.shared.load(for: address)
         }
         .onChange(of: sleepBriefing) { _, enabled in
             settings.updateSleepBriefingEnabled(enabled)
@@ -375,6 +419,38 @@ struct SettingsView: View {
             testConnection()
             loadProfile()
         } catch { statusMessage = "연결 파일 가져오기 실패: \(error.localizedDescription)" }
+    }
+
+    private func registerDevice() {
+        isUpdatingDevice = true
+        Task {
+            defer { isUpdatingDevice = false }
+            do {
+                let credential = try await AriaAPI(baseUrl: settings.serverUrl)
+                    .registerDevice(inviteCode: inviteCode, deviceName: deviceName)
+                deviceCredential = credential
+                inviteCode = ""
+                statusMessage = "기기를 등록했어요: \(credential.deviceName)"
+            } catch {
+                // 400이면 서버가 보낸 문장이 그대로 나온다. 토큰은 오류에 담기지 않는다.
+                statusMessage = "기기 등록 실패: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func unregisterDevice() {
+        isUpdatingDevice = true
+        Task {
+            defer { isUpdatingDevice = false }
+            do {
+                try await AriaAPI(baseUrl: settings.serverUrl).unregisterDevice()
+                deviceCredential = nil
+                deviceName = DeviceTokenStore.defaultDeviceName()
+                statusMessage = "이 기기의 등록을 해제했어요."
+            } catch {
+                statusMessage = "기기 해제 실패: \(error.localizedDescription)"
+            }
+        }
     }
 
     private func loadProfile() {
