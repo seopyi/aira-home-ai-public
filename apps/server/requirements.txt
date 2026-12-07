@@ -6,3 +6,5 @@ openai>=1.0.0
 numpy>=1.24.0
 psycopg2-binary>=2.9.0
 tzdata>=2024.1
+# 구글·카카오 ID 토큰(JWT) 서명 검증. [crypto]가 RS256용 cryptography를 함께 설치한다.
+PyJWT[crypto]>=2.8.0,<3.0.0

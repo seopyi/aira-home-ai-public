@@ -19,9 +19,13 @@ SELF = "self"
 UNMAPPED = "unmapped"
 ADMIN = "admin"
 
-PUBLIC_PATHS = frozenset({"/", "/health", "/capabilities", "/topology", "/web", "/api/auth/register"})
+PUBLIC_PATHS = frozenset({
+    "/", "/health", "/capabilities", "/topology", "/web",
+    # 기기 등록·로그인: 토큰을 받기 전이라 열어 두고, 각 경로가 IP별 횟수 제한을 한다 (rate_limit.py).
+    "/api/auth/register", "/api/auth/providers", "/api/auth/nonce", "/api/auth/login",
+})
 PUBLIC_PREFIXES = ("/web-assets",)
-SELF_PATHS = frozenset({"/api/auth/devices/current"})
+SELF_PATHS = frozenset({"/api/auth/devices/current", "/api/auth/identities"})
 
 OVERRIDES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("POST", re.compile(r"^/api/goals/[^/]+/checkins$"), "goals:checkin"),
