@@ -35,6 +35,7 @@ from starlette.concurrency import run_in_threadpool
 from aria_core.db import device_auth as store
 
 from .auth_scopes import ADMIN, PRESETS, PUBLIC, SELF, UNMAPPED, required_scope, validate_scopes
+from .rate_limit import LOGIN_LIMITER
 from .security import is_direct_local_request
 from .tool_permissions import caller_from_auth, reset_caller, set_caller
 
@@ -346,8 +347,10 @@ def change_device_role(device_id: str, payload: dict = Body(...)) -> dict:
 
 
 @router.post("/api/auth/register", status_code=201)
-def register_device(payload: dict = Body(...)) -> dict:
-    """초대 코드로 기기를 등록하고 토큰을 한 번만 돌려준다."""
+def register_device(request: Request, payload: dict = Body(...)):
+    """초대 코드로 기기를 등록하고 토큰을 한 번만 돌려준다. 초대 코드 맞히기를 막으려고 IP별 횟수를 제한한다."""
+    if (limited := LOGIN_LIMITER.check(request, "register")) is not None:
+        return limited
     try:
         return store.redeem_invite(str(payload.get("invite_code") or ""), str(payload.get("device_name") or ""))
     except store.InviteError as error:

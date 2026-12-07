@@ -163,16 +163,24 @@ def redeem_invite(
         )
         if cur.rowcount != 1:
             raise InviteError("used", _REDEEM_FAILURE)
-        token = TOKEN_PREFIX + secrets.token_urlsafe(32)
-        expires_at = _iso(now + token_ttl) if token_ttl else None
-        cur.execute(
-            Q("INSERT INTO auth_devices (id, user_id, token_hash, device_name, scopes, role, invite_id, created_at, expires_at)"
-              " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"),
-            (device_id, invite["user_id"], hash_secret(token), device_name, json.dumps(scopes),
-             invite["role"], invite["id"], _iso(now), expires_at),
-        )
-    return {"device_id": device_id, "token": token, "user_id": invite["user_id"], "scopes": scopes,
-            "role": invite["role"], "device_name": device_name, "expires_at": expires_at}
+        return _insert_device(cur, device_id=device_id, user_id=invite["user_id"], scopes=scopes,
+                              role=invite["role"], device_name=device_name, invite_id=invite["id"],
+                              token_ttl=token_ttl, now=now)
+
+
+def _insert_device(cur, *, device_id: str, user_id: str, scopes: list[str], role: str, device_name: str,
+                   invite_id: str | None, token_ttl: timedelta | None, now: datetime) -> dict:
+    """토큰을 만들어 해시만 저장하고, 원문이 든 결과를 한 번 돌려준다."""
+    token = TOKEN_PREFIX + secrets.token_urlsafe(32)
+    expires_at = _iso(now + token_ttl) if token_ttl else None
+    cur.execute(
+        Q("INSERT INTO auth_devices (id, user_id, token_hash, device_name, scopes, role, invite_id, created_at, expires_at)"
+          " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+        (device_id, user_id, hash_secret(token), device_name, json.dumps(scopes), role, invite_id,
+         _iso(now), expires_at),
+    )
+    return {"device_id": device_id, "token": token, "user_id": user_id, "scopes": scopes,
+            "role": role, "device_name": device_name, "expires_at": expires_at}
 
 
 def authenticate(token: str, *, now: datetime | None = None) -> tuple[DeviceIdentity | None, str | None]:

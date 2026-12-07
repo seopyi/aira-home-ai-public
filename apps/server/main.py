@@ -28,6 +28,7 @@ from .shopping_api import router as shopping_router
 from .reflections_api import router as reflections_router
 from .desk_sync_api import router as desk_sync_router
 from .device_auth import DeviceAuthMiddleware, router as device_auth_router
+from .social_login import router as social_login_router
 
 from .api_router import api_router  # noqa: E402
 from .finance_service import is_finance_request, require_finance_access, router as finance_router
@@ -85,6 +86,7 @@ app.include_router(reflections_router)
 app.include_router(desk_sync_router)
 app.include_router(finance_router)
 app.include_router(device_auth_router)
+app.include_router(social_login_router)
 app.mount("/web-assets", StaticFiles(directory=WEB_DIR), name="web-assets")
 
 

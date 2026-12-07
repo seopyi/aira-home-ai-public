@@ -422,6 +422,32 @@ CREATE TABLE IF NOT EXISTS auth_invites (
     used_by_device_id TEXT
 );
 
+-- 소셜 로그인 신원: 공급자(google·kakao…) + 그 공급자의 sub → ARIA 사용자.
+-- 이메일은 바뀌거나 재사용될 수 있어 키로 쓰지 않는다. 한 사용자가 여러 공급자를 연결할 수 있다.
+-- 로그인하면 이 행의 사용자·역할·범위로 auth_devices에 기기 토큰을 만든다.
+CREATE TABLE IF NOT EXISTS auth_identities (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
+    scopes TEXT NOT NULL DEFAULT '[]',
+    linked_via TEXT NOT NULL CHECK (linked_via IN ('owner', 'invite', 'link')),
+    created_at TEXT NOT NULL,
+    last_login_at TEXT,
+    disabled_at TEXT,
+    UNIQUE (provider, subject)
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_identities_user ON auth_identities(user_id);
+
+-- 로그인 한 번에 쓰는 nonce. 서버가 만들어 주고 로그인 때 지운다(재사용 불가). 해시만 둔다.
+CREATE TABLE IF NOT EXISTS auth_login_nonces (
+    nonce_hash TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
 -- API 사용량 로그 (GPT / STT / TTS 비용 추적)
 CREATE TABLE IF NOT EXISTS api_usage_logs (
     id TEXT PRIMARY KEY,
